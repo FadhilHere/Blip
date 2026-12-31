@@ -24,6 +24,7 @@
 #include <windows.foundation.h>
 #include <windows.graphics.capture.h>
 #include <windows.graphics.directx.direct3d11.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include "internal.h"
@@ -422,6 +423,82 @@ static DWORD WINAPI test_main(void *track) {
     return 0;
 }
 
+// Takes this program's own chime out of the recorded PC sound. Its samples are known, so what the PC made of them (later,
+// louder or softer, a little filtered) can be fitted and subtracted, and the game under it stays.
+// Windows can also record without one program, but then keeps only 10 ms, and a busy PC loses pieces of the game's sound.
+static void chime_erase(void) {
+    enum { TAPS = 24, STEP = 2, SEARCH = RATE * 6 / 10, ALL = SEARCH + CHIME + TAPS * STEP };
+    if (!chime_at || to_frame(now()) - chime_at < ALL + RATE / 5) return;
+    int64_t from = chime_at;
+    const int16_t *wave = chime_samples;
+    chime_at = 0;
+    float *heard = malloc(ALL * sizeof(float));
+    if (!heard) return;
+    AcquireSRWLockExclusive(&sound_lock);
+    if (from < pc.first || from + ALL > pc.next || !pc.data) goto done;
+    for (int i = 0; i < ALL; i++) {
+        const int16_t *s = pc.data + (from + i) % pc.size * 2;
+        heard[i] = (float)s[0] + s[1];
+    }
+    // Where it starts: every fourth sample is enough for tones this low, then exactly.
+    int best = 0;
+    for (int fine = 0; fine < 2; fine++) {
+        int a = fine ? max(best - 24, 0) : 0, b = fine ? best + 24 : SEARCH, step = fine ? 1 : 4;
+        double top = -1;
+        for (int at = a; at < b; at += step) {
+            double sum = 0;
+            for (int i = 0; i < CHIME; i += 8) sum += (double)heard[at + i] * wave[i];
+            if (sum > top) { top = sum; best = at; }
+        }
+    }
+    int start = max(best - TAPS * STEP / 2, 0);
+    for (int side = 0; side < 2; side++) {
+        // Least squares: which mix of slightly shifted copies is closest to what was recorded.
+        static double m[TAPS][TAPS + 1];
+        memset(m, 0, sizeof m);
+        for (int i = 0; i < CHIME + TAPS * STEP; i++) {
+            double x[TAPS], y = pc.data[(from + start + i) % pc.size * 2 + side];
+            for (int k = 0; k < TAPS; k++) {
+                int w = i - k * STEP;
+                x[k] = w >= 0 && w < CHIME ? wave[w] : 0;
+            }
+            for (int k = 0; k < TAPS; k++) {
+                for (int l = k; l < TAPS; l++) m[k][l] += x[k] * x[l];
+                m[k][TAPS] += x[k] * y;
+            }
+        }
+        double little = m[0][0] * 1e-6;
+        for (int k = 0; k < TAPS; k++) {
+            for (int l = 0; l < k; l++) m[k][l] = m[l][k];
+            m[k][k] += little;
+        }
+        for (int k = 0; k < TAPS; k++) {
+            for (int l = k + 1; l < TAPS; l++) {
+                double f = m[l][k] / m[k][k];
+                for (int n = k; n <= TAPS; n++) m[l][n] -= f * m[k][n];
+            }
+        }
+        double mix[TAPS];
+        for (int k = TAPS - 1; k >= 0; k--) {
+            mix[k] = m[k][TAPS];
+            for (int l = k + 1; l < TAPS; l++) mix[k] -= m[k][l] * mix[l];
+            mix[k] /= m[k][k];
+        }
+        for (int i = 0; i < CHIME + TAPS * STEP; i++) {
+            double y = 0;
+            for (int k = 0; k < TAPS; k++) {
+                int w = i - k * STEP;
+                if (w >= 0 && w < CHIME) y += mix[k] * wave[w];
+            }
+            int16_t *s = pc.data + (from + start + i) % pc.size * 2 + side;
+            *s = (int16_t)min(max(*s - y, -32768), 32767);
+        }
+    }
+done:
+    ReleaseSRWLockExclusive(&sound_lock);
+    free(heard);
+}
+
 static DWORD WINAPI audio_main(void *unused) {
     (void)unused;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -454,6 +531,7 @@ static DWORD WINAPI audio_main(void *unused) {
                 ReleaseSRWLockExclusive(&sound_lock);
             }
         }
+        if (!GetEnvironmentVariableW(L"BLIP_KEEP_CHIME", NULL, 0)) chime_erase(); // set to test the test
     }
     track_close(&pc);
     track_close(&mic);
@@ -469,8 +547,8 @@ static BOOL track_alloc(Track *t) {
     return t->data != NULL;
 }
 
-// Mixes `frames` of sound that start at `at` into 16-bit stereo.
-static void sound_mix(int64_t at, int16_t *out, int frames) {
+// Mixes `frames` of sound that start at `at` into 16-bit stereo. `clean` replaces the microphone if it is not NULL.
+static void sound_mix(int64_t at, int16_t *out, int frames, const float *clean) {
     AcquireSRWLockShared(&sound_lock);
     for (int i = 0; i < frames; i++) {
         int left = 0, right = 0;
@@ -480,7 +558,11 @@ static void sound_mix(int64_t at, int16_t *out, int frames) {
             left = s[0];
             right = s[1];
         }
-        if (mic.data && f >= mic.first && f < mic.next && f >= mic.next - mic.size) {
+        if (clean) {
+            int voice = (int)lrintf(clean[i] * 32768);
+            left += voice;
+            right += voice;
+        } else if (mic.data && f >= mic.first && f < mic.next && f >= mic.next - mic.size) {
             int voice = mic.data[f % mic.size];
             left += voice;
             right += voice;
@@ -913,6 +995,28 @@ done:
 
 HMONITOR primary_monitor(void) { return MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY); }
 
+// The picture the panel is made for, whatever the resolution is now. 0 if unknown.
+static Size panel_size(HMONITOR monitor) {
+    MONITORINFOEXW info = {.cbSize = sizeof info};
+    static DISPLAYCONFIG_PATH_INFO paths[32];
+    static DISPLAYCONFIG_MODE_INFO modes[64];
+    UINT32 path_count = 32, mode_count = 64;
+    Size none = {0};
+    if (!GetMonitorInfoW(monitor, (MONITORINFO *)&info) ||
+        QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths, &mode_count, modes, NULL)) return none;
+    for (UINT32 i = 0; i < path_count; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME name = {.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof name,
+                                                            paths[i].sourceInfo.adapterId, paths[i].sourceInfo.id}};
+        DISPLAYCONFIG_TARGET_PREFERRED_MODE best = {.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, sizeof best,
+                                                               paths[i].targetInfo.adapterId, paths[i].targetInfo.id}};
+        if (DisplayConfigGetDeviceInfo(&name.header) || wcscmp(name.viewGdiDeviceName, info.szDevice)) continue;
+        if (DisplayConfigGetDeviceInfo(&best.header)) return none;
+        BOOL turned = paths[i].targetInfo.rotation == DISPLAYCONFIG_ROTATION_ROTATE90 || paths[i].targetInfo.rotation == DISPLAYCONFIG_ROTATION_ROTATE270;
+        return turned ? (Size){(INT32)best.height, (INT32)best.width} : (Size){(INT32)best.width, (INT32)best.height};
+    }
+    return none;
+}
+
 static BOOL monitor_lives(HMONITOR m) {
     MONITORINFO info = {.cbSize = sizeof info};
     return m && GetMonitorInfoW(m, &info);
@@ -989,6 +1093,12 @@ static HRESULT record(HMONITOR monitor, HANDLE timer) {
 
     TRY(capture_open(&capture, monitor, winrt));
     uint32_t width = capture.size.Width & ~1, height = capture.size.Height & ~1;
+    Size panel = panel_size(monitor);
+    if (panel.Width > 0 && abs(panel.Width * capture.size.Height - capture.size.Width * panel.Height) > panel.Height * 16) {
+        // Started while a game already runs in 4:3. The panel stretches that, so the video does too, like when the game
+        // starts later.
+        width = (uint32_t)((int64_t)height * panel.Width / panel.Height) & ~1u;
+    }
     TRY(converter_open(&capture.converter, device, context, capture.size, width, height, TRUE));
     TRY(encoder_create(&encoder, device, card.AdapterLuid, width, height));
     TRY(__x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession_StartCapture(capture.session));
@@ -1201,8 +1311,14 @@ static HRESULT write_mp4(const wchar_t *final, const Packet *packets, uint32_t c
     IMFMediaType *video = NULL, *aac = NULL, *pcm = NULL;
     DWORD v, a;
     enum { BLOCK = RATE / 10 };
+    Cleaner *cleaner = NULL;
+    float *clean = malloc(BLOCK * sizeof(float));
     int16_t *sound = malloc(BLOCK * 4);
-    if (!sound) return E_OUTOFMEMORY;
+    if (!sound || !clean) {
+        free(sound);
+        free(clean);
+        return E_OUTOFMEMORY;
+    }
     // Under another name until it is complete, so a crash never leaves a broken clip that looks fine.
     wchar_t path[1060];
     _snwprintf_s(path, 1060, _TRUNCATE, L"%s.unfinished.mp4", final);
@@ -1223,6 +1339,7 @@ static HRESULT write_mp4(const wchar_t *final, const Packet *packets, uint32_t c
 
     int64_t base = packets[0].pts, step = SECOND / f->fps;
     int64_t from = to_frame(base), heard = 0, all = to_frame(packets[count - 1].pts + step) - from;
+    if (cfg.mic && cfg.clean_mic) cleaner = clean_open(from, from + all);
     for (uint32_t i = 0; i < count; i++) {
         const Packet *p = &packets[i];
         // A dropped frame stays on screen until the next one.
@@ -1230,13 +1347,16 @@ static HRESULT write_mp4(const wchar_t *final, const Packet *packets, uint32_t c
         TRY(add_sample(writer, v, p->pts - base, duration, p->key, (const uint8_t *)p->chunk + p->offset, p->size));
         while (heard < all && heard * SECOND / RATE <= p->pts - base) {
             int n = (int)min(BLOCK, all - heard);
-            sound_mix(from + heard, sound, n);
+            if (cleaner) clean_next(cleaner, clean, n);
+            sound_mix(from + heard, sound, n, cleaner ? clean : NULL);
             TRY(add_sample(writer, a, heard * SECOND / RATE, n * SECOND / RATE, FALSE, sound, n * 4));
             heard += n;
         }
     }
     TRY(IMFSinkWriter_Finalize(writer));
     RELEASE(writer);
+    // Also for square pixels, so that a later change only has to overwrite a few bytes.
+    if (!set_shape(path, cfg.shape_wide, cfg.shape_high)) logf_("The shape could not be written into the clip.");
     if (!MoveFileExW(path, final, MOVEFILE_REPLACE_EXISTING)) TRY(HRESULT_FROM_WIN32(GetLastError()));
 done:
     if (FAILED(hr)) logf_("Saving failed at line %d: 0x%08lx", where, hr);
@@ -1244,6 +1364,8 @@ done:
     RELEASE(aac);
     RELEASE(video);
     RELEASE(writer);
+    clean_close(cleaner);
+    free(clean);
     free(sound);
     if (FAILED(hr)) DeleteFileW(path);
     return hr;
@@ -1332,7 +1454,9 @@ int32_t bc_save(const char *path, uint32_t seconds) {
 
 // ---- Control ---------------------------------------------------------------------------------------------
 
+// F10 also counts with Ctrl or Shift held, because games use those to crouch and walk, and to Windows that is another key.
 #define HOTKEY_SAVE 1
+static const UINT held[] = {0, MOD_CONTROL, MOD_SHIFT, MOD_CONTROL | MOD_SHIFT};
 static UINT_PTR stats_timer, trim_timer;
 
 static BOOL WINAPI on_console(DWORD type) {
@@ -1359,8 +1483,9 @@ int32_t bc_start(const BcConfig *config) {
     if (!ring || !track_alloc(&pc) || (cfg.mic && !track_alloc(&mic))) return 0;
     MSG m;
     PeekMessageW(&m, NULL, WM_USER, WM_USER, PM_NOREMOVE); // makes the message queue
-    if (!RegisterHotKey(NULL, HOTKEY_SAVE, MOD_CONTROL | MOD_NOREPEAT, VK_F10)) {
-        bc_log("Ctrl+F10 is taken by another program.");
+    for (int i = 0; i < 4; i++) {
+        if (RegisterHotKey(NULL, HOTKEY_SAVE + i, held[i] | MOD_NOREPEAT, VK_F10)) continue;
+        logf_("%s%sF10 is taken by another program.", held[i] & MOD_CONTROL ? "Ctrl+" : "", held[i] & MOD_SHIFT ? "Shift+" : "");
     }
     SetConsoleCtrlHandler(on_console, TRUE);
     HANDLE keys = GetStdHandle(STD_INPUT_HANDLE);
@@ -1380,7 +1505,7 @@ int32_t bc_start(const BcConfig *config) {
 int32_t bc_next_event(void) {
     MSG m;
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
-        if (m.message == WM_HOTKEY && m.wParam == HOTKEY_SAVE) return BC_EVENT_SAVE;
+        if (m.message == WM_HOTKEY && m.wParam >= HOTKEY_SAVE && m.wParam < HOTKEY_SAVE + 4) return BC_EVENT_SAVE;
         if (m.message == WM_APP + BC_EVENT_SAVED) return BC_EVENT_SAVED;
         if (m.message == WM_APP + BC_EVENT_SAVE_FAILED) return BC_EVENT_SAVE_FAILED;
         if (m.message == WM_APP + BC_EVENT_HEARD) return BC_EVENT_HEARD;
@@ -1438,7 +1563,7 @@ void bc_stop(void) {
     overlay_close();
     voice_close();
     for (int i = 0; i < 600 && saves_running; i++) Sleep(50); // a clip that is being written is worth waiting for
-    UnregisterHotKey(NULL, HOTKEY_SAVE);
+    for (int i = 0; i < 4; i++) UnregisterHotKey(NULL, HOTKEY_SAVE + i);
     MFShutdown();
     InterlockedExchange(&stopped, 1);
 }

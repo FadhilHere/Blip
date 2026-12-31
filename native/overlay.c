@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <math.h>
 #include "internal.h"
+#include <shellapi.h>
 
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x11
@@ -13,7 +14,7 @@
 
 static HWND window;
 static int state = BC_SIGN_OFF, drawn = -1;
-static HMONITOR shown_on;
+static RECT shown_on;
 
 static float clampf(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 
@@ -75,22 +76,71 @@ static void draw(int sign, int size, uint32_t *pixels) {
     }
 }
 
+// Goes back in front. A game that takes the screen puts itself there, sometimes a while after it got the keyboard.
+static void raise_sign(void) {
+    SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+}
+
+// Says in the log what is needed to tell why a sign was not seen. Only when something changed.
+static void explain(BOOL game, BOOL show, RECT r) {
+    static int last = -1;
+    QUERY_USER_NOTIFICATION_STATE screen = 0;
+    SHQueryUserNotificationState(&screen);
+    HWND front = GetForegroundWindow();
+    BOOL covered = FALSE;
+    if (show) {
+        RECT mine, cut;
+        GetWindowRect(window, &mine);
+        for (HWND w = GetWindow(window, GW_HWNDPREV); w && !covered; w = GetWindow(w, GW_HWNDPREV)) {
+            RECT other;
+            covered = w == front && GetWindowRect(w, &other) && IntersectRect(&cut, &mine, &other);
+        }
+    }
+    int all = (int)screen | game << 4 | show << 5 | covered << 6 | (GetWindowLongW(front, GWL_EXSTYLE) & WS_EX_TOPMOST) << 4;
+    if (all == last) return;
+    last = all;
+    logf_("Sign: %s, game %s, screen %ldx%ld, fullscreen state %d%s%s", show ? "shown" : "hidden", game ? "yes" : "no",
+          r.right - r.left, r.bottom - r.top, (int)screen, covered ? ", behind the game" : "",
+          GetWindowLongW(front, GWL_EXSTYLE) & WS_EX_TOPMOST ? ", game is topmost" : "");
+}
+
+// A game in exclusive fullscreen is all the screen shows, so there a sound takes the place of the sign.
+static void play_sound(uint32_t sign) {
+    QUERY_USER_NOTIFICATION_STATE screen = 0;
+    SHQueryUserNotificationState(&screen);
+    BOOL wanted = cfg.sound == BC_SOUND_ALWAYS || (cfg.sound == BC_SOUND_AUTO && screen == QUNS_RUNNING_D3D_FULL_SCREEN);
+    if (wanted) chime(sign);
+}
+
 static void update(void) {
     HMONITOR monitor = game_monitor();
-    BOOL event = state == BC_SIGN_SAVING || state == BC_SIGN_SAVED || state == BC_SIGN_FAILED;
+    // Once for each game, not each time the user comes back to it.
+    static HWND greeted;
+    HWND front = GetForegroundWindow();
+    if (monitor && front != greeted && recording()) {
+        greeted = front;
+        play_sound(BC_SIGN_READY);
+    }
+    BOOL event = cfg.sign != BC_SHOW_NEVER && (state == BC_SIGN_SAVING || state == BC_SIGN_SAVED || state == BC_SIGN_FAILED);
     // The ready sign only belongs over a game, and only when it is true. The result of a save is worth showing anywhere.
     BOOL show = event || (state == BC_SIGN_READY && cfg.sign == BC_SHOW_ALWAYS && (monitor || cfg.sign_everywhere) && recording());
+    BOOL game = monitor != NULL;
     if (!monitor) monitor = primary_monitor();
+    MONITORINFO info = {.cbSize = sizeof info};
+    if (!GetMonitorInfoW(monitor, &info)) return;
+    RECT r = info.rcMonitor;
     if (!show) {
+        explain(game, FALSE, r);
         if (drawn != -1) ShowWindow(window, SW_HIDE);
         drawn = -1;
         return;
     }
-    if (drawn == state && shown_on == monitor) return;
-
-    MONITORINFO info = {.cbSize = sizeof info};
-    if (!GetMonitorInfoW(monitor, &info)) return;
-    RECT r = info.rcMonitor;
+    // The size too: a game may change the resolution after it took the screen.
+    if (drawn == state && EqualRect(&shown_on, &r)) {
+        explain(game, TRUE, r);
+        raise_sign();
+        return;
+    }
     int size = max(20, (r.bottom - r.top) * (cfg.sign_size ? 40 : 30) / 1080), edge = size / 3;
     BITMAPINFO bitmap = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER), .biWidth = size, .biHeight = -size,
                                        .biPlanes = 1, .biBitCount = 32}};
@@ -107,9 +157,9 @@ static void update(void) {
         UpdateLayeredWindow(window, NULL, &to, &area, dc, &from, 0, &blend, ULW_ALPHA);
         SelectObject(dc, old);
         DeleteObject(image);
-        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        raise_sign();
         drawn = state;
-        shown_on = monitor;
+        shown_on = r;
     }
     DeleteDC(dc);
 }
@@ -124,12 +174,15 @@ void bc_sign(uint32_t sign) {
     if (!window) return;
     KillTimer(window, BACK);
     state = (int)sign;
-    if (sign == BC_SIGN_SAVED || sign == BC_SIGN_FAILED) SetTimer(window, BACK, 2500, NULL);
+    if (sign == BC_SIGN_SAVED || sign == BC_SIGN_FAILED) {
+        SetTimer(window, BACK, 2500, NULL);
+        play_sound(sign);
+    }
     update();
 }
 
 void overlay_open(void) {
-    if (cfg.sign == BC_SHOW_NEVER) return;
+    if (cfg.sign == BC_SHOW_NEVER && cfg.sound == BC_SOUND_NEVER) return;
     WNDCLASSW class = {.lpfnWndProc = on_message, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"BlipSign"};
     RegisterClassW(&class);
     // Never takes the keyboard or the mouse from the game.
@@ -140,9 +193,7 @@ void overlay_open(void) {
     if (!GetEnvironmentVariableW(L"BLIP_SIGN_IN_CLIP", NULL, 0) && !SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE)) {
         // A sign that ends up in clips is worse than none.
         logf_("Windows can't hide the sign from clips, so it stays off.");
-        DestroyWindow(window);
-        window = NULL;
-        return;
+        cfg.sign = BC_SHOW_NEVER;
     }
     SetTimer(window, LOOK, 1000, NULL);
 }

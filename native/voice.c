@@ -168,7 +168,7 @@ BOOL voice_open(void) {
     snprintf(asr, sizeof asr, "%s\\voice\\en.tzf", folder);
     snprintf(vad, sizeof vad, "%s\\voice\\silero_vad.onnx", folder);
     int64_t began = now();
-    engine = bv_open(asr, vad, "clip that shit", error, sizeof error);
+    engine = bv_open(asr, vad, "clip that", error, sizeof error);
     if (!engine) {
         logf_("Voice is off: %s", error);
         return FALSE;

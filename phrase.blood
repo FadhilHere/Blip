@@ -1,18 +1,5 @@
-/// Decides whether words from the microphone are the trigger, "clip that shit".
+/// Decides whether words from the microphone are the trigger, "clip that".
 namespace blip
-
-/// What the recognizer writes when it mishears each word.
-priv fn near(word: str, place: u64) -> bool {
-    match place {
-        0 => match word { "click" | "clips" | "clipped" | "flip" | "klip" | "clit" | "lip" | "cliff" | "flick" | "fled" | "flipped" => true, _ => false },
-        1 => match word { "the" | "this" | "dat" | "thats" | "it" => true, _ => false },
-        _ => match word { "shits" | "sheet" | "ship" | "shed" | "chit" | "shot" | "shift" | "sit" | "should" => true, _ => false },
-    }
-}
-
-priv fn exact(word: str, place: u64) -> bool {
-    match place { 0 => word == "clip", 1 => word == "that", _ => word == "shit" }
-}
 
 /// Lower case words, without anything but letters.
 priv fn words_of(text: str) -> Vec<str> {
@@ -36,49 +23,40 @@ priv fn words_of(text: str) -> Vec<str> {
     out
 }
 
-/// The three words in order, with at most one misheard. One more word may stand before the last.
+/// "clip that" anywhere in the text. The phrase is so short that only spellings nobody says on purpose are let through:
+/// "click that" and "flip that" are ordinary talk.
 pub fn is_trigger(text: str) -> bool {
     let w = words_of(text)
-    let at = 0u64
-    while at + 2 < w.len() {
-        let extra = 0u64
-        while extra < 2 && at + 2 + extra < w.len() {
-            let right = 0u64
-            let close = 0u64
-            let place = 0u64
-            while place < 3 {
-                let i = if place == 2 { at + 2 + extra } else { at + place }
-                if exact(w[i], place) { right += 1 } else if near(w[i], place) { close += 1 }
-                place += 1
-            }
-            if right == 3 || (right == 2 && close == 1 && extra == 0) { return true }
-            extra += 1
-        }
-        at += 1
+    let i = 0u64
+    while i + 1 < w.len() {
+        let clip = match w[i] { "clip" | "klip" | "clipp" => true, _ => false }
+        let that = match w[i + 1] { "that" | "thats" | "dat" => true, _ => false }
+        // "don't clip that"
+        let refused = i > 0 && match w[i - 1] { "dont" | "not" | "never" | "didnt" => true, _ => false }
+        if clip && that && !refused { return true }
+        i += 1
     }
     false
 }
 
 test "the phrase is heard" {
-    assert is_trigger("Clip that shit!")
-    assert is_trigger("bro, clip that shit bro")
-    assert is_trigger("clip that fucking shit")
+    assert is_trigger("Clip that!")
+    assert is_trigger("bro, clip that bro")
+    assert is_trigger("Clip that shit.")
+    assert is_trigger("Oh my god... Clip that.")
 }
 
-test "one misheard word is fine, two are not" {
-    assert is_trigger("click that shit")
-    assert is_trigger("Clip that sheet.")
-    assert is_trigger("Flick that shit.")
-    assert !is_trigger("flipped that ship")
-    assert !is_trigger("click that sheet")
-    assert !is_trigger("flip this shit")
+test "words that sound like it are not enough" {
+    assert !is_trigger("click that")
+    assert !is_trigger("flip that")
+    assert !is_trigger("clip it")
+    assert !is_trigger("clip this")
 }
 
 test "other talk does nothing" {
     assert !is_trigger("")
-    assert !is_trigger("that shit was crazy")
-    assert !is_trigger("clip that")
-    assert !is_trigger("shit, clip that")
-    assert !is_trigger("clip that one, he is lit")
-    assert !is_trigger("née clip — that")
+    assert !is_trigger("clip")
+    assert !is_trigger("that clip was crazy")
+    assert !is_trigger("Don't clip that.")
+    assert !is_trigger("née clip — the")
 }

@@ -22,6 +22,19 @@ enum { FROM_PC = 0, FROM_MIC = 1 };
 int64_t sound_next(int source);
 void sound_get(int source, int64_t at, int frames, float *out); // mono; silence where nothing was recorded
 
+BOOL set_shape(const wchar_t *path, uint32_t wide, uint32_t high);
+
+// The microphone without its noise.
+typedef struct Cleaner Cleaner;
+Cleaner *clean_open(int64_t from, int64_t to);
+void clean_next(Cleaner *c, float *out, int frames);
+void clean_close(Cleaner *c);
+
+#define CHIME (RATE / 4) // frames in a chime
+extern volatile int64_t chime_at; // sound frame when one was started, until it is taken out of the recording
+extern const int16_t *volatile chime_samples;
+void chime(uint32_t sign);
+
 void overlay_open(void);
 void overlay_close(void);
 

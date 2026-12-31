@@ -19,6 +19,9 @@ enum { BC_H264 = 0, BC_HEVC = 1, BC_AV1 = 2 };
 enum { BC_SIGN_OFF = 0, BC_SIGN_READY = 1, BC_SIGN_SAVING = 2, BC_SIGN_SAVED = 3, BC_SIGN_FAILED = 4 };
 enum { BC_SHOW_NEVER = 0, BC_SHOW_ON_SAVE = 1, BC_SHOW_ALWAYS = 2 };
 
+// Sounds. AUTO is only in a game that hides the sign.
+enum { BC_SOUND_NEVER = 0, BC_SOUND_AUTO = 1, BC_SOUND_ALWAYS = 2 };
+
 typedef struct BcConfig {
     uint32_t fps;
     uint32_t mbps;           // for H.264; HEVC gets two thirds and AV1 half
@@ -31,6 +34,10 @@ typedef struct BcConfig {
     uint32_t sign_corner;    // 0 top left, 1 top right, 2 bottom left, 3 bottom right
     uint32_t sign_size;      // 0 small, 1 medium
     uint32_t sign_everywhere; // for tests: also without a game
+    uint32_t shape_wide;     // the shape new clips are shown in, 0:0 for that of the screen
+    uint32_t shape_high;
+    uint32_t sound;          // BC_SOUND_...
+    uint32_t clean_mic;      // takes steady noise out of the microphone in clips
 } BcConfig;
 
 typedef struct BcStats {
@@ -58,4 +65,5 @@ void bc_log(const char *text);
 void bc_sign(uint32_t sign);
 int32_t bc_heard(uint8_t *out, size_t size);         // what was said, returns its length
 int32_t bc_heard_from_pc(uint8_t *out, size_t size); // what the PC played during it
+int32_t bc_shape(const char *path, uint32_t wide, uint32_t high); // changes how a finished clip is shown
 void bc_test_sound(uint32_t source, const char *path);

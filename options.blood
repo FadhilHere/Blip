@@ -8,6 +8,10 @@ pub enum Codec { H264, Hevc, Av1 }
 @derive(Copy, std.Eq, std.Show)
 pub enum Sign { Never, OnSave, Always }
 
+/// When Blip makes a sound. `Auto` is only where a game hides the sign.
+@derive(Copy, std.Eq, std.Show)
+pub enum Sound { Never, Auto, Always }
+
 @derive(std.Eq, std.Show)
 pub struct Options {
     pub fps: u32,
@@ -20,11 +24,19 @@ pub struct Options {
     pub self_test: u32,
     /// Seconds between two lines of numbers in the log.
     pub stats: u32,
-    /// Listens for "clip that shit".
+    /// Listens for "clip that".
     pub voice: bool,
     pub sign: Sign,
+    pub sound: Sound,
+    /// Takes steady noise out of the microphone.
+    pub clean_mic: bool,
     /// 0 top left, 1 top right, 2 bottom left, 3 bottom right.
     pub corner: u32,
+    /// The shape clips are shown in, like 4 and 3. 0 is that of the screen.
+    pub wide: u32,
+    pub high: u32,
+    /// Changes the shape of this clip and quits. "last" is the newest one.
+    pub reshape: str,
     /// The rest is for tests.
     pub sign_everywhere: bool,
     pub log_heard: bool,
@@ -35,7 +47,7 @@ pub struct Options {
 pub enum BadOption { Unknown { name: str }, Value { name: str } }
 
 pub fn defaults() -> Options {
-    Options { fps: 60, mbps: 20, codec: .Hevc, seconds: 60, mic: true, self_test: 0, stats: 60, voice: true, sign: .Always, corner: 1, sign_everywhere: false, log_heard: false, test_mic: "", test_pc: "" }
+    Options { fps: 60, mbps: 20, codec: .Hevc, seconds: 60, mic: true, self_test: 0, stats: 60, voice: true, sign: .Always, sound: .Auto, clean_mic: true, corner: 1, wide: 0, high: 0, reshape: "", sign_everywhere: false, log_heard: false, test_mic: "", test_pc: "" }
 }
 
 priv fn number(args: Vec<str>, at: u64, low: u64, high: u64) -> u32 fails { BadOption } {
@@ -72,6 +84,22 @@ pub fn parse(args: Vec<str>) -> Options fails { BadOption } {
                 "never" => .Never,
                 _ => fail .Value { name: args[i].clone() },
             },
+            "--raw-mic" => { o.clean_mic = false; step = 1 }
+            "--sound" => o.sound = match word(args, i)? {
+                "always" => .Always,
+                "auto" => .Auto,
+                "never" => .Never,
+                _ => fail .Value { name: args[i].clone() },
+            },
+            "--shape" => match word(args, i)? {
+                "screen" => { o.wide = 0; o.high = 0 }
+                "4:3" => { o.wide = 4; o.high = 3 }
+                "5:4" => { o.wide = 5; o.high = 4 }
+                "16:10" => { o.wide = 16; o.high = 10 }
+                "16:9" => { o.wide = 16; o.high = 9 }
+                _ => fail .Value { name: args[i].clone() },
+            },
+            "--reshape" => o.reshape = word(args, i)?,
             "--corner" => o.corner = number(args, i, 0, 3)?,
             "--sign-everywhere" => { o.sign_everywhere = true; step = 1 }
             "--log-heard" => { o.log_heard = true; step = 1 }
@@ -93,9 +121,15 @@ test "options are read" {
     assert o.fps == 100 && !o.mic && o.codec == .Av1 && o.seconds == 30
 }
 
+test "a clip can get another shape" {
+    let o = parse(["--reshape", "last", "--shape", "4:3"])?
+    assert o.reshape == "last" && o.wide == 4 && o.high == 3
+}
+
 test "bad options are refused" {
     assert (try parse(["--fps", "9"])).is_err()
     assert (try parse(["--fps"])).is_err()
     assert (try parse(["--nope"])).is_err()
     assert (try parse(["--sign", "maybe"])).is_err()
+    assert (try parse(["--shape", "3:4"])).is_err()
 }

@@ -510,7 +510,7 @@ kbd{font:12px/18px "Segoe UI Variable Text","Segoe UI",sans-serif;padding:1px 6p
     <div class="ticks num" id="ticks" aria-hidden="true"></div>
     <div class="save">
       <div class="seg num" id="presets" role="group" aria-label="Pilih panjang cepat"></div>
-      <button class="btn pri big num" id="save"><span id="saveT"></span><span class="kbd" data-hk>Ctrl+F10</span></button>
+      <button class="btn pri big num" id="save"><span id="saveT"></span><span class="kbd" data-hk>F10</span></button>
     </div>
   </div>
 
@@ -548,7 +548,7 @@ kbd{font:12px/18px "Segoe UI Variable Text","Segoe UI",sans-serif;padding:1px 6p
       <div class="seg num" id="lens" role="group" aria-label="Panjang Replay">
         <button data-l="30">30 detik</button><button data-l="60">60 detik</button><button data-l="120">2 menit</button></div>
       <p class="sub num" id="ramN" style="margin-top:8px"></p>
-      <div class="row" style="margin-top:16px"><div><div class="lab">Hotkey simpan</div><div class="sub num" id="hkT" data-hk>Ctrl+F10</div></div><button class="btn" id="hkB">Ubah</button></div>
+      <div class="row" style="margin-top:16px"><div><div class="lab">Hotkey simpan</div><div class="sub num" id="hkT" data-hk>F10</div></div><button class="btn" id="hkB">Ubah</button></div>
       <h2 class="lab sec">Indikator di game</h2>
       <div data-indbox></div>
       <div class="row" style="margin-top:10px"><p class="sub">Cuma kamu yang lihat, tidak masuk clip.</p><button class="btn" data-live>Lihat saat main</button></div>
@@ -597,7 +597,7 @@ kbd{font:12px/18px "Segoe UI Variable Text","Segoe UI",sans-serif;padding:1px 6p
   <div class="dock">
     <div>
       <div class="top"><button class="btn back" id="gBack" title="Kembali (Esc)"><svg class="i"><use href="#s-back"/></svg>Kembali ke desktop</button><button class="btn" id="gBare" style="height:34px"><svg class="i"><use href="#s-full"/></svg>Layar penuh</button></div>
-      <div class="do"><button class="btn pri" id="gSave">Simpan clip<span class="kbd" data-hk>Ctrl+F10</span></button><button class="btn" id="gSay"><svg class="i"><use href="#s-mic"/></svg><span id="gSayT"></span></button></div>
+      <div class="do"><button class="btn pri" id="gSave">Simpan clip<span class="kbd" data-hk>F10</span></button><button class="btn" id="gSay"><svg class="i"><use href="#s-mic"/></svg><span id="gSayT"></span></button></div>
       <div class="seg" id="states" role="group" aria-label="Lihat keadaan logo"><button data-s="ready">Siap</button><button data-s="saving">Menyimpan</button><button data-s="saved">Tersimpan</button><button data-s="fail">Gagal</button><button data-s="off">Mati</button></div>
       <p id="say" role="status"></p>
     </div>
@@ -759,12 +759,12 @@ let clips=[
  [F,day(2,22,18),27,'hotkey','f3'],[M,day(2,21,3),60,'suara','m2'],[V,day(2,20,29),36,'suara','v4'],[M,day(2,19,12),52,'hotkey','m3']
 ].map((c,i)=>({id:i+1,game:c[0],at:c[1],len:c[2],src:c[3],sc:c[4],br:16,res:'1080p'})).sort((a,b)=>b.at-a.at);
 let heard=[
- {q:'clip that shit',ok:1,why:'Diterima, clip disimpan',at:now-5*MIN},
+ {q:'clip that',ok:1,why:'Diterima, clip disimpan',at:now-5*MIN},
  {q:'click that sheet',ok:0,why:'Diabaikan: dua kata meleset',at:now-12*MIN},
- {q:'clip that shit',ok:0,why:'Diabaikan: terdengar dari speaker',at:now-31*MIN},
- {q:'clip that',ok:0,why:'Diabaikan: frasa belum lengkap',at:now-74*MIN},
- {q:'clip that shit',ok:1,why:'Diterima, clip disimpan',at:now-87*MIN}];
-let on=true,voice=true,max=60,filled=60,sel=60,phrase='clip that shit',hot={ctrl:true,shift:false,alt:false,key:'F10'};
+ {q:'clip that',ok:0,why:'Diabaikan: terdengar dari speaker',at:now-31*MIN},
+ {q:'click that',ok:0,why:'Diabaikan: bukan frasanya',at:now-74*MIN},
+ {q:'clip that',ok:1,why:'Diterima, clip disimpan',at:now-87*MIN}];
+let on=true,voice=true,max=60,filled=60,sel=60,phrase='clip that',hot={ctrl:false,shift:false,alt:false,key:'F10'};
 let br=16,fps=60,res='1080p',q='seimbang',cal=3,listening='',lt=0,hotUntil=0;
 const Q={ringan:{fps:30,br:8,res:'720p'},seimbang:{fps:60,br:16,res:'1080p'},tajam:{fps:60,br:30,res:'1440p'}};
 const PRE={30:[10,20,30],60:[15,30,60],120:[30,60,120]};

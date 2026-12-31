@@ -6,11 +6,11 @@ Package {
     ffi: Ffi {
         symbols: ["bc_*"]
         windows: Link {
-            c_sources: ["native/engine.c", "native/overlay.c", "native/voice.c"]
+            c_sources: ["native/engine.c", "native/overlay.c", "native/voice.c", "native/shape.c", "native/chime.c", "native/clean.c"]
             include_dirs: ["native", "voice"]
             lib_dirs: ["voice"]
             c_flags: ["-std=c23", "-O2", "-Wno-missing-braces"]
-            libs: ["mfplat", "mfreadwrite", "mfuuid", "mf", "d3d11", "dxgi", "dxguid", "ole32", "oleaut32", "uuid", "user32", "gdi32", "runtimeobject", "bloodvoice", "kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "synchronization"]
+            libs: ["mfplat", "mfreadwrite", "mfuuid", "mf", "d3d11", "dxgi", "dxguid", "ole32", "oleaut32", "uuid", "user32", "shell32", "winmm", "gdi32", "runtimeobject", "bloodvoice", "kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "synchronization"]
         }
     }
 }
