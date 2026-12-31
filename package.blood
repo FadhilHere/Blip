@@ -1,0 +1,16 @@
+/// A very light instant replay recorder for games.
+Package {
+    name: "blip"
+    version: "0.1.0"
+    entry: "blip.main"
+    ffi: Ffi {
+        symbols: ["bc_*"]
+        windows: Link {
+            c_sources: ["native/engine.c", "native/overlay.c", "native/voice.c"]
+            include_dirs: ["native", "voice"]
+            lib_dirs: ["voice"]
+            c_flags: ["-std=c23", "-O2", "-Wno-missing-braces"]
+            libs: ["mfplat", "mfreadwrite", "mfuuid", "mf", "d3d11", "dxgi", "dxguid", "ole32", "oleaut32", "uuid", "user32", "gdi32", "runtimeobject", "bloodvoice", "kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "synchronization"]
+        }
+    }
+}

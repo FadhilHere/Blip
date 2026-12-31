@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/blip
+!voice/bloodvoice.lib
+design/mockup-[abc].*
+voice/target/
+/build/

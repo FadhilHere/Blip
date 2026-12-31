@@ -1,0 +1,101 @@
+/// What the user can choose on the command line.
+namespace blip
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Codec { H264, Hevc, Av1 }
+
+/// When the sign over the game shows.
+@derive(Copy, std.Eq, std.Show)
+pub enum Sign { Never, OnSave, Always }
+
+@derive(std.Eq, std.Show)
+pub struct Options {
+    pub fps: u32,
+    pub mbps: u32,
+    pub codec: Codec,
+    /// Length of the replay.
+    pub seconds: u32,
+    pub mic: bool,
+    /// Saves one clip after this many seconds and quits. 0 is off.
+    pub self_test: u32,
+    /// Seconds between two lines of numbers in the log.
+    pub stats: u32,
+    /// Listens for "clip that shit".
+    pub voice: bool,
+    pub sign: Sign,
+    /// 0 top left, 1 top right, 2 bottom left, 3 bottom right.
+    pub corner: u32,
+    /// The rest is for tests.
+    pub sign_everywhere: bool,
+    pub log_heard: bool,
+    pub test_mic: str,
+    pub test_pc: str,
+}
+
+pub enum BadOption { Unknown { name: str }, Value { name: str } }
+
+pub fn defaults() -> Options {
+    Options { fps: 60, mbps: 20, codec: .Hevc, seconds: 60, mic: true, self_test: 0, stats: 60, voice: true, sign: .Always, corner: 1, sign_everywhere: false, log_heard: false, test_mic: "", test_pc: "" }
+}
+
+priv fn number(args: Vec<str>, at: u64, low: u64, high: u64) -> u32 fails { BadOption } {
+    let name = args[at].clone()
+    if at + 1 >= args.len() { fail .Value { name: name } }
+    let n = std.num.parse_u64(args[at + 1]) ?? std.u64.MAX
+    if n < low || n > high { fail .Value { name: name } }
+    n.to_u32()
+}
+
+priv fn word(args: Vec<str>, at: u64) -> str fails { BadOption } {
+    if at + 1 >= args.len() { fail .Value { name: args[at].clone() } }
+    args[at + 1].clone()
+}
+
+pub fn parse(args: Vec<str>) -> Options fails { BadOption } {
+    let o = defaults()
+    let i = 0u64
+    while i < args.len() {
+        let step = 2u64
+        match args[i] {
+            "--fps" => o.fps = number(args, i, 10, 240)?,
+            "--mbps" => o.mbps = number(args, i, 1, 200)?,
+            "--seconds" => o.seconds = number(args, i, 5, 1200)?,
+            "--stats" => o.stats = number(args, i, 1, 3600)?,
+            "--self-test" => o.self_test = number(args, i, 3, 3600)?,
+            "--h264" => { o.codec = .H264; step = 1 }
+            "--av1" => { o.codec = .Av1; step = 1 }
+            "--no-mic" => { o.mic = false; step = 1 }
+            "--no-voice" => { o.voice = false; step = 1 }
+            "--sign" => o.sign = match word(args, i)? {
+                "always" => .Always,
+                "save" => .OnSave,
+                "never" => .Never,
+                _ => fail .Value { name: args[i].clone() },
+            },
+            "--corner" => o.corner = number(args, i, 0, 3)?,
+            "--sign-everywhere" => { o.sign_everywhere = true; step = 1 }
+            "--log-heard" => { o.log_heard = true; step = 1 }
+            "--test-mic" => o.test_mic = word(args, i)?,
+            "--test-pc" => o.test_pc = word(args, i)?,
+            _ => fail .Unknown { name: args[i].clone() },
+        }
+        i += step
+    }
+    o
+}
+
+test "no arguments give the defaults" {
+    assert parse([])? == defaults()
+}
+
+test "options are read" {
+    let o = parse(["--fps", "100", "--no-mic", "--av1", "--seconds", "30"])?
+    assert o.fps == 100 && !o.mic && o.codec == .Av1 && o.seconds == 30
+}
+
+test "bad options are refused" {
+    assert (try parse(["--fps", "9"])).is_err()
+    assert (try parse(["--fps"])).is_err()
+    assert (try parse(["--nope"])).is_err()
+    assert (try parse(["--sign", "maybe"])).is_err()
+}

@@ -1,0 +1,1444 @@
+// Screen -> GPU conversion -> hardware encoder -> replay in RAM -> MP4. See engine.h.
+// Several lessons (marked "Crust") come from github.com/kleo6647/Crust, MIT.
+#define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
+#define INITGUID
+#include <windows.h>
+#include <initguid.h>
+#include <d3d11_1.h>
+#include <d3d10.h>
+#include <dxgi1_2.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+#include <mftransform.h>
+#include <codecapi.h>
+#include <icodecapi.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <avrt.h>
+#include <psapi.h>
+#include <roapi.h>
+#include <winstring.h>
+#include <windows.foundation.h>
+#include <windows.graphics.capture.h>
+#include <windows.graphics.directx.direct3d11.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include "internal.h"
+
+typedef __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePoolStatics2 PoolStatics;
+typedef __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePool Pool;
+typedef __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFrame Frame;
+typedef __x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession Session;
+typedef __x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession3 Session3;
+typedef __x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession5 Session5;
+typedef __x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureItem Item;
+typedef __x_ABI_CWindows_CGraphics_CDirectX_CDirect3D11_CIDirect3DDevice WinrtDevice;
+typedef __x_ABI_CWindows_CGraphics_CDirectX_CDirect3D11_CIDirect3DSurface WinrtSurface;
+typedef __x_ABI_CWindows_CGraphics_CSizeInt32 Size;
+typedef __x_ABI_CWindows_CFoundation_CTimeSpan TimeSpan;
+typedef __x_ABI_CWindows_CFoundation_CIClosable Closable;
+
+static const GUID ID_PoolStatics = {0x589b103f, 0x6bbc, 0x5df5, {0xa9, 0x91, 0x02, 0xe2, 0x8b, 0x3b, 0x66, 0xd5}};
+static const GUID ID_Item = {0x79c3f95b, 0x31f7, 0x4ec2, {0xa4, 0x64, 0x63, 0x2e, 0xf5, 0xd3, 0x07, 0x60}};
+static const GUID ID_Session3 = {0xf2cdd966, 0x22ae, 0x5ea1, {0x95, 0x96, 0x3a, 0x28, 0x93, 0x44, 0xc3, 0xbe}};
+static const GUID ID_Session5 = {0x67c0ea62, 0x1f85, 0x5061, {0x92, 0x5a, 0x23, 0x9b, 0xe0, 0xac, 0x09, 0xcb}};
+static const GUID ID_Closable = {0x30d5a829, 0x7fa4, 0x4026, {0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e}};
+static const GUID ID_WinrtDevice = {0xa37624ab, 0x8d5f, 0x4650, {0x9d, 0x3e, 0x9e, 0xae, 0x3d, 0x9b, 0xc6, 0x70}};
+static const GUID ID_ItemInterop = {0x3628e81b, 0x3cac, 0x4c60, {0xb7, 0xf4, 0x23, 0xce, 0x0e, 0x0c, 0x33, 0x56}};
+static const GUID ID_DxgiAccess = {0xa9b3d012, 0x3df2, 0x4ee3, {0xb8, 0xd1, 0x86, 0x95, 0xf4, 0x57, 0xd3, 0xc1}};
+
+// The SDK declares these but no library defines them for C.
+#define CODEC_ID(name) const GUID CODECAPI_##name = {STATIC_CODECAPI_##name}
+CODEC_ID(AVEncCommonRateControlMode);
+CODEC_ID(AVEncCommonMeanBitRate);
+CODEC_ID(AVEncCommonMaxBitRate);
+CODEC_ID(AVEncMPVGOPSize);
+CODEC_ID(AVEncMPVDefaultBPictureCount);
+CODEC_ID(AVLowLatencyMode);
+const GUID IID_ICodecAPI = {0x901db4c7, 0x31ce, 0x41a2, {0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda}};
+const GUID CLSID_MMDeviceEnumerator = {0xbcde0395, 0xe52f, 0x467c, {0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}};
+const GUID IID_IMMDeviceEnumerator = {0xa95664d2, 0x9614, 0x4f35, {0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}};
+const GUID IID_IAudioClient = {0x1cb9ad4c, 0xdbfa, 0x4c32, {0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2}};
+const GUID IID_IAudioCaptureClient = {0xc8adbd64, 0xe71e, 0x48a0, {0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17}};
+
+// The SDK only has these two for C++.
+typedef struct ItemInterop ItemInterop;
+typedef struct {
+    HRESULT(STDMETHODCALLTYPE *QueryInterface)(ItemInterop *, REFIID, void **);
+    ULONG(STDMETHODCALLTYPE *AddRef)(ItemInterop *);
+    ULONG(STDMETHODCALLTYPE *Release)(ItemInterop *);
+    HRESULT(STDMETHODCALLTYPE *CreateForWindow)(ItemInterop *, HWND, REFIID, void **);
+    HRESULT(STDMETHODCALLTYPE *CreateForMonitor)(ItemInterop *, HMONITOR, REFIID, void **);
+} ItemInteropVtbl;
+struct ItemInterop { const ItemInteropVtbl *lpVtbl; };
+
+typedef struct DxgiAccess DxgiAccess;
+typedef struct {
+    HRESULT(STDMETHODCALLTYPE *QueryInterface)(DxgiAccess *, REFIID, void **);
+    ULONG(STDMETHODCALLTYPE *AddRef)(DxgiAccess *);
+    ULONG(STDMETHODCALLTYPE *Release)(DxgiAccess *);
+    HRESULT(STDMETHODCALLTYPE *GetInterface)(DxgiAccess *, REFIID, void **);
+} DxgiAccessVtbl;
+struct DxgiAccess { const DxgiAccessVtbl *lpVtbl; };
+
+HRESULT WINAPI CreateDirect3D11DeviceFromDXGIDevice(IDXGIDevice *device, IInspectable **out);
+
+#define RELEASE(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
+#define TRY(x) do { hr = (x); if (FAILED(hr)) { where = __LINE__; goto done; } } while (0)
+
+BcConfig cfg;
+static volatile LONG stopping;
+DWORD main_thread;
+HANDLE stop_event;
+static HANDLE video_thread, audio_thread;
+static volatile LONG saves_running, stopped;
+
+int64_t now(void) {
+    static LARGE_INTEGER rate;
+    LARGE_INTEGER t;
+    if (!rate.QuadPart) QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&t);
+    return t.QuadPart / rate.QuadPart * SECOND + t.QuadPart % rate.QuadPart * SECOND / rate.QuadPart;
+}
+
+// ---- Log -------------------------------------------------------------------------------------------------
+
+static HANDLE log_file = INVALID_HANDLE_VALUE;
+
+static void widen(const char *text, wchar_t *out, int size) {
+    if (!MultiByteToWideChar(CP_UTF8, 0, text, -1, out, size)) out[0] = 0;
+}
+
+void bc_log_open(const char *path) {
+    wchar_t wide[1024];
+    widen(path, wide, 1024);
+    log_file = CreateFileW(wide, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
+}
+
+void bc_log(const char *text) {
+    char line[1200];
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    int n = snprintf(line, sizeof line, "%04d-%02d-%02d %02d:%02d:%02d  %s\r\n", t.wYear, t.wMonth, t.wDay, t.wHour,
+                     t.wMinute, t.wSecond, text);
+    if (n > (int)sizeof line - 1) n = sizeof line - 1;
+    DWORD done;
+    if (log_file != INVALID_HANDLE_VALUE) WriteFile(log_file, line, n, &done, NULL);
+    HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (console && console != INVALID_HANDLE_VALUE) WriteFile(console, line, n, &done, NULL);
+}
+
+static _Thread_local BOOL quiet; // set while the same failure repeats
+
+void logf_(const char *format, ...) {
+    if (quiet) return;
+    char text[1024];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    bc_log(text);
+}
+
+// ---- Replay ----------------------------------------------------------------------------------------------
+// Packets live in 1 MB chunks that go back to Windows when nothing uses them, so RAM follows what the encoder
+// really makes. A save pins the chunks it needs, so nothing is copied and recording never waits for the disk.
+
+#define CHUNK (1024 * 1024)
+
+typedef struct {
+    LONG refs; // one per packet, one per packet of a running save, one while it is being filled
+    uint32_t used, size;
+} Chunk;
+
+typedef struct {
+    uint32_t width, height, fps, bitrate, codec, header_size;
+    uint8_t header[512]; // SPS and PPS (and the VPS of HEVC)
+} Format;
+
+typedef struct {
+    int64_t pts;
+    Chunk *chunk;
+    uint32_t offset, size;
+    const Format *format; // never freed: a few hundred bytes for each encoder session
+    uint8_t key;
+} Packet;
+
+static SRWLOCK ring_lock = SRWLOCK_INIT;
+static Packet *ring;
+static uint32_t ring_size, ring_first, ring_count;
+static uint64_t ring_bytes;
+static Chunk *filling, *spare;
+
+static Packet *ring_at(uint32_t i) { return &ring[(ring_first + i) % ring_size]; }
+
+static void chunk_release(Chunk *c) { // with the lock held
+    if (--c->refs) return;
+    if (!spare && c->size == CHUNK) {
+        spare = c;
+    } else {
+        VirtualFree(c, 0, MEM_RELEASE);
+    }
+}
+
+static Chunk *chunk_for(uint32_t bytes) { // with the lock held
+    if (filling && filling->size - filling->used >= bytes) return filling;
+    if (filling) chunk_release(filling);
+    uint32_t size = max(CHUNK, (bytes + sizeof(Chunk) + 65535) & ~65535u);
+    if (spare && size == CHUNK) {
+        filling = spare;
+        spare = NULL;
+    } else {
+        filling = VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!filling) return NULL;
+    }
+    filling->refs = 1;
+    filling->size = size;
+    filling->used = sizeof(Chunk);
+    return filling;
+}
+
+static void ring_drop_first(void) {
+    Packet *p = ring_at(0);
+    ring_bytes -= p->size;
+    chunk_release(p->chunk);
+    ring_first = (ring_first + 1) % ring_size;
+    ring_count--;
+}
+
+static void ring_push(const Format *format, int64_t pts, BOOL key, const uint8_t *data, uint32_t size) {
+    AcquireSRWLockExclusive(&ring_lock);
+    if (key) {
+        // Playback starts on a keyframe, so only whole groups go.
+        int64_t oldest = pts - (int64_t)cfg.seconds * SECOND;
+        for (;;) {
+            uint32_t next = 1;
+            while (next < ring_count && !ring_at(next)->key) next++;
+            // The second test is for a gap, like after sleep: the old side of it must not wait for the new one to age.
+            if (next >= ring_count || (ring_at(next)->pts > oldest && ring_at(next - 1)->pts > oldest)) break;
+            while (next--) ring_drop_first();
+        }
+    }
+    if (ring_count == ring_size) ring_drop_first();
+    Chunk *c = chunk_for(size);
+    if (c) {
+        Packet *p = ring_at(ring_count++);
+        *p = (Packet){.pts = pts, .chunk = c, .offset = c->used, .size = size, .format = format, .key = key != 0};
+        memcpy((uint8_t *)c + c->used, data, size);
+        c->used += size;
+        c->refs++;
+        ring_bytes += size;
+    }
+    ReleaseSRWLockExclusive(&ring_lock);
+}
+
+// ---- Sound -----------------------------------------------------------------------------------------------
+// Each source has its own ring, indexed by time, so gaps, drift and mixing need no bookkeeping: frame n of either
+// ring was heard at n / 48000 seconds on the performance counter clock.
+
+#define DRIFT (RATE / 25) // 40 ms
+
+typedef struct {
+    const char *name;
+    const char *test_file; // plays this instead of a device
+    EDataFlow flow;
+    uint32_t channels;
+    int16_t *data;
+    int64_t size;  // in frames
+    int64_t next;  // the first frame that has not been heard yet
+    int64_t first; // the first frame that was heard
+    int64_t offset;
+    int64_t skipped; // frames in a row that came too late to use
+    IAudioClient *client;
+    IAudioCaptureClient *source;
+    wchar_t *id;
+    HRESULT last_error;
+} Track;
+
+static SRWLOCK sound_lock = SRWLOCK_INIT;
+static Track pc = {.name = "PC sound", .flow = eRender, .channels = 2};
+static Track mic = {.name = "Microphone", .flow = eCapture, .channels = 1};
+
+static int64_t to_frame(int64_t time) { return time / 1250 * 6 + time % 1250 * 6 / 1250; }
+
+static void track_write(Track *t, int64_t at, const int16_t *data, int64_t frames) { // with the lock held
+    while (frames > 0) {
+        int64_t place = at % t->size, n = min(frames, t->size - place);
+        size_t bytes = (size_t)(n * t->channels) * 2;
+        int16_t *to = t->data + place * t->channels;
+        if (data) {
+            memcpy(to, data, bytes);
+            data += n * t->channels;
+        } else {
+            memset(to, 0, bytes);
+        }
+        at += n;
+        frames -= n;
+    }
+}
+
+static void track_silence_until(Track *t, int64_t frame) {
+    if (frame <= t->next) return;
+    int64_t from = max(t->next, frame - t->size);
+    track_write(t, from, NULL, frame - from);
+    t->next = frame;
+}
+
+static void track_push(Track *t, int64_t at, const int16_t *data, int64_t frames) {
+    AcquireSRWLockExclusive(&sound_lock);
+    int64_t gap = at - t->next;
+    if (gap > DRIFT) track_silence_until(t, at);
+    if (gap < -DRIFT) { // already covered
+        int64_t skip = min(-gap, frames);
+        t->skipped += skip;
+        // One wrong time from the device must not silence it for good.
+        if (t->skipped > RATE) t->offset = t->skipped = 0;
+        if (data) data += skip * t->channels;
+        frames -= skip;
+    }
+    if (frames > 0) t->skipped = 0;
+    track_write(t, t->next, data, frames);
+    t->next += frames;
+    ReleaseSRWLockExclusive(&sound_lock);
+}
+
+static void track_close(Track *t) {
+    if (t->client) IAudioClient_Stop(t->client);
+    RELEASE(t->source);
+    RELEASE(t->client);
+    CoTaskMemFree(t->id);
+    t->id = NULL;
+}
+
+// Opens the default device, or does nothing while it is still the same one.
+static HRESULT track_follow(Track *t, IMMDeviceEnumerator *devices) {
+    HRESULT hr;
+    int where = 0;
+    IMMDevice *device = NULL;
+    wchar_t *id = NULL;
+    TRY(IMMDeviceEnumerator_GetDefaultAudioEndpoint(devices, t->flow, eConsole, &device));
+    TRY(IMMDevice_GetId(device, &id));
+    if (t->client && t->id && !wcscmp(id, t->id)) goto done;
+    track_close(t);
+    TRY(IMMDevice_Activate(device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&t->client));
+    WAVEFORMATEX format = {.wFormatTag = WAVE_FORMAT_PCM, .nChannels = (WORD)t->channels, .nSamplesPerSec = RATE,
+                           .nAvgBytesPerSec = RATE * t->channels * 2, .nBlockAlign = (WORD)(t->channels * 2),
+                           .wBitsPerSample = 16};
+    DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    if (t->flow == eRender) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+    TRY(IAudioClient_Initialize(t->client, AUDCLNT_SHAREMODE_SHARED, flags, SECOND, 0, &format, NULL));
+    TRY(IAudioClient_GetService(t->client, &IID_IAudioCaptureClient, (void **)&t->source));
+    TRY(IAudioClient_Start(t->client));
+    t->id = id;
+    id = NULL;
+    t->offset = 0;
+    t->last_error = S_OK;
+    logf_("%s: recording", t->name);
+done:
+    (void)where;
+    if (FAILED(hr)) track_close(t);
+    CoTaskMemFree(id);
+    RELEASE(device);
+    return hr;
+}
+
+static HRESULT track_read(Track *t) {
+    if (!t->source) return S_OK;
+    for (;;) {
+        UINT32 frames = 0;
+        HRESULT hr = IAudioCaptureClient_GetNextPacketSize(t->source, &frames);
+        if (FAILED(hr) || !frames) return hr;
+        BYTE *data;
+        DWORD flags;
+        UINT64 time;
+        hr = IAudioCaptureClient_GetBuffer(t->source, &data, &frames, &flags, NULL, &time);
+        if (FAILED(hr)) return hr;
+        int64_t at = t->next;
+        if (!(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) {
+            // Crust: some devices stamp sound up to 200 ms in the future. A packet cannot end after it was read.
+            t->offset = max(t->offset, (int64_t)time + (int64_t)frames * SECOND / RATE - now());
+            at = to_frame((int64_t)time - t->offset);
+        }
+        track_push(t, at, flags & AUDCLNT_BUFFERFLAGS_SILENT ? NULL : (const int16_t *)data, frames);
+        IAudioCaptureClient_ReleaseBuffer(t->source, frames);
+    }
+}
+
+int64_t sound_next(int source) {
+    AcquireSRWLockShared(&sound_lock);
+    int64_t next = source == FROM_MIC ? mic.next : pc.next;
+    ReleaseSRWLockShared(&sound_lock);
+    return next;
+}
+
+void sound_get(int source, int64_t at, int frames, float *out) {
+    const Track *t = source == FROM_MIC ? &mic : &pc;
+    AcquireSRWLockShared(&sound_lock);
+    for (int i = 0; i < frames; i++) {
+        int64_t f = at + i;
+        out[i] = 0;
+        if (!t->data || f < t->first || f >= t->next || f < t->next - t->size) continue;
+        const int16_t *s = t->data + f % t->size * t->channels;
+        out[i] = (t->channels == 2 ? (s[0] + s[1]) / 2 : s[0]) / 32768.0f;
+    }
+    ReleaseSRWLockShared(&sound_lock);
+}
+
+// For tests: a 16 kHz mono 16-bit WAV file takes the place of a device, at the speed of a real one, over and over.
+static char test_files[2][1024];
+
+void bc_test_sound(uint32_t source, const char *path) {
+    Track *t = source == FROM_MIC ? &mic : &pc;
+    strcpy_s(test_files[source & 1], 1024, path);
+    t->test_file = test_files[source & 1];
+}
+
+static DWORD WINAPI test_main(void *track) {
+    Track *t = track;
+    FILE *f = NULL;
+    if (fopen_s(&f, t->test_file, "rb") || !f) {
+        logf_("Can't read %s", t->test_file);
+        return 1;
+    }
+    static _Thread_local int16_t in[1600], out[9600];
+    int64_t at = to_frame(now());
+    while (WaitForSingleObject(stop_event, 20) == WAIT_TIMEOUT) {
+        if (at + 4800 > to_frame(now())) continue;
+        size_t n = fread(in, 2, 1600, f);
+        if (n < 1600) {
+            memset(in + n, 0, (1600 - n) * 2);
+            fseek(f, 44, SEEK_SET);
+        }
+        for (int i = 0; i < 4800; i++) {
+            for (uint32_t c = 0; c < t->channels; c++) out[i * t->channels + c] = in[i / 3];
+        }
+        track_push(t, at, out, 4800);
+        at += 4800;
+    }
+    fclose(f);
+    return 0;
+}
+
+static DWORD WINAPI audio_main(void *unused) {
+    (void)unused;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator *devices = NULL;
+    Track *tracks[2] = {&pc, cfg.mic ? &mic : NULL};
+    for (int i = 0; i < 2; i++) {
+        if (tracks[i] && tracks[i]->test_file) {
+            CloseHandle(CreateThread(NULL, 0, test_main, tracks[i], 0, NULL));
+            tracks[i] = NULL;
+        }
+    }
+    // Windows keeps a second of sound, so ten looks a second lose nothing and cost next to no CPU.
+    for (uint32_t turn = 0; WaitForSingleObject(stop_event, 100) == WAIT_TIMEOUT; turn++) {
+        if (!devices) CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&devices);
+        for (int i = 0; i < 2; i++) {
+            Track *t = tracks[i];
+            if (!t) continue;
+            HRESULT hr = turn % 10 == 0 && devices ? track_follow(t, devices) : S_OK;
+            if (SUCCEEDED(hr)) hr = track_read(t);
+            if (FAILED(hr)) {
+                if (hr != t->last_error) logf_("%s: error 0x%08lx, trying again", t->name, hr);
+                t->last_error = hr;
+                track_close(t);
+            }
+            // Nothing arrives while the PC is silent.
+            int64_t heard = to_frame(now());
+            if (heard - t->next > RATE / 5) {
+                AcquireSRWLockExclusive(&sound_lock);
+                track_silence_until(t, heard - RATE / 10);
+                ReleaseSRWLockExclusive(&sound_lock);
+            }
+        }
+    }
+    track_close(&pc);
+    track_close(&mic);
+    RELEASE(devices);
+    CoUninitialize();
+    return 0;
+}
+
+static BOOL track_alloc(Track *t) {
+    t->size = (int64_t)(cfg.seconds + 10) * RATE;
+    t->data = VirtualAlloc(NULL, (size_t)(t->size * t->channels) * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    t->next = t->first = to_frame(now());
+    return t->data != NULL;
+}
+
+// Mixes `frames` of sound that start at `at` into 16-bit stereo.
+static void sound_mix(int64_t at, int16_t *out, int frames) {
+    AcquireSRWLockShared(&sound_lock);
+    for (int i = 0; i < frames; i++) {
+        int left = 0, right = 0;
+        int64_t f = at + i;
+        if (f >= pc.first && f < pc.next && f >= pc.next - pc.size) {
+            const int16_t *s = pc.data + f % pc.size * 2;
+            left = s[0];
+            right = s[1];
+        }
+        if (mic.data && f >= mic.first && f < mic.next && f >= mic.next - mic.size) {
+            int voice = mic.data[f % mic.size];
+            left += voice;
+            right += voice;
+        }
+        out[i * 2] = (int16_t)min(max(left, -32768), 32767);
+        out[i * 2 + 1] = (int16_t)min(max(right, -32768), 32767);
+    }
+    ReleaseSRWLockShared(&sound_lock);
+}
+
+// ---- Encoder ---------------------------------------------------------------------------------------------
+
+typedef struct {
+    IMFActivate *activate;
+    IMFTransform *transform;
+    IMFMediaEventGenerator *events;
+    IMFVideoSampleAllocatorEx *textures;
+    int wanted; // how many frames it has asked for
+    Format *format;
+    BOOL have_header;
+} Encoder;
+
+static const GUID *subtype_of(uint32_t codec) {
+    return codec == BC_AV1 ? &MFVideoFormat_AV1 : codec == BC_HEVC ? &MFVideoFormat_HEVC : &MFVideoFormat_H264;
+}
+
+static HRESULT set_video(IMFMediaType *t, const Format *f) {
+    IMFMediaType_SetGUID(t, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    IMFMediaType_SetUINT64(t, &MF_MT_FRAME_SIZE, (UINT64)f->width << 32 | f->height);
+    IMFMediaType_SetUINT64(t, &MF_MT_FRAME_RATE, (UINT64)f->fps << 32 | 1);
+    IMFMediaType_SetUINT64(t, &MF_MT_PIXEL_ASPECT_RATIO, 1ULL << 32 | 1);
+    IMFMediaType_SetUINT32(t, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    IMFMediaType_SetUINT32(t, &MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    IMFMediaType_SetUINT32(t, &MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+    IMFMediaType_SetUINT32(t, &MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+    return IMFMediaType_SetUINT32(t, &MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+}
+
+static void set_codec(ICodecAPI *codec, const GUID *key, VARTYPE type, ULONG value) {
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = type;
+    if (type == VT_BOOL) v.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE; else v.ulVal = value;
+    ICodecAPI_SetValue(codec, key, &v); // brands support different settings, so a refused one is skipped
+}
+
+static HRESULT encoder_open(Encoder *e, IMFActivate *activate, ID3D11Device *device) {
+    HRESULT hr;
+    int where = 0;
+    Format *f = e->format;
+    IMFAttributes *attributes = NULL, *wants = NULL;
+    IMFDXGIDeviceManager *manager = NULL;
+    ICodecAPI *codec = NULL;
+    IMFMediaType *output = NULL, *input = NULL;
+    UINT token;
+
+    e->wanted = 0;
+    e->activate = activate;
+    IMFActivate_AddRef(activate);
+    TRY(IMFActivate_ActivateObject(activate, &IID_IMFTransform, (void **)&e->transform));
+    TRY(MFCreateDXGIDeviceManager(&token, &manager));
+    TRY(IMFDXGIDeviceManager_ResetDevice(manager, (IUnknown *)device, token));
+    TRY(IMFTransform_GetAttributes(e->transform, &attributes));
+    TRY(IMFAttributes_SetUINT32(attributes, &MF_TRANSFORM_ASYNC_UNLOCK, 1));
+    TRY(IMFTransform_ProcessMessage(e->transform, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)manager));
+
+    TRY(IMFTransform_QueryInterface(e->transform, &IID_ICodecAPI, (void **)&codec));
+    set_codec(codec, &CODECAPI_AVEncCommonRateControlMode, VT_UI4, eAVEncCommonRateControlMode_PeakConstrainedVBR);
+    set_codec(codec, &CODECAPI_AVEncCommonMeanBitRate, VT_UI4, f->bitrate);
+    set_codec(codec, &CODECAPI_AVEncCommonMaxBitRate, VT_UI4, f->bitrate); // Crust: a match would sit at a higher limit
+    set_codec(codec, &CODECAPI_AVEncMPVGOPSize, VT_UI4, f->fps);           // a keyframe every second
+    set_codec(codec, &CODECAPI_AVEncMPVDefaultBPictureCount, VT_UI4, 0);
+    set_codec(codec, &CODECAPI_AVLowLatencyMode, VT_BOOL, 1);
+
+    TRY(MFCreateMediaType(&output));
+    set_video(output, f);
+    IMFMediaType_SetGUID(output, &MF_MT_SUBTYPE, subtype_of(f->codec));
+    IMFMediaType_SetUINT32(output, &MF_MT_AVG_BITRATE, f->bitrate);
+    if (f->codec == BC_H264) IMFMediaType_SetUINT32(output, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+    if (f->codec == BC_HEVC) IMFMediaType_SetUINT32(output, &MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
+    TRY(IMFTransform_SetOutputType(e->transform, 0, output, 0));
+    TRY(MFCreateMediaType(&input));
+    set_video(input, f);
+    IMFMediaType_SetGUID(input, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+    TRY(IMFTransform_SetInputType(e->transform, 0, input, 0));
+
+    // Hands out textures the encoder is done with, so none is overwritten in use.
+    TRY(MFCreateVideoSampleAllocatorEx(&IID_IMFVideoSampleAllocatorEx, (void **)&e->textures));
+    TRY(IMFVideoSampleAllocatorEx_SetDirectXManager(e->textures, (IUnknown *)manager));
+    TRY(MFCreateAttributes(&wants, 1));
+    IMFAttributes_SetUINT32(wants, &MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET);
+    TRY(IMFVideoSampleAllocatorEx_InitializeSampleAllocatorEx(e->textures, 2, 10, wants, input));
+
+    TRY(IMFTransform_QueryInterface(e->transform, &IID_IMFMediaEventGenerator, (void **)&e->events));
+    TRY(IMFTransform_ProcessMessage(e->transform, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
+    TRY(IMFTransform_ProcessMessage(e->transform, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+done:
+    if (FAILED(hr)) logf_("Encoder refused at line %d: 0x%08lx", where, hr);
+    RELEASE(wants);
+    RELEASE(input);
+    RELEASE(output);
+    RELEASE(codec);
+    RELEASE(attributes);
+    RELEASE(manager);
+    return hr;
+}
+
+// Copies the units that describe the stream out of the first keyframe.
+static void find_header(Format *f, const uint8_t *d, uint32_t size) {
+    f->header_size = 0;
+    if (f->codec == BC_AV1) return; // the sequence header OBU stays in every keyframe
+    for (uint32_t i = 0; i + 3 < size;) {
+        if (d[i] || d[i + 1] || d[i + 2] != 1) { i++; continue; }
+        uint32_t end = i + 3;
+        while (end + 2 < size && (d[end] || d[end + 1] || d[end + 2] > 1)) end++;
+        if (end + 2 >= size) end = size;
+        int type = f->codec == BC_HEVC ? d[i + 3] >> 1 & 63 : d[i + 3] & 31;
+        BOOL wanted = f->codec == BC_HEVC ? type >= 32 && type <= 34 : type == 7 || type == 8;
+        if (wanted && f->header_size + 1 + end - i <= sizeof f->header) {
+            f->header[f->header_size++] = 0;
+            memcpy(f->header + f->header_size, d + i, end - i);
+            f->header_size += end - i;
+        }
+        i = end;
+    }
+}
+
+static HRESULT encoder_take(Encoder *e, BOOL keep) {
+    MFT_OUTPUT_DATA_BUFFER out = {0};
+    DWORD status = 0;
+    HRESULT hr = IMFTransform_ProcessOutput(e->transform, 0, 1, &out, &status);
+    RELEASE(out.pEvents);
+    if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_OK;
+    if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+        IMFMediaType *type = NULL;
+        hr = IMFTransform_GetOutputAvailableType(e->transform, 0, 0, &type);
+        if (SUCCEEDED(hr)) hr = IMFTransform_SetOutputType(e->transform, 0, type, 0);
+        RELEASE(type);
+        return hr;
+    }
+    if (FAILED(hr) || !out.pSample) return hr;
+    IMFMediaBuffer *buffer = NULL;
+    hr = IMFSample_ConvertToContiguousBuffer(out.pSample, &buffer);
+    BYTE *data;
+    DWORD size;
+    if (SUCCEEDED(hr)) hr = IMFMediaBuffer_Lock(buffer, &data, NULL, &size);
+    if (SUCCEEDED(hr)) {
+        LONGLONG pts = 0;
+        UINT32 key = 0;
+        IMFSample_GetSampleTime(out.pSample, &pts);
+        IMFSample_GetUINT32(out.pSample, &MFSampleExtension_CleanPoint, &key);
+        if (keep && !e->have_header && key) {
+            find_header(e->format, data, size);
+            e->have_header = e->format->header_size || e->format->codec == BC_AV1;
+        }
+        if (keep && e->have_header) ring_push(e->format, pts, key, data, size);
+        IMFMediaBuffer_Unlock(buffer);
+    }
+    RELEASE(buffer);
+    RELEASE(out.pSample);
+    return hr;
+}
+
+// Collects finished frames without waiting. Sets `drained` when the encoder has given everything back.
+static HRESULT encoder_poll(Encoder *e, BOOL keep, BOOL *drained) {
+    for (;;) {
+        IMFMediaEvent *event = NULL;
+        HRESULT hr = IMFMediaEventGenerator_GetEvent(e->events, MF_EVENT_FLAG_NO_WAIT, &event), status = S_OK;
+        if (hr == MF_E_NO_EVENTS_AVAILABLE) return S_OK;
+        if (FAILED(hr)) return hr;
+        MediaEventType type = MEUnknown;
+        IMFMediaEvent_GetType(event, &type);
+        IMFMediaEvent_GetStatus(event, &status);
+        RELEASE(event);
+        if (FAILED(status)) return status;
+        if (type == METransformNeedInput) e->wanted++;
+        if (type == METransformHaveOutput) hr = encoder_take(e, keep);
+        if (type == METransformDrainComplete && drained) *drained = TRUE;
+        if (FAILED(hr)) return hr;
+    }
+}
+
+static void encoder_close(Encoder *e) {
+    if (e->transform && e->events) {
+        // Crust: closing an encoder that still works on its own threads crashes the app. A broken driver may never answer.
+        IMFTransform_ProcessMessage(e->transform, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        IMFTransform_ProcessMessage(e->transform, MFT_MESSAGE_COMMAND_DRAIN, 0);
+        BOOL drained = FALSE;
+        for (int64_t deadline = now() + 2 * SECOND; !drained && now() < deadline;) {
+            if (FAILED(encoder_poll(e, TRUE, &drained))) break;
+            if (!drained) Sleep(1);
+        }
+        IMFTransform_ProcessMessage(e->transform, MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+    }
+    if (e->activate) IMFActivate_ShutdownObject(e->activate);
+    RELEASE(e->events);
+    RELEASE(e->textures);
+    RELEASE(e->transform);
+    RELEASE(e->activate);
+}
+
+// Opens the best encoder of the graphics card that owns the device.
+static HRESULT encoder_create(Encoder *e, ID3D11Device *device, LUID luid, uint32_t width, uint32_t height) {
+    static const char *names[] = {"H.264", "HEVC", "AV1"};
+    HRESULT hr = MF_E_TOPO_CODEC_NOT_FOUND;
+    uint32_t codecs[2] = {cfg.codec, BC_H264};
+    for (int c = 0; c < (cfg.codec == BC_H264 ? 1 : 2); c++) {
+        Format *f = calloc(1, sizeof *f);
+        if (!f) return E_OUTOFMEMORY;
+        uint32_t rate = cfg.mbps * 1000000;
+        *f = (Format){.width = width, .height = height, .fps = cfg.fps, .codec = codecs[c]};
+        f->bitrate = f->codec == BC_AV1 ? rate / 2 : f->codec == BC_HEVC ? rate / 3 * 2 : rate;
+
+        IMFAttributes *where = NULL;
+        IMFActivate **found = NULL;
+        UINT32 count = 0;
+        MFT_REGISTER_TYPE_INFO in = {MFMediaType_Video, MFVideoFormat_NV12}, out = {MFMediaType_Video, *subtype_of(f->codec)};
+        MFCreateAttributes(&where, 1);
+        IMFAttributes_SetBlob(where, &MFT_ENUM_ADAPTER_LUID, (const UINT8 *)&luid, sizeof luid);
+        MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, &in, &out, where, &found, &count);
+        RELEASE(where);
+        BOOL open = FALSE;
+        for (UINT32 i = 0; i < count; i++) {
+            if (!open) {
+                *e = (Encoder){.format = f};
+                hr = encoder_open(e, found[i], device);
+                open = SUCCEEDED(hr);
+                if (!open) encoder_close(e);
+            }
+            RELEASE(found[i]);
+        }
+        CoTaskMemFree(found);
+        if (open) {
+            logf_("Encoder: %s %ux%u at %u FPS, %.1f Mbps", names[f->codec], width, height, f->fps, f->bitrate / 1e6);
+            return S_OK;
+        }
+        free(f);
+    }
+    return hr;
+}
+
+// ---- Capture ---------------------------------------------------------------------------------------------
+
+#define VIEWS 16
+
+typedef struct {
+    ID3D11VideoContext1 *context;
+    ID3D11VideoDevice *device;
+    ID3D11VideoProcessorEnumerator *list;
+    ID3D11VideoProcessor *processor;
+    ID3D11VideoProcessorInputView *input; // borrowed from `inputs`
+    // Windows rotates through a few textures, so their views are made once and kept.
+    struct { ID3D11Texture2D *texture; ID3D11VideoProcessorInputView *view; } inputs[VIEWS];
+    struct { ID3D11Texture2D *texture; UINT slice; ID3D11VideoProcessorOutputView *view; } outputs[VIEWS];
+    int input_count, output_count;
+} Converter;
+
+static void converter_forget_inputs(Converter *c) {
+    for (int i = 0; i < c->input_count; i++) {
+        RELEASE(c->inputs[i].view);
+        RELEASE(c->inputs[i].texture);
+    }
+    c->input_count = 0;
+    c->input = NULL;
+}
+
+static void converter_forget_outputs(Converter *c) {
+    for (int i = 0; i < c->output_count; i++) {
+        RELEASE(c->outputs[i].view);
+        RELEASE(c->outputs[i].texture);
+    }
+    c->output_count = 0;
+}
+
+static void converter_close(Converter *c) {
+    converter_forget_inputs(c);
+    converter_forget_outputs(c);
+    RELEASE(c->processor);
+    RELEASE(c->list);
+    RELEASE(c->device);
+    RELEASE(c->context);
+}
+
+static HRESULT converter_open(Converter *c, ID3D11Device *device, ID3D11DeviceContext *context, Size from,
+                              uint32_t width, uint32_t height, BOOL fill) {
+    HRESULT hr;
+    int where = 0;
+    *c = (Converter){0};
+    TRY(ID3D11Device_QueryInterface(device, &IID_ID3D11VideoDevice, (void **)&c->device));
+    TRY(ID3D11DeviceContext_QueryInterface(context, &IID_ID3D11VideoContext1, (void **)&c->context));
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc = {
+        .InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, .InputFrameRate = {60, 1},
+        .InputWidth = from.Width, .InputHeight = from.Height, .OutputFrameRate = {60, 1},
+        .OutputWidth = width, .OutputHeight = height, .Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED};
+    TRY(ID3D11VideoDevice_CreateVideoProcessorEnumerator(c->device, &desc, &c->list));
+    TRY(ID3D11VideoDevice_CreateVideoProcessor(c->device, c->list, 0, &c->processor));
+    ID3D11VideoContext1_VideoProcessorSetStreamAutoProcessingMode(c->context, c->processor, 0, FALSE);
+    if (!fill) { // another monitor with another shape: keep the shape, with black bars
+        LONG w = min((LONG)width, (LONG)(height * (uint64_t)from.Width / from.Height)) & ~1;
+        LONG h = min((LONG)height, (LONG)(width * (uint64_t)from.Height / from.Width)) & ~1;
+        LONG left = ((LONG)width - w) / 2 & ~1, top = ((LONG)height - h) / 2 & ~1;
+        RECT area = {left, top, left + w, top + h};
+        D3D11_VIDEO_COLOR black = {.RGBA = {0, 0, 0, 1}};
+        ID3D11VideoContext1_VideoProcessorSetStreamDestRect(c->context, c->processor, 0, TRUE, &area);
+        ID3D11VideoContext1_VideoProcessorSetOutputBackgroundColor(c->context, c->processor, FALSE, &black);
+    }
+    ID3D11VideoContext1_VideoProcessorSetStreamColorSpace1(c->context, c->processor, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    ID3D11VideoContext1_VideoProcessorSetOutputColorSpace1(c->context, c->processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+done:
+    if (FAILED(hr)) logf_("Converter failed at line %d: 0x%08lx", where, hr);
+    return hr;
+}
+
+static HRESULT converter_input(Converter *c, ID3D11Texture2D *texture) {
+    for (int i = 0; i < c->input_count; i++) {
+        if (c->inputs[i].texture == texture) {
+            c->input = c->inputs[i].view;
+            return S_OK;
+        }
+    }
+    if (c->input_count == VIEWS) converter_forget_inputs(c);
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc = {.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D};
+    ID3D11VideoProcessorInputView *view = NULL;
+    HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorInputView(c->device, (ID3D11Resource *)texture, c->list, &desc, &view);
+    if (FAILED(hr)) return hr;
+    ID3D11Texture2D_AddRef(texture);
+    c->inputs[c->input_count].texture = texture;
+    c->inputs[c->input_count++].view = view;
+    c->input = view;
+    return S_OK;
+}
+
+static HRESULT converter_run(Converter *c, ID3D11Texture2D *texture, UINT slice) {
+    ID3D11VideoProcessorOutputView *view = NULL;
+    for (int i = 0; i < c->output_count && !view; i++) {
+        if (c->outputs[i].texture == texture && c->outputs[i].slice == slice) view = c->outputs[i].view;
+    }
+    if (!view) {
+        if (c->output_count == VIEWS) converter_forget_outputs(c);
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc = {.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D};
+        if (slice) {
+            desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+            desc.Texture2DArray.FirstArraySlice = slice;
+            desc.Texture2DArray.ArraySize = 1;
+        }
+        HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(c->device, (ID3D11Resource *)texture, c->list, &desc, &view);
+        if (FAILED(hr)) return hr;
+        ID3D11Texture2D_AddRef(texture);
+        c->outputs[c->output_count].texture = texture;
+        c->outputs[c->output_count].slice = slice;
+        c->outputs[c->output_count++].view = view;
+    }
+    D3D11_VIDEO_PROCESSOR_STREAM stream = {.Enable = TRUE, .pInputSurface = c->input};
+    return ID3D11VideoContext1_VideoProcessorBlt(c->context, c->processor, view, 0, 1, &stream);
+}
+
+typedef struct {
+    Pool *pool;
+    Session *session;
+    Frame *frame; // held until the next one: with one of two buffers taken, Windows copies the screen once per frame
+    Size size;
+    Converter converter;
+} Capture;
+
+static void close_winrt(void *object) {
+    Closable *closable = NULL;
+    if (object && SUCCEEDED(IUnknown_QueryInterface((IUnknown *)object, &ID_Closable, (void **)&closable))) {
+        __x_ABI_CWindows_CFoundation_CIClosable_Close(closable);
+        RELEASE(closable);
+    }
+}
+
+static void capture_drop_frame(Capture *c) {
+    close_winrt(c->frame);
+    RELEASE(c->frame);
+}
+
+static void capture_close(Capture *c) {
+    capture_drop_frame(c);
+    close_winrt(c->session);
+    close_winrt(c->pool);
+    RELEASE(c->session);
+    RELEASE(c->pool);
+    converter_close(&c->converter);
+}
+
+static HRESULT factory(const wchar_t *name, REFIID id, void **out) {
+    HSTRING text = NULL;
+    HRESULT hr = WindowsCreateString(name, (UINT32)wcslen(name), &text);
+    if (SUCCEEDED(hr)) hr = RoGetActivationFactory(text, id, out);
+    WindowsDeleteString(text);
+    return hr;
+}
+
+static HRESULT capture_open(Capture *c, HMONITOR monitor, WinrtDevice *winrt) {
+    HRESULT hr;
+    int where = 0;
+    ItemInterop *interop = NULL;
+    PoolStatics *pools = NULL;
+    Item *item = NULL;
+    Session3 *border = NULL;
+    Session5 *pace = NULL;
+    *c = (Capture){0};
+    TRY(factory(L"Windows.Graphics.Capture.GraphicsCaptureItem", &ID_ItemInterop, (void **)&interop));
+    TRY(interop->lpVtbl->CreateForMonitor(interop, monitor, &ID_Item, (void **)&item));
+    TRY(__x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureItem_get_Size(item, &c->size));
+    TRY(factory(L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", &ID_PoolStatics, (void **)&pools));
+    TRY(__x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePoolStatics2_CreateFreeThreaded(
+        pools, winrt, DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, c->size, &c->pool));
+    TRY(__x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePool_CreateCaptureSession(c->pool, item, &c->session));
+    if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)c->session, &ID_Session3, (void **)&border))) {
+        __x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession3_put_IsBorderRequired(border, FALSE);
+    }
+    // Crust: by default Windows waits 16.7 ms rounded up to a screen refresh, which is too few pictures at 144 Hz or more.
+    if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)c->session, &ID_Session5, (void **)&pace))) {
+        TimeSpan half = {SECOND / cfg.fps / 2};
+        __x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession5_put_MinUpdateInterval(pace, half);
+    }
+done:
+    if (FAILED(hr)) logf_("Capture failed at line %d: 0x%08lx", where, hr);
+    RELEASE(pace);
+    RELEASE(border);
+    RELEASE(item);
+    RELEASE(pools);
+    RELEASE(interop);
+    return hr;
+}
+
+// ---- Which screen, which graphics card -------------------------------------------------------------------
+
+HMONITOR primary_monitor(void) { return MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY); }
+
+static BOOL monitor_lives(HMONITOR m) {
+    MONITORINFO info = {.cbSize = sizeof info};
+    return m && GetMonitorInfoW(m, &info);
+}
+
+// The screen a game covers completely, or NULL. Asks Windows about windows, never the game itself.
+HMONITOR game_monitor(void) {
+    HWND window = GetForegroundWindow();
+    wchar_t name[32] = L"";
+    RECT r;
+    MONITORINFO info = {.cbSize = sizeof info};
+    if (!window || window == GetShellWindow() || !GetWindowRect(window, &r)) return NULL;
+    GetClassNameW(window, name, 32);
+    if (!wcscmp(name, L"WorkerW") || !wcscmp(name, L"Progman") || !wcscmp(name, L"XamlExplorerHostIslandWindow")) return NULL;
+    HMONITOR m = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+    if (!m || !GetMonitorInfoW(m, &info)) return NULL;
+    RECT s = info.rcMonitor;
+    return r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom ? m : NULL;
+}
+
+static HRESULT adapter_of(HMONITOR monitor, IDXGIAdapter1 **out, DXGI_ADAPTER_DESC1 *desc) {
+    IDXGIFactory1 *f = NULL;
+    HRESULT hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&f);
+    *out = NULL;
+    if (FAILED(hr)) return hr;
+    IDXGIAdapter1 *adapter = NULL;
+    for (UINT i = 0; !*out && SUCCEEDED(IDXGIFactory1_EnumAdapters1(f, i, &adapter)); i++) {
+        IDXGIOutput *output = NULL;
+        for (UINT j = 0; !*out && SUCCEEDED(IDXGIAdapter1_EnumOutputs(adapter, j, &output)); j++) {
+            DXGI_OUTPUT_DESC o;
+            if (SUCCEEDED(IDXGIOutput_GetDesc(output, &o)) && o.Monitor == monitor) {
+                *out = adapter;
+                IDXGIAdapter1_AddRef(adapter);
+                IDXGIAdapter1_GetDesc1(adapter, desc);
+            }
+            RELEASE(output);
+        }
+        RELEASE(adapter);
+    }
+    RELEASE(f);
+    return *out ? S_OK : DXGI_ERROR_NOT_FOUND;
+}
+
+// ---- Video thread ----------------------------------------------------------------------------------------
+
+static volatile LONG count_frames, count_fresh, count_late, count_refused, count_sessions, count_rebuilds;
+
+// Records until something breaks or the picture moves to another graphics card. The replay outlives this.
+static HRESULT record(HMONITOR monitor, HANDLE timer) {
+    HRESULT hr;
+    int where = 0;
+    IDXGIAdapter1 *adapter = NULL;
+    DXGI_ADAPTER_DESC1 card;
+    ID3D11Device *device = NULL;
+    ID3D11DeviceContext *context = NULL;
+    ID3D10Multithread *threads = NULL;
+    IDXGIDevice *dxgi = NULL;
+    IInspectable *inspectable = NULL;
+    WinrtDevice *winrt = NULL;
+    Capture capture = {0};
+    Encoder encoder = {0};
+
+    TRY(adapter_of(monitor, &adapter, &card));
+    // Crust: the driver's helper thread costs more than this little work is worth.
+    TRY(D3D11CreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL,
+                          D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS | D3D11_CREATE_DEVICE_BGRA_SUPPORT |
+                              D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                          NULL, 0, D3D11_SDK_VERSION, &device, NULL, &context));
+    TRY(ID3D11Device_QueryInterface(device, &IID_ID3D10Multithread, (void **)&threads));
+    ID3D10Multithread_SetMultithreadProtected(threads, TRUE); // the encoder has threads of its own
+    TRY(ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi));
+    TRY(CreateDirect3D11DeviceFromDXGIDevice(dxgi, &inspectable));
+    TRY(IInspectable_QueryInterface(inspectable, &ID_WinrtDevice, (void **)&winrt));
+
+    TRY(capture_open(&capture, monitor, winrt));
+    uint32_t width = capture.size.Width & ~1, height = capture.size.Height & ~1;
+    TRY(converter_open(&capture.converter, device, context, capture.size, width, height, TRUE));
+    TRY(encoder_create(&encoder, device, card.AdapterLuid, width, height));
+    TRY(__x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession_StartCapture(capture.session));
+    InterlockedIncrement(&count_sessions);
+    quiet = FALSE;
+    logf_("Capturing %dx%d on %ls", capture.size.Width, capture.size.Height, card.Description);
+
+    HMONITOR first = monitor;
+    int64_t start = now(), frame = 0;
+    int elsewhere = 0; // seconds that a game has covered another screen
+    while (!stopping) {
+        // After falling behind, skip to the current frame instead of rushing through old ones.
+        int64_t next = max(frame + 1, (now() - start) * cfg.fps / SECOND);
+        if (next - frame > 2 * cfg.fps) {
+            bc_log("The PC was asleep or stuck. Starting over, with the replay kept.");
+            goto done;
+        }
+        InterlockedAdd(&count_late, (LONG)(next - frame - 1));
+        BOOL new_second = next / cfg.fps != frame / cfg.fps;
+        frame = next;
+        InterlockedIncrement(&count_frames);
+        int64_t pts = start + frame * SECOND / cfg.fps, left = pts - now();
+        if (left > 0) {
+            LARGE_INTEGER due = {.QuadPart = -left};
+            SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+            WaitForSingleObject(timer, 1000);
+        }
+
+        BOOL resized = FALSE;
+        for (int i = 0; i < 3 && !resized; i++) {
+            Frame *f = NULL;
+            if (FAILED(__x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePool_TryGetNextFrame(capture.pool, &f)) || !f) break;
+            Size size;
+            WinrtSurface *surface = NULL;
+            DxgiAccess *access = NULL;
+            ID3D11Texture2D *texture = NULL;
+            hr = __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFrame_get_ContentSize(f, &size);
+            resized = SUCCEEDED(hr) && (size.Width != capture.size.Width || size.Height != capture.size.Height);
+            if (resized) {
+                capture.size = size;
+            } else {
+                if (SUCCEEDED(hr)) hr = __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFrame_get_Surface(f, &surface);
+                if (SUCCEEDED(hr)) hr = IUnknown_QueryInterface((IUnknown *)surface, &ID_DxgiAccess, (void **)&access);
+                if (SUCCEEDED(hr)) hr = access->lpVtbl->GetInterface(access, &IID_ID3D11Texture2D, (void **)&texture);
+                if (SUCCEEDED(hr)) hr = converter_input(&capture.converter, texture);
+            }
+            RELEASE(texture);
+            RELEASE(access);
+            RELEASE(surface);
+            capture_drop_frame(&capture);
+            capture.frame = f;
+            if (FAILED(hr)) { where = __LINE__; goto done; }
+            if (!resized) InterlockedIncrement(&count_fresh);
+        }
+        if (resized) {
+            // The video keeps its size and the encoder keeps running, so the replay survives a new resolution.
+            capture_drop_frame(&capture);
+            converter_close(&capture.converter);
+            TRY(__x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePool_Recreate(
+                capture.pool, winrt, DirectXPixelFormat_B8G8R8A8UIntNormalized, 2, capture.size));
+            TRY(converter_open(&capture.converter, device, context, capture.size, width, height, monitor == first));
+            InterlockedIncrement(&count_rebuilds);
+            logf_("The screen is now %dx%d. The replay goes on.", capture.size.Width, capture.size.Height);
+        }
+
+        TRY(encoder_poll(&encoder, TRUE, NULL));
+        // A still screen is encoded again, so the video keeps a constant frame rate for editors.
+        if (capture.frame && capture.converter.input) {
+            IMFSample *sample = NULL;
+            // Never wait for a busy encoder: that would slow the game down.
+            hr = encoder.wanted > 0 ? IMFVideoSampleAllocatorEx_AllocateSample(encoder.textures, &sample) : MF_E_SAMPLEALLOCATOR_EMPTY;
+            if (hr == MF_E_SAMPLEALLOCATOR_EMPTY) {
+                InterlockedIncrement(&count_refused);
+            } else {
+                IMFMediaBuffer *buffer = NULL;
+                IMFDXGIBuffer *gpu = NULL;
+                ID3D11Texture2D *texture = NULL;
+                UINT slice = 0;
+                if (SUCCEEDED(hr)) hr = IMFSample_GetBufferByIndex(sample, 0, &buffer);
+                if (SUCCEEDED(hr)) hr = IMFMediaBuffer_QueryInterface(buffer, &IID_IMFDXGIBuffer, (void **)&gpu);
+                if (SUCCEEDED(hr)) hr = IMFDXGIBuffer_GetResource(gpu, &IID_ID3D11Texture2D, (void **)&texture);
+                if (SUCCEEDED(hr)) hr = IMFDXGIBuffer_GetSubresourceIndex(gpu, &slice);
+                if (SUCCEEDED(hr)) hr = converter_run(&capture.converter, texture, slice);
+                if (SUCCEEDED(hr)) hr = IMFSample_SetSampleTime(sample, pts - SECOND / cfg.fps);
+                if (SUCCEEDED(hr)) hr = IMFSample_SetSampleDuration(sample, SECOND / cfg.fps);
+                if (SUCCEEDED(hr)) hr = IMFTransform_ProcessInput(encoder.transform, 0, sample, 0);
+                RELEASE(texture);
+                RELEASE(gpu);
+                RELEASE(buffer);
+                RELEASE(sample);
+                if (FAILED(hr)) { where = __LINE__; goto done; }
+                encoder.wanted--;
+            }
+        }
+
+        if (new_second) {
+            TRY(ID3D11Device_GetDeviceRemovedReason(device));
+            HMONITOR game = game_monitor(), target = monitor;
+            elsewhere = game && game != monitor ? elsewhere + 1 : 0;
+            if (elsewhere >= 3) target = game; // not for a quick look at a video on the other screen
+            if (!monitor_lives(monitor)) target = primary_monitor();
+            if (target != monitor) {
+                IDXGIAdapter1 *other = NULL;
+                DXGI_ADAPTER_DESC1 d;
+                TRY(adapter_of(target, &other, &d));
+                RELEASE(other);
+                if (memcmp(&d.AdapterLuid, &card.AdapterLuid, sizeof(LUID))) {
+                    logf_("The game is on a screen of %ls. Moving there.", d.Description);
+                    goto done;
+                }
+                capture_close(&capture);
+                monitor = target;
+                elsewhere = 0;
+                TRY(capture_open(&capture, monitor, winrt));
+                TRY(converter_open(&capture.converter, device, context, capture.size, width, height, monitor == first));
+                TRY(__x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession_StartCapture(capture.session));
+                InterlockedIncrement(&count_rebuilds);
+                logf_("Now capturing another screen, %dx%d. The replay goes on.", capture.size.Width, capture.size.Height);
+            }
+        }
+    }
+done:
+    static HRESULT last_error;
+    quiet = FAILED(hr) && hr == last_error; // no usable screen all night must not fill the log
+    if (FAILED(hr) && !quiet) logf_("Recording stopped at line %d: 0x%08lx", where, hr);
+    last_error = hr;
+    encoder_close(&encoder);
+    capture_close(&capture);
+    RELEASE(winrt);
+    RELEASE(inspectable);
+    RELEASE(dxgi);
+    RELEASE(threads);
+    if (context) ID3D11DeviceContext_ClearState(context);
+    RELEASE(context);
+    RELEASE(device);
+    RELEASE(adapter);
+    return hr;
+}
+
+static DWORD WINAPI video_main(void *unused) {
+    (void)unused;
+    RoInitialize(RO_INIT_MULTITHREADED);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST); // little work, but on time
+    // Precise without raising the timer speed of the whole PC.
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    HMONITOR monitor = primary_monitor();
+    while (!stopping) {
+        HMONITOR game = game_monitor();
+        if (game) monitor = game;
+        if (!monitor_lives(monitor)) monitor = primary_monitor();
+        // After sleep, a driver update or a crash of the driver it takes a moment until the screen is back.
+        if (FAILED(record(monitor, timer))) WaitForSingleObject(stop_event, 1000);
+    }
+    CloseHandle(timer);
+    RoUninitialize();
+    return 0;
+}
+
+// ---- Saving ----------------------------------------------------------------------------------------------
+
+typedef struct {
+    wchar_t path[1024];
+    uint32_t count;
+    Packet packets[];
+} Job;
+
+static HRESULT add_sample(IMFSinkWriter *writer, DWORD stream, int64_t time, int64_t duration, BOOL key,
+                          const void *data, uint32_t size) {
+    HRESULT hr;
+    int where = 0;
+    IMFMediaBuffer *buffer = NULL;
+    IMFSample *sample = NULL;
+    BYTE *to;
+    TRY(MFCreateMemoryBuffer(size, &buffer));
+    TRY(IMFMediaBuffer_Lock(buffer, &to, NULL, NULL));
+    memcpy(to, data, size);
+    IMFMediaBuffer_Unlock(buffer);
+    IMFMediaBuffer_SetCurrentLength(buffer, size);
+    TRY(MFCreateSample(&sample));
+    IMFSample_AddBuffer(sample, buffer);
+    IMFSample_SetSampleTime(sample, time);
+    IMFSample_SetSampleDuration(sample, duration);
+    if (key) IMFSample_SetUINT32(sample, &MFSampleExtension_CleanPoint, 1);
+    TRY(IMFSinkWriter_WriteSample(writer, stream, sample));
+done:
+    (void)where;
+    RELEASE(sample);
+    RELEASE(buffer);
+    return hr;
+}
+
+static HRESULT audio_type(const GUID *subtype, uint32_t bytes_per_second, IMFMediaType **out) {
+    HRESULT hr = MFCreateMediaType(out);
+    if (FAILED(hr)) return hr;
+    IMFMediaType_SetGUID(*out, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(*out, &MF_MT_SUBTYPE, subtype);
+    IMFMediaType_SetUINT32(*out, &MF_MT_AUDIO_NUM_CHANNELS, 2);
+    IMFMediaType_SetUINT32(*out, &MF_MT_AUDIO_SAMPLES_PER_SECOND, RATE);
+    IMFMediaType_SetUINT32(*out, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    IMFMediaType_SetUINT32(*out, &MF_MT_AUDIO_BLOCK_ALIGNMENT, IsEqualGUID(subtype, &MFAudioFormat_PCM) ? 4 : 1);
+    return IMFMediaType_SetUINT32(*out, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_per_second);
+}
+
+// Writes packets of one encoder session. The video is copied as it is, only the sound is compressed.
+static HRESULT write_mp4(const wchar_t *final, const Packet *packets, uint32_t count) {
+    HRESULT hr;
+    int where = 0;
+    const Format *f = packets[0].format;
+    IMFSinkWriter *writer = NULL;
+    IMFMediaType *video = NULL, *aac = NULL, *pcm = NULL;
+    DWORD v, a;
+    enum { BLOCK = RATE / 10 };
+    int16_t *sound = malloc(BLOCK * 4);
+    if (!sound) return E_OUTOFMEMORY;
+    // Under another name until it is complete, so a crash never leaves a broken clip that looks fine.
+    wchar_t path[1060];
+    _snwprintf_s(path, 1060, _TRUNCATE, L"%s.unfinished.mp4", final);
+
+    TRY(MFCreateSinkWriterFromURL(path, NULL, NULL, &writer));
+    TRY(MFCreateMediaType(&video));
+    set_video(video, f);
+    IMFMediaType_SetGUID(video, &MF_MT_SUBTYPE, subtype_of(f->codec));
+    IMFMediaType_SetUINT32(video, &MF_MT_AVG_BITRATE, f->bitrate);
+    if (f->header_size) IMFMediaType_SetBlob(video, &MF_MT_MPEG_SEQUENCE_HEADER, f->header, f->header_size);
+    TRY(IMFSinkWriter_AddStream(writer, video, &v));
+    TRY(IMFSinkWriter_SetInputMediaType(writer, v, video, NULL));
+    TRY(audio_type(&MFAudioFormat_AAC, 24000, &aac));
+    TRY(audio_type(&MFAudioFormat_PCM, RATE * 4, &pcm));
+    TRY(IMFSinkWriter_AddStream(writer, aac, &a));
+    TRY(IMFSinkWriter_SetInputMediaType(writer, a, pcm, NULL));
+    TRY(IMFSinkWriter_BeginWriting(writer));
+
+    int64_t base = packets[0].pts, step = SECOND / f->fps;
+    int64_t from = to_frame(base), heard = 0, all = to_frame(packets[count - 1].pts + step) - from;
+    for (uint32_t i = 0; i < count; i++) {
+        const Packet *p = &packets[i];
+        // A dropped frame stays on screen until the next one.
+        int64_t duration = i + 1 < count ? p[1].pts - p->pts : step;
+        TRY(add_sample(writer, v, p->pts - base, duration, p->key, (const uint8_t *)p->chunk + p->offset, p->size));
+        while (heard < all && heard * SECOND / RATE <= p->pts - base) {
+            int n = (int)min(BLOCK, all - heard);
+            sound_mix(from + heard, sound, n);
+            TRY(add_sample(writer, a, heard * SECOND / RATE, n * SECOND / RATE, FALSE, sound, n * 4));
+            heard += n;
+        }
+    }
+    TRY(IMFSinkWriter_Finalize(writer));
+    RELEASE(writer);
+    if (!MoveFileExW(path, final, MOVEFILE_REPLACE_EXISTING)) TRY(HRESULT_FROM_WIN32(GetLastError()));
+done:
+    if (FAILED(hr)) logf_("Saving failed at line %d: 0x%08lx", where, hr);
+    RELEASE(pcm);
+    RELEASE(aac);
+    RELEASE(video);
+    RELEASE(writer);
+    free(sound);
+    if (FAILED(hr)) DeleteFileW(path);
+    return hr;
+}
+
+static DWORD WINAPI save_main(void *argument) {
+    Job *job = argument;
+    HRESULT hr = S_OK;
+    int64_t began = now();
+    Sleep(250); // sound is collected ten times a second, so the last of it is still on its way
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // A new encoder session can't share a file with an old one, so each gets its own.
+    int part = 1;
+    for (uint32_t i = 0; i < job->count;) {
+        uint32_t end = i + 1;
+        while (end < job->count && job->packets[end].format == job->packets[i].format) end++;
+        wchar_t path[1040];
+        if (part == 1) {
+            wcscpy_s(path, 1040, job->path);
+        } else {
+            size_t stem = wcslen(job->path);
+            if (stem > 4 && !_wcsicmp(job->path + stem - 4, L".mp4")) stem -= 4;
+            _snwprintf_s(path, 1040, _TRUNCATE, L"%.*s part %d.mp4", (int)stem, job->path, part);
+        }
+        HRESULT one = write_mp4(path, job->packets + i, end - i);
+        if (FAILED(one)) hr = one;
+        i = end;
+        part++;
+    }
+    if (SUCCEEDED(hr)) {
+        const Packet *last = &job->packets[job->count - 1];
+        logf_("Saved %.1f s of video in %lld ms", (last->pts - job->packets[0].pts) / 1e7, (now() - began) / 10000);
+    }
+    AcquireSRWLockExclusive(&ring_lock);
+    for (uint32_t i = 0; i < job->count; i++) chunk_release(job->packets[i].chunk);
+    ReleaseSRWLockExclusive(&ring_lock);
+    free(job);
+    CoUninitialize();
+    PostThreadMessageW(main_thread, WM_APP + (SUCCEEDED(hr) ? BC_EVENT_SAVED : BC_EVENT_SAVE_FAILED), 0, 0);
+    InterlockedDecrement(&saves_running);
+    return 0;
+}
+
+// Saves the last `seconds`. Returns at once; an event tells how it went. 0 if there is nothing to save yet.
+int32_t bc_save(const char *path, uint32_t seconds) {
+    AcquireSRWLockExclusive(&ring_lock);
+    Job *job = NULL;
+    if (ring_count) {
+        int64_t from = ring_at(ring_count - 1)->pts - (int64_t)seconds * SECOND;
+        uint32_t first = 0;
+        for (uint32_t i = 0; i < ring_count && ring_at(i)->pts <= from; i++) {
+            if (ring_at(i)->key) first = i;
+        }
+        while (first < ring_count && !ring_at(first)->key) first++;
+        // Skip a group that ended before the wanted time, which happens after a gap.
+        uint32_t next = first + 1;
+        while (next < ring_count && !ring_at(next)->key) next++;
+        if (next < ring_count && ring_at(next - 1)->pts <= from) first = next;
+        uint32_t count = ring_count - first;
+        if (count) job = malloc(sizeof *job + count * sizeof(Packet));
+        if (job) {
+            job->count = count;
+            for (uint32_t i = 0; i < count; i++) {
+                job->packets[i] = *ring_at(first + i);
+                job->packets[i].chunk->refs++;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&ring_lock);
+    if (!job) return 0;
+    widen(path, job->path, 1024);
+    InterlockedIncrement(&saves_running);
+    HANDLE thread = CreateThread(NULL, 256 * 1024, save_main, job, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (thread) {
+        CloseHandle(thread);
+        return 1;
+    }
+    AcquireSRWLockExclusive(&ring_lock);
+    for (uint32_t i = 0; i < job->count; i++) chunk_release(job->packets[i].chunk);
+    ReleaseSRWLockExclusive(&ring_lock);
+    free(job);
+    InterlockedDecrement(&saves_running);
+    return 0;
+}
+
+// ---- Control ---------------------------------------------------------------------------------------------
+
+#define HOTKEY_SAVE 1
+static UINT_PTR stats_timer, trim_timer;
+
+static BOOL WINAPI on_console(DWORD type) {
+    (void)type;
+    PostThreadMessageW(main_thread, WM_QUIT, 0, 0);
+    // Windows ends the program when this returns, or after about 5 seconds.
+    for (int i = 0; i < 90 && (!stopped || saves_running); i++) Sleep(50);
+    return TRUE;
+}
+
+int32_t bc_start(const BcConfig *config) {
+    cfg = *config;
+    if (cfg.fps < 10 || cfg.fps > 240 || cfg.seconds < 5 || cfg.seconds > 1200 || cfg.codec > BC_AV1 || !cfg.mbps) return 0;
+    main_thread = GetCurrentThreadId();
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    if (FAILED(hr)) {
+        logf_("Media Foundation did not start: 0x%08lx", hr);
+        return 0;
+    }
+    ring_size = (cfg.seconds + 5) * cfg.fps;
+    ring = VirtualAlloc(NULL, ring_size * sizeof(Packet), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!ring || !track_alloc(&pc) || (cfg.mic && !track_alloc(&mic))) return 0;
+    MSG m;
+    PeekMessageW(&m, NULL, WM_USER, WM_USER, PM_NOREMOVE); // makes the message queue
+    if (!RegisterHotKey(NULL, HOTKEY_SAVE, MOD_CONTROL | MOD_NOREPEAT, VK_F10)) {
+        bc_log("Ctrl+F10 is taken by another program.");
+    }
+    SetConsoleCtrlHandler(on_console, TRUE);
+    HANDLE keys = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode;
+    // Selecting text in the console would block whichever thread logs next.
+    if (GetConsoleMode(keys, &mode)) SetConsoleMode(keys, (mode & ~ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS);
+    stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    video_thread = CreateThread(NULL, 0, video_main, NULL, 0, NULL);
+    audio_thread = CreateThread(NULL, 0, audio_main, NULL, 0, NULL);
+    overlay_open();
+    if (cfg.voice && cfg.mic) voice_open();
+    if (cfg.stats_seconds) stats_timer = SetTimer(NULL, 0, cfg.stats_seconds * 1000, NULL);
+    trim_timer = SetTimer(NULL, 0, 10000, NULL);
+    return stop_event && video_thread && audio_thread;
+}
+
+int32_t bc_next_event(void) {
+    MSG m;
+    while (GetMessageW(&m, NULL, 0, 0) > 0) {
+        if (m.message == WM_HOTKEY && m.wParam == HOTKEY_SAVE) return BC_EVENT_SAVE;
+        if (m.message == WM_APP + BC_EVENT_SAVED) return BC_EVENT_SAVED;
+        if (m.message == WM_APP + BC_EVENT_SAVE_FAILED) return BC_EVENT_SAVE_FAILED;
+        if (m.message == WM_APP + BC_EVENT_HEARD) return BC_EVENT_HEARD;
+        if (m.hwnd) {
+            DispatchMessageW(&m); // the sign
+            continue;
+        }
+        if (m.message == WM_TIMER && m.wParam == stats_timer) return BC_EVENT_STATS;
+        if (m.message == WM_TIMER && m.wParam == trim_timer) {
+            // Crust: once, because much is used only while the driver starts. Later it would push the replay out of RAM.
+            KillTimer(NULL, trim_timer);
+            K32EmptyWorkingSet(GetCurrentProcess());
+        }
+    }
+    return BC_EVENT_QUIT;
+}
+
+void bc_stats(BcStats *out) {
+    *out = (BcStats){0};
+    PROCESS_MEMORY_COUNTERS_EX2 memory = {.cb = sizeof memory};
+    K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&memory, sizeof memory);
+    out->private_bytes = memory.PrivateUsage;
+    out->working_set = memory.PrivateWorkingSetSize;
+    FILETIME made, ended, kernel, user;
+    GetProcessTimes(GetCurrentProcess(), &made, &ended, &kernel, &user);
+    out->cpu_ms = (((uint64_t)kernel.dwHighDateTime << 32 | kernel.dwLowDateTime) +
+                   ((uint64_t)user.dwHighDateTime << 32 | user.dwLowDateTime)) / 10000;
+    DWORD handles = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handles);
+    out->handles = handles;
+    AcquireSRWLockShared(&ring_lock);
+    out->ring_bytes = ring_bytes;
+    if (ring_count) out->ring_ms = (uint32_t)((ring_at(ring_count - 1)->pts - ring_at(0)->pts) / 10000);
+    ReleaseSRWLockShared(&ring_lock);
+    out->frames = InterlockedExchange(&count_frames, 0);
+    out->fresh = InterlockedExchange(&count_fresh, 0);
+    out->late = InterlockedExchange(&count_late, 0);
+    out->refused = InterlockedExchange(&count_refused, 0);
+    out->sessions = count_sessions;
+    out->rebuilds = count_rebuilds;
+}
+
+BOOL recording(void) {
+    AcquireSRWLockShared(&ring_lock);
+    BOOL fresh = ring_count && now() - ring_at(ring_count - 1)->pts < 3 * SECOND;
+    ReleaseSRWLockShared(&ring_lock);
+    return fresh;
+}
+
+void bc_stop(void) {
+    InterlockedExchange(&stopping, 1);
+    SetEvent(stop_event);
+    WaitForSingleObject(video_thread, 5000);
+    WaitForSingleObject(audio_thread, 2000);
+    overlay_close();
+    voice_close();
+    for (int i = 0; i < 600 && saves_running; i++) Sleep(50); // a clip that is being written is worth waiting for
+    UnregisterHotKey(NULL, HOTKEY_SAVE);
+    MFShutdown();
+    InterlockedExchange(&stopped, 1);
+}
