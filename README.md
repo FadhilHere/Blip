@@ -2,9 +2,40 @@
 
 # Blip
 
-Perekam clip game untuk Windows yang ringan. Blip terus mengingat 60 detik terakhir, dan baru menulis file saat kamu minta.
+Perekam clip game untuk Windows yang ringan, bisa lewat suara. Blip terus mengingat 60 detik terakhir, dan baru menulis file saat kamu minta.
 
 > Masih dalam pengembangan.
+
+Butuh Windows 11 64-bit dan kartu grafis yang bisa merekam video (hampir semua NVIDIA, AMD, dan Intel beberapa tahun terakhir). Sejauh ini baru dites di laptop dengan NVIDIA RTX 5050.
+
+## Mulai pakai
+
+1. Download `Blip-0.1.0.zip` dari halaman [Releases](https://github.com/FadhilHere/Blip/releases).
+2. Klik kanan zip-nya, pilih **Extract All**, dan taruh di folder yang tidak akan dipindah, misalnya `Documents`. Jangan jalankan dari dalam zip, dan jangan pisahkan `blip.exe` dari folder `voice`.
+3. Buka `blip.exe`. Windows mungkin menampilkan **"Windows protected your PC"** karena Blip belum punya tanda tangan digital. Klik **More info**, lalu **Run anyway**.
+4. Jendela Blip terbuka dan perekamnya langsung jalan. Ikonnya ada di dekat jam.
+5. Main seperti biasa. Begitu ada momen bagus, tekan **F10** atau bilang **"clip that"**.
+6. Tekan **Alt+B** untuk melihat clip-nya.
+
+Supaya tidak perlu dibuka manual, nyalakan **Nyala bareng Windows** di Setting. Untuk mematikan Blip, klik kanan ikonnya di dekat jam, lalu pilih **Keluar**.
+
+### Dari clip sampai terkirim
+
+- **Ke Discord:** buka clip, klik **Copy untuk Discord**, tunggu sampai selesai, lalu Ctrl+V di chat.
+- **Ke TikTok atau Story:** buka clip, klik **Reframe**, pilih template, lalu **Simpan**.
+- **Ambil bagian serunya saja:** geser ujung kiri dan kanan garis waktu, lalu klik **Potong**.
+
+### Kalau ada masalah
+
+| Masalah | Coba ini |
+| --- | --- |
+| Suara mic tidak ikut, atau "clip that" tidak merespons | Buka Settings Windows, Privacy & security, Microphone, lalu izinkan desktop apps. Cek juga halaman **Suara** di Blip. |
+| F10 tidak berfungsi | Mungkin tombolnya dipakai aplikasi lain. Ganti di Setting. |
+| Clip lama tidak bisa diputar | Ganti codec ke **H.264** di Setting. Ini berlaku untuk clip berikutnya. |
+| Logo tidak muncul di game | Itu normal di mode Fullscreen, lihat [arti logo](#arti-logo-di-dalam-game). |
+| Masalah lain | Kirim file `%APPDATA%\Blip\blip.log`. Isinya bisa memuat nama jendela atau file, jadi cek dulu sebelum dikirim. |
+
+Untuk menghapus Blip: matikan **Nyala bareng Windows**, pilih **Keluar**, lalu hapus foldernya. Setting ada di `%APPDATA%\Blip`, dan clip kamu tetap ada di `Videos\Blip`.
 
 ## Cara menyimpan clip
 

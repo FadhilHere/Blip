@@ -770,12 +770,25 @@ uint32_t bc_auto_mbps(uint32_t width, uint32_t height, uint32_t fps, uint32_t co
     return (uint32_t)max(2, lround(rate));
 }
 
+// Windows can record HEVC and AV1 on any card that can, but not every Windows can play them again.
+static BOOL can_play(uint32_t codec) {
+    if (codec == BC_H264) return TRUE;
+    IMFActivate **found = NULL;
+    UINT32 count = 0;
+    MFT_REGISTER_TYPE_INFO in = {MFMediaType_Video, *subtype_of(codec)};
+    MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL, &in, NULL, &found, &count);
+    for (UINT32 i = 0; i < count; i++) RELEASE(found[i]);
+    CoTaskMemFree(found);
+    if (!count) logf_("This Windows can't play this codec, so clips are H.264.");
+    return count > 0;
+}
+
 // Opens the best encoder of the graphics card that owns the device.
 static HRESULT encoder_create(Encoder *e, ID3D11Device *device, LUID luid, uint32_t width, uint32_t height) {
     static const char *names[] = {"H.264", "HEVC", "AV1"};
     HRESULT hr = MF_E_TOPO_CODEC_NOT_FOUND;
     uint32_t codecs[2] = {cfg.codec, BC_H264};
-    for (int c = 0; c < (cfg.codec == BC_H264 ? 1 : 2); c++) {
+    for (int c = can_play(cfg.codec) ? 0 : 1; c < (cfg.codec == BC_H264 ? 1 : 2); c++) {
         Format *f = calloc(1, sizeof *f);
         if (!f) return E_OUTOFMEMORY;
         *f = (Format){.width = width, .height = height, .fps = cfg.fps, .codec = codecs[c]};
