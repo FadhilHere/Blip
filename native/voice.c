@@ -58,7 +58,7 @@ static void piece(int64_t from, int64_t to) {
     AcquireSRWLockExclusive(&heard_lock);
     if (heard_count < 8) heard[(heard_first + heard_count++) % 8] = h;
     ReleaseSRWLockExclusive(&heard_lock);
-    PostThreadMessageW(main_thread, WM_APP + BC_EVENT_HEARD, 0, 0);
+    tell(BC_EVENT_HEARD);
 }
 
 static DWORD WINAPI voice_main(void *unused) {
@@ -158,6 +158,10 @@ int32_t bc_heard_from_pc(uint8_t *out, size_t size) {
     return n;
 }
 
+char phrase[128] = "clip that";
+void bc_phrase(const char *text) { strncpy_s(phrase, sizeof phrase, text, _TRUNCATE); }
+BOOL voice_on(void) { return thread != NULL; }
+
 BOOL voice_open(void) {
     char folder[1024], asr[1100], vad[1100], error[256] = "";
     wchar_t wide[1024];
@@ -168,7 +172,7 @@ BOOL voice_open(void) {
     snprintf(asr, sizeof asr, "%s\\voice\\en.tzf", folder);
     snprintf(vad, sizeof vad, "%s\\voice\\silero_vad.onnx", folder);
     int64_t began = now();
-    engine = bv_open(asr, vad, "clip that", error, sizeof error);
+    engine = bv_open(asr, vad, phrase, error, sizeof error);
     if (!engine) {
         logf_("Voice is off: %s", error);
         return FALSE;

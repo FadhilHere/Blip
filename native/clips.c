@@ -1,0 +1,1490 @@
+// What can be done with a finished clip. See clips.h. The first half knows the MP4 format: it cuts clips by copying their
+// compressed frames into a new file. The second half makes small copies with Media Foundation.
+#define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
+#include <windows.h>
+#include <d3d11.h>
+#include <d3d10.h>
+#include <dxgi.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
+#include <codecapi.h>
+#include <shlobj.h>
+#include <shellapi.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "clips.h"
+#include "internal.h"
+
+#define RELEASE(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
+#define TRY(x) do { hr = (x); if (FAILED(hr)) { where = __LINE__; goto done; } } while (0)
+
+enum { PATH = 1024 };
+#define MS 1000000LL // the MP4 half counts in nanoseconds
+
+static volatile LONG job_state, job_percent, job_cancel;
+
+static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static uint64_t get64(const uint8_t *p) { return (uint64_t)get32(p) << 32 | get32(p + 4); }
+static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static void put64(uint8_t *p, uint64_t v) { put32(p, (uint32_t)(v >> 32)); put32(p + 4, (uint32_t)v); }
+
+// v * to / from, rounded. Nonsense in a damaged file gives nonsense here, but nothing worse.
+static int64_t rescale(int64_t v, uint32_t from, uint32_t to) {
+    uint64_t u = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+    u = u / from * to + (u % from * to + from / 2) / from;
+    return (int64_t)(v < 0 ? 0 - u : u);
+}
+#define NS 1000000000u
+
+static BOOL widen(const char *text, wchar_t *out) {
+    if (!text || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, out, PATH)) return FALSE;
+    for (; *out; out++) if (*out == '/') *out = '\\';
+    return TRUE;
+}
+
+// ---- Reading MP4 -----------------------------------------------------------------------------------------
+
+static BOOL read_at(HANDLE f, uint64_t at, void *to, uint32_t size) {
+    OVERLAPPED o = {.Offset = (DWORD)at, .OffsetHigh = (DWORD)(at >> 32)};
+    DWORD got;
+    return ReadFile(f, to, size, &got, &o) && got == size;
+}
+
+static HANDLE open_clip(const wchar_t *path) {
+    return CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+}
+
+// The inside of a box. All reading goes through this, so it can't leave the box.
+typedef struct { const uint8_t *p; size_t n; } Span;
+
+static Span next_box(Span *in, uint8_t type[4]) {
+    if (in->n < 8) return (Span){0};
+    uint32_t size = get32(in->p);
+    if (size < 8 || size > in->n) return (Span){0};
+    Span box = {in->p + 8, size - 8};
+    memcpy(type, in->p + 4, 4);
+    in->p += size;
+    in->n -= size;
+    return box;
+}
+
+static Span child(Span in, const char *type) {
+    uint8_t t[4];
+    for (;;) {
+        Span box = next_box(&in, t);
+        if (!box.p || !memcmp(t, type, 4)) return box;
+    }
+}
+
+// Reads the movie box into memory. The caller frees it.
+static uint8_t *load_movie(HANDLE f, uint64_t file, uint32_t most, Span *movie, Span *ftyp) {
+    uint8_t head[16];
+    uint64_t at = 0, size;
+    uint64_t ftyp_at = 0;
+    uint32_t ftyp_size = 0;
+    for (int boxes = 0; boxes < 1000 && file - at >= 16; boxes++, at += size) {
+        if (!read_at(f, at, head, 16)) return NULL;
+        size = get32(head);
+        if (size == 1) size = get64(head + 8);
+        else if (size == 0) size = file - at;
+        if (size < 8 || size > file - at) return NULL;
+        if (!memcmp(head + 4, "ftyp", 4) && size <= 1024 && get32(head) == size) {
+            ftyp_at = at;
+            ftyp_size = (uint32_t)size;
+        }
+        if (memcmp(head + 4, "moov", 4)) continue;
+        if (size > most || get32(head) == 1) return NULL;
+        uint8_t *b = malloc((size_t)size + ftyp_size);
+        if (!b) return NULL;
+        if (!read_at(f, at, b, (uint32_t)size) || (ftyp_size && !read_at(f, ftyp_at, b + size, ftyp_size))) {
+            free(b);
+            return NULL;
+        }
+        *movie = (Span){b + 8, (size_t)size - 8};
+        if (ftyp) *ftyp = (Span){b + size, ftyp_size};
+        return b;
+    }
+    return NULL;
+}
+
+typedef struct {
+    Span trak, tkhd, mdia, mdhd, hdlr, minf, stbl, stsd;
+    BOOL video;
+    uint32_t scale;
+    int64_t length;      // of all its samples, in its own scale
+    // The edit list: nothing for `empty`, then `shown` from `begin` on.
+    int64_t empty, shown; // nanoseconds
+    int64_t begin;        // own scale
+    uint32_t edits;       // more than one part that is shown can't be cut
+} Track;
+
+static BOOL read_track(Span trak, uint32_t movie_scale, Track *t) {
+    *t = (Track){.trak = trak, .tkhd = child(trak, "tkhd"), .mdia = child(trak, "mdia")};
+    t->mdhd = child(t->mdia, "mdhd");
+    t->hdlr = child(t->mdia, "hdlr");
+    t->minf = child(t->mdia, "minf");
+    t->stbl = child(t->minf, "stbl");
+    t->stsd = child(t->stbl, "stsd");
+    if (t->tkhd.n < 84 || t->mdhd.n < 24 || t->hdlr.n < 12 || t->stsd.n < 16) return FALSE;
+    if (t->tkhd.p[0] && t->tkhd.n < 96) return FALSE;
+    if (t->mdhd.p[0] && t->mdhd.n < 36) return FALSE;
+    t->video = !memcmp(t->hdlr.p + 8, "vide", 4);
+    if (!t->video && memcmp(t->hdlr.p + 8, "soun", 4)) return FALSE;
+    t->scale = get32(t->mdhd.p + (t->mdhd.p[0] ? 20 : 12));
+    if (!t->scale) return FALSE;
+    t->length = t->mdhd.p[0] ? (int64_t)get64(t->mdhd.p + 24) : get32(t->mdhd.p + 16);
+    if (t->length < 0 || t->length > 1ll << 48) return FALSE;
+
+    Span elst = child(child(trak, "edts"), "elst");
+    if (elst.n >= 8) {
+        BOOL wide = elst.p[0] != 0;
+        uint32_t size = wide ? 20 : 12, count = get32(elst.p + 4);
+        if (count > (elst.n - 8) / size) return FALSE;
+        for (uint32_t i = 0; i < count; i++) {
+            const uint8_t *e = elst.p + 8 + (size_t)i * size;
+            uint64_t length = wide ? get64(e) : get32(e);
+            int64_t media = wide ? (int64_t)get64(e + 8) : (int32_t)get32(e + 4);
+            if (length > 1ull << 48 || media > 1ll << 48 || media < -1) return FALSE;
+            int64_t ns = rescale((int64_t)length, movie_scale, NS);
+            if (media == -1 && !t->edits) t->empty += ns;
+            else {
+                if (media >= 0 && !t->edits++) t->begin = media;
+                t->shown += ns;
+            }
+        }
+    }
+    if (!t->shown && t->length > t->begin) t->shown = rescale(t->length - t->begin, t->scale, NS);
+    return TRUE;
+}
+
+typedef struct {
+    Span movie, mvhd;
+    uint32_t scale, count;
+    Track tracks[8];
+    const Track *video;
+} Movie;
+
+static BOOL read_movie(Span b, Movie *m) {
+    *m = (Movie){.movie = b, .mvhd = child(b, "mvhd")};
+    if (m->mvhd.n < 100 || (m->mvhd.p[0] && m->mvhd.n < 112)) return FALSE;
+    m->scale = get32(m->mvhd.p + (m->mvhd.p[0] ? 20 : 12));
+    if (!m->scale) return FALSE;
+    uint8_t type[4];
+    for (;;) {
+        Span box = next_box(&b, type);
+        if (!box.p) break;
+        if (memcmp(type, "trak", 4) || m->count == 8) continue;
+        Track *t = &m->tracks[m->count];
+        if (!read_track(box, m->scale, t) || (t->video && m->video)) continue;
+        if (t->video) m->video = t;
+        m->count++;
+    }
+    return m->video != NULL;
+}
+
+// Frames a second as most of them come, whatever gaps there are.
+static uint32_t usual_rate(const Track *t) {
+    Span b = child(t->stbl, "stts");
+    if (b.n < 16) return 0;
+    uint32_t n = min(get32(b.p + 4), (uint32_t)((b.n - 8) / 8)), most = 0, usual = 0, first = 0;
+    int64_t hidden = 0;
+    // The hidden start of a cut clip has a time of its own, see plan_video.
+    for (; first + 1 < n && hidden < t->begin; first++) hidden += (int64_t)get32(b.p + 8 + first * 8) * get32(b.p + 12 + first * 8);
+    b.p += first * 8;
+    n = min(n - first, 4096);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t count = get32(b.p + 8 + i * 8);
+        if (count > most) {
+            most = count;
+            usual = get32(b.p + 12 + i * 8);
+        }
+    }
+    double frames = 0, time = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        double count = get32(b.p + 8 + i * 8), delta = get32(b.p + 12 + i * 8);
+        if (delta * 4 < usual * 3.0 || delta * 4 > usual * 5.0) continue;
+        frames += count;
+        time += count * delta;
+    }
+    double rate = time > 0 ? frames * t->scale / time : 0;
+    return rate < 10000 ? (uint32_t)(rate + 0.5) : 0;
+}
+
+static BOOL facts_of(HANDLE f, BcClip *out) {
+    LARGE_INTEGER size;
+    FILETIME made, written;
+    if (!GetFileSizeEx(f, &size) || !GetFileTime(f, &made, NULL, &written)) return FALSE;
+    Span movie;
+    uint8_t *b = load_movie(f, (uint64_t)size.QuadPart, 16 << 20, &movie, NULL);
+    if (!b) return FALSE;
+    Movie m;
+    BOOL good = FALSE;
+    if (!read_movie(movie, &m)) goto done;
+    const Track *v = m.video;
+    // The older of the two: writing the shape changes one, copying the clip the other.
+    if (CompareFileTime(&written, &made) < 0) made = written;
+    out->made_ms = (int64_t)(((uint64_t)made.dwHighDateTime << 32 | made.dwLowDateTime) / 10000) - 11644473600000;
+    out->bytes = (uint64_t)size.QuadPart;
+    int64_t ms = (v->empty + v->shown + MS / 2) / MS;
+    out->duration_ms = ms < 0 || ms > UINT32_MAX ? 0 : (uint32_t)ms;
+    out->fps = usual_rate(v);
+
+    Span entries = {v->stsd.p + 8, v->stsd.n - 8};
+    uint8_t type[4];
+    Span entry = next_box(&entries, type);
+    if (entry.n < 78 || !out->duration_ms) goto done;
+    out->width = (uint32_t)entry.p[24] << 8 | entry.p[25];
+    out->height = (uint32_t)entry.p[26] << 8 | entry.p[27];
+    out->codec = !memcmp(type, "avc", 3) ? 0 : !memcmp(type, "hvc1", 4) || !memcmp(type, "hev1", 4) ? 1 : !memcmp(type, "av01", 4) ? 2 : 9;
+    out->shape_wide = out->shape_high = 1;
+    Span pasp = child((Span){entry.p + 78, entry.n - 78}, "pasp");
+    if (pasp.n >= 8 && get32(pasp.p) && get32(pasp.p + 4)) {
+        out->shape_wide = get32(pasp.p);
+        out->shape_high = get32(pasp.p + 4);
+    }
+    good = out->width && out->height;
+done:
+    free(b);
+    return good;
+}
+
+int32_t bc_clip_facts(const char *path, BcClip *out) {
+    wchar_t name[PATH];
+    memset(out, 0, sizeof *out);
+    if (!widen(path, name)) return 0;
+    HANDLE f = open_clip(name);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    BcClip facts = {0};
+    BOOL good = facts_of(f, &facts);
+    CloseHandle(f);
+    if (good) *out = facts;
+    return good;
+}
+
+typedef struct {
+    int64_t time;    // when it is decoded, in the track's scale
+    uint64_t at;     // place in the file
+    uint32_t size;
+    int32_t shift;   // from decoding to showing
+    uint16_t entry;  // its codec configuration
+    uint16_t key;
+} Sample;
+
+#define MOST_SAMPLES (4u << 20)
+
+static Sample *load_samples(const Track *t, uint64_t file, uint32_t *samples) {
+    Span stsz = child(t->stbl, "stsz"), stts = child(t->stbl, "stts"), ctts = child(t->stbl, "ctts");
+    Span stsc = child(t->stbl, "stsc"), stco = child(t->stbl, "stco"), stss = child(t->stbl, "stss");
+    uint32_t wide = 4;
+    if (!stco.p) {
+        stco = child(t->stbl, "co64");
+        wide = 8;
+    }
+    if (stsz.n < 12 || stts.n < 8 || stsc.n < 8 || stco.n < 8) return NULL;
+    uint32_t same = get32(stsz.p + 4), n = get32(stsz.p + 8);
+    if (!n || n > MOST_SAMPLES || (!same && n > (stsz.n - 12) / 4)) return NULL;
+    Sample *s = calloc(n, sizeof *s);
+    if (!s) return NULL;
+
+    int64_t time = 0;
+    uint32_t i = 0, runs = min(get32(stts.p + 4), (uint32_t)((stts.n - 8) / 8));
+    for (uint32_t r = 0; r < runs; r++) {
+        uint32_t count = get32(stts.p + 8 + r * 8), delta = get32(stts.p + 12 + r * 8);
+        for (; count && i < n; count--, i++, time += delta) s[i].time = time;
+    }
+    if (i < n) goto bad;
+
+    if (ctts.n >= 8) {
+        runs = min(get32(ctts.p + 4), (uint32_t)((ctts.n - 8) / 8));
+        i = 0;
+        for (uint32_t r = 0; r < runs; r++) {
+            uint32_t count = get32(ctts.p + 8 + r * 8);
+            for (; count && i < n; count--, i++) s[i].shift = (int32_t)get32(ctts.p + 12 + r * 8);
+        }
+    }
+
+    uint32_t chunks = min(get32(stco.p + 4), (uint32_t)((stco.n - 8) / wide));
+    uint32_t rules = min(get32(stsc.p + 4), (uint32_t)((stsc.n - 8) / 12)), rule = 0;
+    if (!rules) goto bad;
+    i = 0;
+    for (uint32_t c = 0; c < chunks && i < n; c++) {
+        while (rule + 1 < rules && get32(stsc.p + 8 + (rule + 1) * 12) <= c + 1) rule++;
+        uint32_t count = get32(stsc.p + 12 + rule * 12), entry = get32(stsc.p + 16 + rule * 12);
+        uint64_t at = wide == 8 ? get64(stco.p + 8 + (size_t)c * 8) : get32(stco.p + 8 + (size_t)c * 4);
+        if (!entry || entry > 1000) goto bad;
+        for (; count && i < n; count--, i++) {
+            s[i].size = same ? same : get32(stsz.p + 12 + (size_t)i * 4);
+            s[i].at = at;
+            s[i].entry = (uint16_t)entry;
+            if (at > file || s[i].size > file - at) goto bad;
+            at += s[i].size;
+        }
+    }
+    if (i < n) goto bad;
+
+    if (stss.n >= 8) {
+        uint32_t keys = min(get32(stss.p + 4), (uint32_t)((stss.n - 8) / 4));
+        for (uint32_t k = 0; k < keys; k++) {
+            uint32_t number = get32(stss.p + 8 + (size_t)k * 4);
+            if (number && number <= n) s[number - 1].key = 1;
+        }
+    } else {
+        for (i = 0; i < n; i++) s[i].key = 1;
+    }
+    *samples = n;
+    return s;
+bad:
+    free(s);
+    return NULL;
+}
+
+// ---- Writing MP4 -----------------------------------------------------------------------------------------
+
+typedef struct { uint8_t *b; size_t n, room; BOOL full; } Out;
+
+static uint8_t *more(Out *o, size_t n) {
+    static uint8_t nowhere[256];
+    if (n > o->room - o->n && !o->full) {
+        size_t room = (o->n + n) * 2 + 4096;
+        uint8_t *b = realloc(o->b, room);
+        if (b) {
+            o->b = b;
+            o->room = room;
+        } else o->full = TRUE;
+    }
+    if (o->full) return nowhere; // only asked for small pieces, see add()
+    o->n += n;
+    return o->b + o->n - n;
+}
+static void add32(Out *o, uint32_t v) { put32(more(o, 4), v); }
+static void add(Out *o, const void *data, size_t n) {
+    uint8_t *to = more(o, n);
+    if (!o->full && n) memcpy(to, data, n);
+}
+static size_t begin(Out *o, const char *type) {
+    size_t at = o->n;
+    add32(o, 0);
+    add(o, type, 4);
+    return at;
+}
+static void end(Out *o, size_t at) { if (!o->full) put32(o->b + at, (uint32_t)(o->n - at)); }
+static void copy_box(Out *o, Span body) { if (body.p) add(o, body.p - 8, body.n + 8); }
+
+// One track of the new file.
+typedef struct {
+    const Track *from;
+    Sample *all, *s; // s is the first one that is copied
+    uint32_t count;
+    int64_t empty, shown; // nanoseconds
+    int64_t begin, last;  // own scale: the hidden start and the length of the last sample
+    uint32_t next;        // while planning chunks
+} Part;
+
+typedef struct { uint64_t at; uint32_t part, first, count; } Chunk;
+
+typedef struct {
+    Movie m;
+    Part parts[8];
+    uint32_t count;
+    Chunk *chunks;
+    uint32_t chunk_count;
+    uint64_t bytes;
+} Plan;
+
+// A box whose version decides about the size of its length field.
+static void add_header(Out *o, Span box, uint32_t at0, uint32_t at1, int64_t length) {
+    size_t to = o->n + 8;
+    copy_box(o, box);
+    if (o->full) return;
+    if (box.p[0]) put64(o->b + to + at1, (uint64_t)length);
+    else put32(o->b + to + at0, (uint32_t)min(length, UINT32_MAX));
+}
+
+static void add_table(Out *o, const Plan *plan, uint32_t part, uint64_t base, BOOL wide) {
+    const Part *p = &plan->parts[part];
+    const Sample *s = p->s;
+    uint32_t n = p->count;
+    size_t stbl = begin(o, "stbl"), box, count_at;
+    uint32_t runs, run;
+
+    copy_box(o, p->from->stsd);
+
+    box = begin(o, "stts");
+    add32(o, 0);
+    count_at = o->n;
+    add32(o, 0);
+    runs = run = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        int64_t delta = i + 1 < n ? s[i + 1].time - s[i].time : p->last;
+        int64_t after = i + 2 < n ? s[i + 2].time - s[i + 1].time : p->last;
+        run++;
+        if (i + 1 < n && delta == after) continue;
+        add32(o, run);
+        add32(o, (uint32_t)delta);
+        runs++;
+        run = 0;
+    }
+    if (!o->full) put32(o->b + count_at, runs);
+    end(o, box);
+
+    BOOL shifted = FALSE, negative = FALSE, keys = FALSE;
+    for (uint32_t i = 0; i < n; i++) {
+        shifted |= s[i].shift != 0;
+        negative |= s[i].shift < 0;
+        keys |= !s[i].key;
+    }
+    if (shifted) {
+        box = begin(o, "ctts");
+        add32(o, negative ? 1u << 24 : 0);
+        count_at = o->n;
+        add32(o, 0);
+        runs = run = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            run++;
+            if (i + 1 < n && s[i + 1].shift == s[i].shift) continue;
+            add32(o, run);
+            add32(o, (uint32_t)s[i].shift);
+            runs++;
+            run = 0;
+        }
+        if (!o->full) put32(o->b + count_at, runs);
+        end(o, box);
+    }
+    if (keys) {
+        box = begin(o, "stss");
+        add32(o, 0);
+        count_at = o->n;
+        add32(o, 0);
+        runs = 0;
+        for (uint32_t i = 0; i < n; i++) if (s[i].key) add32(o, i + 1), runs++;
+        if (!o->full) put32(o->b + count_at, runs);
+        end(o, box);
+    }
+
+    box = begin(o, "stsc");
+    add32(o, 0);
+    count_at = o->n;
+    add32(o, 0);
+    uint32_t chunks = 0, before = 0, entry = 0;
+    runs = 0;
+    for (uint32_t c = 0; c < plan->chunk_count; c++) {
+        const Chunk *k = &plan->chunks[c];
+        if (k->part != part) continue;
+        chunks++;
+        if (k->count == before && s[k->first].entry == entry) continue;
+        before = k->count;
+        entry = s[k->first].entry;
+        add32(o, chunks);
+        add32(o, before);
+        add32(o, entry);
+        runs++;
+    }
+    if (!o->full) put32(o->b + count_at, runs);
+    end(o, box);
+
+    box = begin(o, "stsz");
+    add32(o, 0);
+    add32(o, 0);
+    add32(o, n);
+    for (uint32_t i = 0; i < n; i++) add32(o, s[i].size);
+    end(o, box);
+
+    box = begin(o, wide ? "co64" : "stco");
+    add32(o, 0);
+    add32(o, chunks);
+    for (uint32_t c = 0; c < plan->chunk_count; c++) {
+        if (plan->chunks[c].part != part) continue;
+        if (wide) put64(more(o, 8), base + plan->chunks[c].at);
+        else add32(o, (uint32_t)(base + plan->chunks[c].at));
+    }
+    end(o, box);
+    end(o, stbl);
+}
+
+static void add_movie(Out *o, const Plan *plan, uint64_t base, BOOL wide) {
+    uint32_t scale = plan->m.scale;
+    int64_t longest = 0;
+    size_t moov = begin(o, "moov");
+    size_t mvhd = o->n + 8;
+    add_header(o, plan->m.mvhd, 16, 24, 0);
+    for (uint32_t i = 0; i < plan->count; i++) {
+        const Part *p = &plan->parts[i];
+        const Track *t = p->from;
+        int64_t empty = rescale(p->empty, NS, scale), shown = max(rescale(p->shown, NS, scale), 1);
+        longest = max(longest, empty + shown);
+        size_t trak = begin(o, "trak");
+        add_header(o, t->tkhd, 20, 28, empty + shown);
+
+        size_t edts = begin(o, "edts"), elst = begin(o, "elst");
+        BOOL big = empty > INT32_MAX || shown > INT32_MAX || p->begin > INT32_MAX;
+        add32(o, big ? 1u << 24 : 0);
+        add32(o, empty ? 2 : 1);
+        for (int e = empty ? 0 : 1; e < 2; e++) {
+            int64_t length = e ? shown : empty, media = e ? p->begin : -1;
+            if (big) {
+                put64(more(o, 8), (uint64_t)length);
+                put64(more(o, 8), (uint64_t)media);
+            } else {
+                add32(o, (uint32_t)length);
+                add32(o, (uint32_t)media);
+            }
+            add32(o, 1 << 16); // normal speed
+        }
+        end(o, elst);
+        end(o, edts);
+
+        size_t mdia = begin(o, "mdia");
+        add_header(o, t->mdhd, 16, 24, p->s[p->count - 1].time - p->s[0].time + p->last);
+        copy_box(o, t->hdlr);
+        size_t minf = begin(o, "minf");
+        Span rest = t->minf;
+        uint8_t type[4];
+        for (;;) {
+            Span box = next_box(&rest, type);
+            if (!box.p) break;
+            if (memcmp(type, "stbl", 4)) copy_box(o, box);
+        }
+        add_table(o, plan, i, base, wide);
+        end(o, minf);
+        end(o, mdia);
+        end(o, trak);
+    }
+    copy_box(o, child(plan->m.movie, "udta"));
+    end(o, moov);
+    if (o->full) return;
+    if (plan->m.mvhd.p[0]) put64(o->b + mvhd + 24, (uint64_t)longest);
+    else put32(o->b + mvhd + 16, (uint32_t)min(longest, UINT32_MAX));
+}
+
+// ---- Cutting ---------------------------------------------------------------------------------------------
+
+static int64_t to_media(const Track *t, int64_t ns) { return t->begin + rescale(ns - t->empty, NS, t->scale); }
+static int64_t to_shown(const Track *t, int64_t media) { return t->empty + rescale(media - t->begin, t->scale, NS); }
+
+// Which video samples are needed for a span of shown time. The span is moved a little, to where frames really begin.
+static BOOL plan_video(Part *p, uint32_t n, int64_t *from, int64_t *to) {
+    const Track *t = p->from;
+    Sample *s = p->all;
+    int64_t ms = max(t->scale / 1000, 1);
+    int64_t start = to_media(t, max(*from, t->empty)), stop = to_media(t, *to);
+    BOOL ordered = TRUE;
+    uint32_t first = 0;
+    int64_t best = INT64_MIN;
+    // The app counts in whole milliseconds, so a frame may begin up to one later than it says.
+    for (uint32_t i = 0; i < n; i++) {
+        int64_t shown = s[i].time + s[i].shift;
+        ordered &= s[i].shift == s[0].shift;
+        if (shown < start + ms && shown > best) {
+            best = shown;
+            first = i;
+        }
+    }
+    if (best == INT64_MIN) start = max(start, s[0].time + s[0].shift);
+    else {
+        // Usually the cut is where the frame begins. A frame that stood still for long is shown from the middle on, by
+        // letting it begin later; the frame before it is hidden and doesn't mind.
+        if (start - best > t->scale / 40 && ordered) s[first].time = start - s[first].shift;
+        else start = max(best, t->begin);
+    }
+    uint32_t key = first;
+    while (key && !s[key].key) key--;
+    // Media Foundation does not know edit lists and would show the hidden frames. So they take almost no time: one tick
+    // each, 2 ms for 120 of them. Players with edit lists start exactly at the right frame, the others there too for the eye.
+    if (ordered) for (uint32_t i = key; i < first; i++) s[i].time = s[first].time - (first - i);
+
+    uint32_t last = first;
+    int64_t next = INT64_MAX, over = 0;
+    for (uint32_t i = first; i < n; i++) {
+        int64_t shown = s[i].time + s[i].shift;
+        if (shown <= stop - ms) last = i;
+    }
+    for (uint32_t i = first; i < n; i++) {
+        int64_t shown = s[i].time + s[i].shift;
+        if (shown > stop - ms && i != first) next = min(next, shown);
+        else over = max(over, i + 1 < n ? s[i + 1].time + s[i].shift : max(t->length, s[i].time + 1) + s[i].shift);
+    }
+    stop = min(stop, next == INT64_MAX ? over : next);
+    if (stop <= start) return FALSE;
+
+    p->s = s + key;
+    p->count = last - key + 1;
+    p->begin = start - s[key].time;
+    p->last = ordered ? stop - s[last].time - s[last].shift : last + 1 < n ? s[last + 1].time - s[last].time : t->length - s[last].time;
+    if (p->last < 1 || p->last > UINT32_MAX) p->last = 1;
+    *from = to_shown(t, start);
+    *to = to_shown(t, stop);
+    p->shown = *to - *from;
+    return p->begin >= 0;
+}
+
+// The same for sound, which has to follow the video. FALSE if there is none in this span.
+static BOOL plan_sound(Part *p, uint32_t n, int64_t from, int64_t to) {
+    const Track *t = p->from;
+    Sample *s = p->all;
+    int64_t start = max(from, t->empty);
+    int64_t begin = to_media(t, start);
+    int64_t stop = min(to_media(t, min(to, t->empty + t->shown)), t->length);
+    if (stop <= begin) return FALSE;
+    uint32_t first = 0, last = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (s[i].time <= begin) first = i;
+        if (s[i].time < stop) last = i;
+    }
+    // Nothing before it, although a decoder needs that to get the first 20 ms right: without edit lists it would be heard.
+    p->s = s + first;
+    p->count = last - first + 1;
+    p->begin = begin - s[first].time;
+    p->last = last + 1 < n ? s[last + 1].time - s[last].time : t->length - s[last].time;
+    if (p->last < 1 || p->last > UINT32_MAX) p->last = 1;
+    p->empty = start - from;
+    p->shown = rescale(stop - begin, t->scale, NS);
+    return p->begin >= 0;
+}
+
+// Half a second of video, then the sound to it, and so on.
+static BOOL plan_chunks(Plan *plan) {
+    uint32_t room = 0;
+    for (;;) {
+        uint32_t part = plan->count;
+        double soonest = 0;
+        for (uint32_t i = 0; i < plan->count; i++) {
+            Part *p = &plan->parts[i];
+            if (p->next == p->count) continue;
+            double at = (double)(p->s[p->next].time - p->s[0].time - p->begin) / p->from->scale;
+            if (part == plan->count || at < soonest) {
+                part = i;
+                soonest = at;
+            }
+        }
+        if (part == plan->count) return TRUE;
+        if (plan->chunk_count == room) {
+            room = room * 2 + 256;
+            Chunk *bigger = realloc(plan->chunks, room * sizeof *bigger);
+            if (!bigger) return FALSE;
+            plan->chunks = bigger;
+        }
+        Part *p = &plan->parts[part];
+        Chunk *c = &plan->chunks[plan->chunk_count++];
+        *c = (Chunk){plan->bytes, part, p->next, 0};
+        int64_t until = p->s[p->next].time + p->from->scale / 2;
+        do {
+            plan->bytes += p->s[p->next++].size;
+            c->count++;
+        } while (p->next < p->count && p->s[p->next].time < until && p->s[p->next].entry == p->s[c->first].entry);
+    }
+}
+
+static BOOL write_all(HANDLE f, const void *data, size_t size) {
+    DWORD done;
+    return WriteFile(f, data, (DWORD)size, &done, NULL) && done == size;
+}
+
+static BOOL copy_samples(HANDLE in, HANDLE out, const Plan *plan, int from_percent, int to_percent) {
+    enum { BLOCK = 1 << 20 };
+    uint8_t *block = malloc(BLOCK);
+    BOOL good = block != NULL;
+    uint64_t copied = 0;
+    for (uint32_t c = 0; good && c < plan->chunk_count; c++) {
+        const Sample *s = plan->parts[plan->chunks[c].part].s + plan->chunks[c].first;
+        for (uint32_t i = 0; good && i < plan->chunks[c].count;) {
+            uint64_t at = s[i].at, size = s[i].size; // as much as lies in one piece
+            for (i++; i < plan->chunks[c].count && s[i].at == at + size; i++) size += s[i].size;
+            while (good && size) {
+                uint32_t n = (uint32_t)min(size, BLOCK);
+                good = !job_cancel && read_at(in, at, block, n) && write_all(out, block, n);
+                at += n;
+                size -= n;
+                copied += n;
+            }
+        }
+        job_percent = from_percent + (LONG)((to_percent - from_percent) * copied / (plan->bytes + 1));
+    }
+    free(block);
+    return good;
+}
+
+typedef struct {
+    int64_t from, to; // nanoseconds, to 0 is the end
+    uint64_t most;    // bytes, or 0
+    int from_percent, to_percent;
+} Cut;
+
+// Writes a part of a clip into a new file. The answer is its size, or 0.
+static uint64_t cut(const wchar_t *path, const wchar_t *to, const Cut *c) {
+    wchar_t temporary[PATH + 32];
+    _snwprintf_s(temporary, PATH + 32, _TRUNCATE, L"%s.unfinished.mp4", to);
+    uint64_t size = 0;
+    const char *problem = "The clip can't be read";
+    HANDLE in = open_clip(path), out = INVALID_HANDLE_VALUE;
+    Plan *plan = calloc(1, sizeof *plan);
+    Out o = {0};
+    uint8_t *b = NULL;
+    Span movie, ftyp;
+    LARGE_INTEGER file;
+    if (in == INVALID_HANDLE_VALUE || !plan || !GetFileSizeEx(in, &file)) goto done;
+    b = load_movie(in, (uint64_t)file.QuadPart, 256 << 20, &movie, &ftyp);
+    problem = "The clip can't be understood";
+    if (!b || !read_movie(movie, &plan->m)) goto done;
+
+    int64_t from = c->from, stop = c->to ? c->to : INT64_MAX;
+    const Track *v = plan->m.video;
+    stop = min(stop, v->empty + v->shown);
+    if (from >= stop || v->edits > 1) goto done;
+    Part *p = &plan->parts[plan->count++];
+    uint32_t n;
+    p->from = v;
+    p->all = load_samples(v, (uint64_t)file.QuadPart, &n);
+    if (!p->all || !plan_video(p, n, &from, &stop)) goto done;
+    for (uint32_t i = 0; i < plan->m.count; i++) {
+        const Track *t = &plan->m.tracks[i];
+        if (t->video) continue;
+        p = &plan->parts[plan->count];
+        *p = (Part){.from = t};
+        if (t->edits > 1) goto done;
+        p->all = load_samples(t, (uint64_t)file.QuadPart, &n);
+        if (p->all && plan_sound(p, n, from, stop)) plan->count++;
+        else free(p->all), p->all = NULL;
+    }
+    // Damaged tables can name the same bytes again and again.
+    if (!plan_chunks(plan) || plan->bytes > (uint64_t)file.QuadPart) goto done;
+
+    // The movie box comes first, so the clip can start to play while it is still loading. Its size is only known once it
+    // is made, but does not depend on the places in it.
+    BOOL wide = plan->bytes > 0xe0000000;
+    if (ftyp.n) add(&o, ftyp.p, ftyp.n);
+    else add(&o, "\0\0\0\x18" "ftypmp42\0\0\0\0mp41isom", 24);
+    size_t front = o.n;
+    add_movie(&o, plan, 0, wide);
+    uint64_t base = o.n + (wide ? 16 : 8);
+    o.n = front;
+    add_movie(&o, plan, base, wide);
+    uint8_t head[16];
+    put32(head, wide ? 1 : (uint32_t)plan->bytes + 8);
+    memcpy(head + 4, "mdat", 4);
+    put64(head + 8, plan->bytes + 16);
+    add(&o, head, wide ? 16 : 8);
+    if (o.full || o.n != base) goto done;
+    if (c->most && base + plan->bytes > c->most) {
+        size = base + plan->bytes; // the caller sees that it is too large
+        goto done;
+    }
+
+    problem = "The new clip can't be written";
+    out = CreateFileW(temporary, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+    if (out == INVALID_HANDLE_VALUE) goto done;
+    if (!write_all(out, o.b, o.n) || !copy_samples(in, out, plan, c->from_percent, c->to_percent)) goto done;
+    CloseHandle(out);
+    out = INVALID_HANDLE_VALUE;
+    if (job_cancel || !MoveFileExW(temporary, to, 0)) goto done; // never over another clip
+    size = base + plan->bytes;
+done:
+    if (!size) logf_("%s (error %lu).", job_cancel ? "Cancelled" : problem, GetLastError());
+    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+    if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
+    if (!size) DeleteFileW(temporary);
+    if (plan) {
+        for (uint32_t i = 0; i < plan->count; i++) free(plan->parts[i].all);
+        free(plan->chunks);
+    }
+    free(plan);
+    free(o.b);
+    free(b);
+    return size;
+}
+
+// ---- Jobs ------------------------------------------------------------------------------------------------
+
+typedef struct {
+    wchar_t path[PATH], to[PATH];
+    Cut cut;
+    uint64_t max_bytes; // 0 only cuts
+} Work;
+
+static BOOL shrink(Work *w);
+
+static DWORD WINAPI job_main(void *argument) {
+    Work *w = argument;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    BOOL good = GetFileAttributesW(w->to) == INVALID_FILE_ATTRIBUTES; // never over another clip
+    if (!good) logf_("There is already a file with the name of the new clip.");
+    else good = w->max_bytes ? shrink(w) : cut(w->path, w->to, &w->cut) != 0;
+    free(w);
+    if (good) job_percent = 100;
+    InterlockedExchange(&job_state, good ? BC_JOB_DONE : BC_JOB_FAILED);
+    return 0;
+}
+
+static int32_t start_job(const char *path, uint32_t from_ms, uint32_t to_ms, uint64_t max_bytes, const char *to) {
+    static volatile LONG starting;
+    if (InterlockedExchange(&starting, 1)) return 0;
+    Work *w = NULL;
+    BOOL good = job_state != BC_JOB_RUNNING && (!to_ms || to_ms > from_ms) && (w = calloc(1, sizeof *w));
+    good = good && widen(path, w->path) && widen(to, w->to) && lstrcmpiW(w->path, w->to);
+    if (good) {
+        w->cut = (Cut){.from = from_ms * MS, .to = to_ms * MS, .to_percent = 100};
+        w->max_bytes = max_bytes;
+        job_percent = job_cancel = 0;
+        InterlockedExchange(&job_state, BC_JOB_RUNNING);
+        HANDLE thread = CreateThread(NULL, 0, job_main, w, 0, NULL);
+        if (thread) CloseHandle(thread);
+        else {
+            job_state = BC_JOB_NONE;
+            good = FALSE;
+        }
+    }
+    if (!good) free(w);
+    InterlockedExchange(&starting, 0);
+    return good;
+}
+
+int32_t bc_cut(const char *path, uint32_t from_ms, uint32_t to_ms, const char *to) {
+    return start_job(path, from_ms, to_ms, 0, to);
+}
+
+int32_t bc_shrink(const char *path, uint32_t from_ms, uint32_t to_ms, uint64_t max_bytes, const char *to) {
+    return max_bytes ? start_job(path, from_ms, to_ms, max_bytes, to) : 0;
+}
+
+uint32_t bc_job(uint32_t *percent) {
+    LONG state = job_state;
+    if (percent) *percent = (uint32_t)job_percent;
+    if (state > BC_JOB_RUNNING) InterlockedCompareExchange(&job_state, BC_JOB_NONE, state);
+    return (uint32_t)state;
+}
+
+void bc_job_cancel(void) { job_cancel = 1; }
+
+// ---- Small copies ----------------------------------------------------------------------------------------
+
+#define CODEC_ID(name) static const GUID ID_##name = {STATIC_CODECAPI_##name}
+CODEC_ID(AVEncCommonRateControlMode);
+CODEC_ID(AVEncCommonMeanBitRate);
+CODEC_ID(AVEncCommonMaxBitRate);
+CODEC_ID(AVEncMPVGOPSize);
+CODEC_ID(AVEncMPVDefaultBPictureCount);
+
+typedef struct { uint32_t width, height, fps, video_bits, sound_bits; } Look;
+
+// The largest picture that still looks good at this bitrate.
+static Look choose_look(const BcClip *c, double bits) {
+    static const uint32_t steps[][2] = {{1080, 60}, {900, 60}, {720, 60}, {720, 30}, {540, 30}, {480, 30}, {360, 30}, {240, 30}};
+    Look l = {.sound_bits = bits < 900000 ? 96000 : 128000};
+    l.video_bits = (uint32_t)min(max(bits - l.sound_bits, 100000), 16e6);
+    // Shown with square pixels
+    double wide = (double)c->width * c->shape_wide / c->shape_high, high = c->height;
+    if (wide > 1920) {
+        high *= 1920 / wide;
+        wide = 1920;
+    }
+    uint32_t fps = min(max(c->fps, 1), 60);
+    for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
+        double tall = min(high, steps[i][0]);
+        l.height = max((uint32_t)(tall / 2 + 0.5) * 2, 64);
+        l.width = max((uint32_t)(tall * wide / high / 2 + 0.5) * 2, 64);
+        l.fps = steps[i][1] >= fps ? fps : fps > 30 ? (fps + 1) / 2 : fps;
+        if (l.video_bits >= 0.04 * l.width * l.height * l.fps) break;
+    }
+    // More than this can't be seen.
+    l.video_bits = (uint32_t)min(l.video_bits, 0.15 * l.width * l.height * l.fps);
+    return l;
+}
+
+static HRESULT open_gpu(ID3D11Device **out_device, IMFDXGIDeviceManager **out) {
+    HRESULT hr;
+    int where = 0;
+    UINT token;
+    ID3D11Device *device = NULL;
+    ID3D10Multithread *threads = NULL;
+    IDXGIDevice *dxgi = NULL;
+    TRY(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                          NULL, 0, D3D11_SDK_VERSION, &device, NULL, NULL));
+    TRY(ID3D11Device_QueryInterface(device, &IID_ID3D10Multithread, (void **)&threads));
+    ID3D10Multithread_SetMultithreadProtected(threads, TRUE);
+    // The game goes first.
+    if (SUCCEEDED(ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi))) IDXGIDevice_SetGPUThreadPriority(dxgi, -7);
+    TRY(MFCreateDXGIDeviceManager(&token, out));
+    TRY(IMFDXGIDeviceManager_ResetDevice(*out, (IUnknown *)device, token));
+done:
+    (void)where;
+    RELEASE(dxgi);
+    RELEASE(threads);
+    *out_device = device; // the caller releases both, also after a failure
+    return hr;
+}
+
+static void set_look(IMFMediaType *type, const Look *l, const GUID *subtype) {
+    IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, subtype);
+    IMFMediaType_SetUINT64(type, &MF_MT_FRAME_SIZE, (uint64_t)l->width << 32 | l->height);
+    IMFMediaType_SetUINT64(type, &MF_MT_FRAME_RATE, (uint64_t)l->fps << 32 | 1);
+    IMFMediaType_SetUINT64(type, &MF_MT_PIXEL_ASPECT_RATIO, 1ull << 32 | 1);
+    IMFMediaType_SetUINT32(type, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    IMFMediaType_SetUINT32(type, &MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    IMFMediaType_SetUINT32(type, &MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+    IMFMediaType_SetUINT32(type, &MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    IMFMediaType_SetUINT32(type, &MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+}
+
+static HRESULT sound_type(const GUID *subtype, uint32_t rate, uint32_t bytes, IMFMediaType **out) {
+    HRESULT hr = MFCreateMediaType(out);
+    if (FAILED(hr)) return hr;
+    IMFMediaType_SetGUID(*out, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(*out, &MF_MT_SUBTYPE, subtype);
+    IMFMediaType_SetUINT32(*out, &MF_MT_AUDIO_NUM_CHANNELS, 2);
+    IMFMediaType_SetUINT32(*out, &MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
+    IMFMediaType_SetUINT32(*out, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    IMFMediaType_SetUINT32(*out, &MF_MT_AUDIO_BLOCK_ALIGNMENT, IsEqualGUID(subtype, &MFAudioFormat_PCM) ? 4 : 1);
+    return IMFMediaType_SetUINT32(*out, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes);
+}
+
+// Makes the picture smaller and its pixels square. Media Foundation can scale too, but it keeps the shape of the recording
+// and puts black bars around a 4:3 clip.
+typedef struct {
+    uint32_t from_width, from_height, stride, lines; // the picture, and the memory it lies in
+    uint32_t width, height;
+    ID3D11VideoDevice *device;
+    ID3D11VideoContext *context;
+    ID3D11VideoProcessorEnumerator *list;
+    ID3D11VideoProcessor *processor;
+    IMFVideoSampleAllocatorEx *textures;
+} Stretcher;
+
+static void stretcher_close(Stretcher *s) {
+    if (s->textures) IMFVideoSampleAllocatorEx_UninitializeSampleAllocator(s->textures);
+    RELEASE(s->textures);
+    RELEASE(s->processor);
+    RELEASE(s->list);
+    RELEASE(s->context);
+    RELEASE(s->device);
+}
+
+static HRESULT stretcher_open_gpu(Stretcher *s, ID3D11Device *device, IMFDXGIDeviceManager *manager, IMFMediaType *type) {
+    HRESULT hr;
+    int where = 0;
+    IMFAttributes *wants = NULL;
+    ID3D11DeviceContext *context = NULL;
+    TRY(ID3D11Device_QueryInterface(device, &IID_ID3D11VideoDevice, (void **)&s->device));
+    ID3D11Device_GetImmediateContext(device, &context);
+    TRY(ID3D11DeviceContext_QueryInterface(context, &IID_ID3D11VideoContext, (void **)&s->context));
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc = {
+        .InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, .InputFrameRate = {60, 1}, .InputWidth = s->stride,
+        .InputHeight = s->lines, .OutputFrameRate = {60, 1}, .OutputWidth = s->width, .OutputHeight = s->height,
+        .Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL};
+    TRY(ID3D11VideoDevice_CreateVideoProcessorEnumerator(s->device, &desc, &s->list));
+    TRY(ID3D11VideoDevice_CreateVideoProcessor(s->device, s->list, 0, &s->processor));
+    ID3D11VideoContext_VideoProcessorSetStreamAutoProcessingMode(s->context, s->processor, 0, FALSE);
+    RECT from = {0, 0, (LONG)s->from_width, (LONG)s->from_height}, to = {0, 0, (LONG)s->width, (LONG)s->height};
+    ID3D11VideoContext_VideoProcessorSetStreamSourceRect(s->context, s->processor, 0, TRUE, &from);
+    ID3D11VideoContext_VideoProcessorSetStreamDestRect(s->context, s->processor, 0, TRUE, &to);
+    ID3D11VideoContext_VideoProcessorSetOutputTargetRect(s->context, s->processor, TRUE, &to);
+    // The same on both sides, so colors are left alone.
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE color = {.YCbCr_Matrix = 1, .Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235};
+    ID3D11VideoContext_VideoProcessorSetStreamColorSpace(s->context, s->processor, 0, &color);
+    ID3D11VideoContext_VideoProcessorSetOutputColorSpace(s->context, s->processor, &color);
+
+    TRY(MFCreateVideoSampleAllocatorEx(&IID_IMFVideoSampleAllocatorEx, (void **)&s->textures));
+    TRY(IMFVideoSampleAllocatorEx_SetDirectXManager(s->textures, (IUnknown *)manager));
+    TRY(MFCreateAttributes(&wants, 1));
+    IMFAttributes_SetUINT32(wants, &MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET);
+    TRY(IMFVideoSampleAllocatorEx_InitializeSampleAllocatorEx(s->textures, 4, 32, wants, type));
+done:
+    if (FAILED(hr)) logf_("Scaling on the GPU failed at line %d: 0x%08lx", where, hr);
+    RELEASE(wants);
+    RELEASE(context);
+    return hr;
+}
+
+// The decoder may tell its size only now, and it is often larger than the picture: 1088 lines for 1080.
+static HRESULT stretcher_open(Stretcher *s, const BcClip *clip, IMFSourceReader *reader, DWORD stream, ID3D11Device *device,
+                              IMFDXGIDeviceManager *manager, IMFMediaType *to) {
+    IMFMediaType *type = NULL;
+    UINT64 size = 0;
+    UINT32 stride = 0;
+    HRESULT hr = IMFSourceReader_GetCurrentMediaType(reader, stream, &type);
+    if (SUCCEEDED(hr)) hr = IMFMediaType_GetUINT64(type, &MF_MT_FRAME_SIZE, &size);
+    if (FAILED(hr)) goto done;
+    s->stride = (uint32_t)(size >> 32);
+    s->lines = (uint32_t)size;
+    if (!device && SUCCEEDED(IMFMediaType_GetUINT32(type, &MF_MT_DEFAULT_STRIDE, &stride)) && stride >= s->stride && stride < 65536) s->stride = stride;
+    s->from_width = min(clip->width, (uint32_t)(size >> 32));
+    s->from_height = min(clip->height, s->lines);
+    if (s->from_width < 2 || s->from_height < 2) hr = MF_E_INVALIDMEDIATYPE;
+    else if (device) hr = stretcher_open_gpu(s, device, manager, to);
+done:
+    RELEASE(type);
+    return hr;
+}
+
+static HRESULT stretch_gpu(Stretcher *s, IMFDXGIBuffer *from, IMFSample **out) {
+    HRESULT hr;
+    int where = 0;
+    IMFMediaBuffer *buffer = NULL;
+    IMFDXGIBuffer *to = NULL;
+    ID3D11Texture2D *source = NULL, *target = NULL;
+    ID3D11VideoProcessorInputView *in = NULL;
+    ID3D11VideoProcessorOutputView *view = NULL;
+    UINT slice = 0;
+    // The encoder gives textures back when it is done with them.
+    for (int i = 0; i < 1000; i++) {
+        hr = IMFVideoSampleAllocatorEx_AllocateSample(s->textures, out);
+        if (hr != MF_E_SAMPLEALLOCATOR_EMPTY || job_cancel) break;
+        Sleep(5);
+    }
+    TRY(hr);
+    TRY(IMFDXGIBuffer_GetResource(from, &IID_ID3D11Texture2D, (void **)&source));
+    TRY(IMFDXGIBuffer_GetSubresourceIndex(from, &slice));
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in_desc = {.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D, .Texture2D = {.ArraySlice = slice}};
+    TRY(ID3D11VideoDevice_CreateVideoProcessorInputView(s->device, (ID3D11Resource *)source, s->list, &in_desc, &in));
+
+    TRY(IMFSample_GetBufferByIndex(*out, 0, &buffer));
+    TRY(IMFMediaBuffer_QueryInterface(buffer, &IID_IMFDXGIBuffer, (void **)&to));
+    TRY(IMFDXGIBuffer_GetResource(to, &IID_ID3D11Texture2D, (void **)&target));
+    TRY(IMFDXGIBuffer_GetSubresourceIndex(to, &slice));
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out_desc = {.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D};
+    if (slice) {
+        out_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+        out_desc.Texture2DArray.FirstArraySlice = slice;
+        out_desc.Texture2DArray.ArraySize = 1;
+    }
+    TRY(ID3D11VideoDevice_CreateVideoProcessorOutputView(s->device, (ID3D11Resource *)target, s->list, &out_desc, &view));
+    D3D11_VIDEO_PROCESSOR_STREAM stream = {.Enable = TRUE, .pInputSurface = in};
+    TRY(ID3D11VideoContext_VideoProcessorBlt(s->context, s->processor, view, 0, 1, &stream));
+    DWORD size = 0;
+    if (SUCCEEDED(IMFMediaBuffer_GetMaxLength(buffer, &size))) IMFMediaBuffer_SetCurrentLength(buffer, size);
+done:
+    (void)where;
+    RELEASE(view);
+    RELEASE(in);
+    RELEASE(target);
+    RELEASE(source);
+    RELEASE(to);
+    RELEASE(buffer);
+    if (FAILED(hr)) RELEASE(*out);
+    return hr;
+}
+
+// Each new pixel is the average of the old ones it covers. `parts` values lie next to each other: one for brightness, two for color.
+static void stretch_plane(const uint8_t *from, uint32_t stride, uint32_t from_w, uint32_t from_h, uint8_t *to, uint32_t w, uint32_t h, uint32_t parts) {
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t y0 = y * from_h / h, y1 = max((y + 1) * from_h / h, y0 + 1);
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t x0 = x * from_w / w, x1 = max((x + 1) * from_w / w, x0 + 1);
+            for (uint32_t part = 0; part < parts; part++) {
+                uint32_t sum = 0, n = (y1 - y0) * (x1 - x0);
+                for (uint32_t v = y0; v < y1; v++)
+                    for (uint32_t u = x0; u < x1; u++) sum += from[(size_t)v * stride + u * parts + part];
+                *to++ = (uint8_t)((sum + n / 2) / n);
+            }
+        }
+    }
+}
+
+static HRESULT stretch_cpu(Stretcher *s, IMFSample *from, IMFSample **out) {
+    HRESULT hr;
+    int where = 0;
+    IMFMediaBuffer *source = NULL, *target = NULL;
+    BYTE *a, *b;
+    DWORD size, need = s->width * s->height * 3 / 2;
+    TRY(IMFSample_ConvertToContiguousBuffer(from, &source));
+    TRY(MFCreateMemoryBuffer(need, &target));
+    TRY(IMFMediaBuffer_Lock(source, &a, NULL, &size));
+    if (size < (uint64_t)s->stride * s->lines * 3 / 2) hr = MF_E_BUFFERTOOSMALL;
+    else hr = IMFMediaBuffer_Lock(target, &b, NULL, NULL);
+    if (SUCCEEDED(hr)) {
+        stretch_plane(a, s->stride, s->from_width, s->from_height, b, s->width, s->height, 1);
+        stretch_plane(a + (size_t)s->stride * s->lines, s->stride, s->from_width / 2, s->from_height / 2,
+                      b + (size_t)s->width * s->height, s->width / 2, s->height / 2, 2);
+        IMFMediaBuffer_Unlock(target);
+        IMFMediaBuffer_SetCurrentLength(target, need);
+    }
+    IMFMediaBuffer_Unlock(source);
+    TRY(hr);
+    TRY(MFCreateSample(out));
+    TRY(IMFSample_AddBuffer(*out, target));
+done:
+    (void)where;
+    RELEASE(target);
+    RELEASE(source);
+    if (FAILED(hr)) RELEASE(*out);
+    return hr;
+}
+
+static HRESULT stretch(Stretcher *s, IMFSample *from, IMFSample **out) {
+    IMFMediaBuffer *buffer = NULL;
+    IMFDXGIBuffer *gpu = NULL;
+    HRESULT hr = IMFSample_GetBufferByIndex(from, 0, &buffer);
+    if (FAILED(hr)) return hr;
+    // Without a hardware decoder for this format the pictures come in normal memory.
+    if (s->textures) IMFMediaBuffer_QueryInterface(buffer, &IID_IMFDXGIBuffer, (void **)&gpu);
+    hr = gpu ? stretch_gpu(s, gpu, out) : stretch_cpu(s, from, out);
+    RELEASE(gpu);
+    RELEASE(buffer);
+    return hr;
+}
+
+// What the source reader gives is on the time line of the samples; the edit list has to be added.
+typedef struct { int64_t from, to, video_start, sound_start; BOOL sound; } Range; // 100 ns
+
+static HRESULT encode(const wchar_t *path, const wchar_t *to, const BcClip *clip, const Range *range, const Look *look, BOOL gpu, int percent_from, int percent_to) {
+    enum { V = 0, A = 1 };
+    static const DWORD stream_of[] = {MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_FIRST_AUDIO_STREAM};
+    HRESULT hr;
+    int where = 0;
+    ID3D11Device *device = NULL;
+    IMFDXGIDeviceManager *manager = NULL;
+    Stretcher stretcher = {0};
+    IMFAttributes *options = NULL;
+    IMFSourceReader *reader = NULL;
+    IMFSinkWriter *writer = NULL;
+    IMFMediaType *type = NULL, *input = NULL, *scaled = NULL;
+    IMFSample *sample = NULL, *waiting = NULL, *stretched = NULL;
+    IMFMediaBuffer *buffer = NULL, *cut_buffer = NULL;
+    DWORD out[2] = {0};
+    if (gpu) TRY(open_gpu(&device, &manager));
+
+    TRY(MFCreateAttributes(&options, 4));
+    IMFAttributes_SetUINT32(options, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, gpu);
+    if (gpu) IMFAttributes_SetUnknown(options, &MF_SOURCE_READER_D3D_MANAGER, (IUnknown *)manager);
+    TRY(MFCreateSourceReaderFromURL(path, options, &reader));
+    RELEASE(options);
+    TRY(IMFSourceReader_SetStreamSelection(reader, MF_SOURCE_READER_ALL_STREAMS, FALSE));
+
+    TRY(MFCreateAttributes(&options, 4));
+    IMFAttributes_SetUINT32(options, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, gpu);
+    if (gpu) IMFAttributes_SetUnknown(options, &MF_SINK_WRITER_D3D_MANAGER, (IUnknown *)manager);
+    TRY(MFCreateSinkWriterFromURL(to, NULL, options, &writer));
+    RELEASE(options);
+
+    TRY(IMFSourceReader_SetStreamSelection(reader, stream_of[V], TRUE));
+    TRY(MFCreateMediaType(&type));
+    IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+    TRY(IMFSourceReader_SetCurrentMediaType(reader, stream_of[V], NULL, type));
+    RELEASE(type);
+    TRY(MFCreateMediaType(&input));
+    set_look(input, look, &MFVideoFormat_NV12);
+    stretcher.width = look->width;
+    stretcher.height = look->height;
+    TRY(stretcher_open(&stretcher, clip, reader, stream_of[V], device, manager, input)); // device is NULL without the GPU
+    TRY(MFCreateMediaType(&type));
+    set_look(type, look, &MFVideoFormat_H264);
+    IMFMediaType_SetUINT32(type, &MF_MT_AVG_BITRATE, look->video_bits);
+    IMFMediaType_SetUINT32(type, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+    TRY(IMFSinkWriter_AddStream(writer, type, &out[V]));
+    TRY(MFCreateAttributes(&options, 5));
+    IMFAttributes_SetUINT32(options, &ID_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR);
+    IMFAttributes_SetUINT32(options, &ID_AVEncCommonMeanBitRate, look->video_bits);
+    IMFAttributes_SetUINT32(options, &ID_AVEncCommonMaxBitRate, look->video_bits * 2);
+    IMFAttributes_SetUINT32(options, &ID_AVEncMPVGOPSize, look->fps * 4);
+    IMFAttributes_SetUINT32(options, &ID_AVEncMPVDefaultBPictureCount, 2);
+    hr = IMFSinkWriter_SetInputMediaType(writer, out[V], input, options);
+    // Not every encoder likes these wishes; the bitrate is in the type too.
+    if (FAILED(hr)) TRY(IMFSinkWriter_SetInputMediaType(writer, out[V], input, NULL));
+    scaled = input;
+    input = NULL;
+    RELEASE(type);
+
+    uint32_t rate = RATE;
+    if (range->sound) {
+        TRY(IMFSourceReader_SetStreamSelection(reader, stream_of[A], TRUE));
+        TRY(sound_type(&MFAudioFormat_PCM, RATE, RATE * 4, &type));
+        hr = IMFSourceReader_SetCurrentMediaType(reader, stream_of[A], NULL, type);
+        if (FAILED(hr)) { // 44.1 kHz
+            RELEASE(type);
+            rate = 44100;
+            TRY(sound_type(&MFAudioFormat_PCM, rate, rate * 4, &type));
+            TRY(IMFSourceReader_SetCurrentMediaType(reader, stream_of[A], NULL, type));
+        }
+        RELEASE(type);
+        TRY(sound_type(&MFAudioFormat_PCM, rate, rate * 4, &input));
+        TRY(sound_type(&MFAudioFormat_AAC, rate, look->sound_bits / 8, &type));
+        TRY(IMFSinkWriter_AddStream(writer, type, &out[A]));
+        TRY(IMFSinkWriter_SetInputMediaType(writer, out[A], input, NULL));
+    }
+    TRY(IMFSinkWriter_BeginWriting(writer));
+
+    PROPVARIANT place = {.vt = VT_I8};
+    place.hVal.QuadPart = max(range->from + range->video_start, 0);
+    if (range->from) TRY(IMFSourceReader_SetCurrentPosition(reader, &GUID_NULL, &place));
+
+    int64_t length = range->to - range->from, waiting_slot = -1, last_slot = -1, heard = 0;
+    int64_t sound_frames = length * rate / SECOND;
+    BOOL over[2] = {FALSE, !range->sound};
+    while (!over[V] || !over[A]) {
+        if (job_cancel) TRY(E_ABORT);
+        DWORD flags = 0;
+        LONGLONG time = 0;
+        int kind = over[A] || (!over[V] && last_slot * SECOND / look->fps <= heard * SECOND / rate) ? V : A;
+        // A stream that is over is just not read any more. To deselect it would make Media Foundation start the file again
+        // at this place, which can fail so close to its end.
+        TRY(IMFSourceReader_ReadSample(reader, stream_of[kind], 0, NULL, &flags, &time, &sample));
+        if (flags & MF_SOURCE_READERF_ERROR) TRY(E_FAIL);
+        BOOL last = (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
+        if (kind == V) {
+            time -= range->from + range->video_start;
+            if (sample && time >= length) last = TRUE;
+            // Every frame has its place on an even grid. The first place gets the last frame at or before the start.
+            int64_t slot = time < 25000 ? 0 : (time * look->fps + SECOND / 4) / SECOND;
+            BOOL take = sample && !last && (slot > waiting_slot || time < 25000);
+            if (waiting && (last || (take && slot > waiting_slot))) {
+                TRY(stretch(&stretcher, waiting, &stretched));
+                IMFSample_SetSampleTime(stretched, waiting_slot * SECOND / look->fps);
+                IMFSample_SetSampleDuration(stretched, ((last ? waiting_slot + 1 : slot) - waiting_slot) * SECOND / look->fps);
+                TRY(IMFSinkWriter_WriteSample(writer, out[V], stretched));
+                last_slot = waiting_slot;
+                RELEASE(stretched);
+                RELEASE(waiting);
+            }
+            if (take) {
+                RELEASE(waiting);
+                waiting = sample;
+                sample = NULL;
+                waiting_slot = slot;
+            }
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) { // a new size in the middle: the old scaler is of no use
+                Stretcher old = stretcher;
+                stretcher = (Stretcher){.width = look->width, .height = look->height};
+                stretcher_close(&old);
+                TRY(stretcher_open(&stretcher, clip, reader, stream_of[V], device, manager, scaled));
+            }
+            int percent = percent_from + (int)((percent_to - percent_from) * min(max(time, 0), length) / length);
+            if (percent > job_percent) job_percent = percent;
+        } else if (sample) {
+            BYTE *from, *into;
+            DWORD size;
+            TRY(IMFSample_ConvertToContiguousBuffer(sample, &buffer));
+            TRY(IMFMediaBuffer_Lock(buffer, &from, NULL, &size));
+            int64_t at = ((time - range->from - range->sound_start) * rate + SECOND / 2) / SECOND, count = size / 4;
+            // What is before the start is left out, what is missing becomes silence.
+            int64_t skip = min(max(heard - at, 0), count), gap = max(at - heard, 0);
+            count = min(count - skip, sound_frames - heard - gap);
+            if (gap > rate * 60ll) count = 0;
+            if (count > 0) {
+                hr = MFCreateMemoryBuffer((DWORD)((gap + count) * 4), &cut_buffer);
+                if (SUCCEEDED(hr)) hr = IMFMediaBuffer_Lock(cut_buffer, &into, NULL, NULL);
+                if (SUCCEEDED(hr)) {
+                    memset(into, 0, (size_t)gap * 4);
+                    memcpy(into + gap * 4, from + skip * 4, (size_t)count * 4);
+                    IMFMediaBuffer_Unlock(cut_buffer);
+                    IMFMediaBuffer_SetCurrentLength(cut_buffer, (DWORD)((gap + count) * 4));
+                }
+            }
+            IMFMediaBuffer_Unlock(buffer);
+            if (FAILED(hr)) TRY(hr);
+            RELEASE(buffer);
+            RELEASE(sample);
+            if (count > 0) {
+                TRY(MFCreateSample(&sample));
+                IMFSample_AddBuffer(sample, cut_buffer);
+                IMFSample_SetSampleTime(sample, heard * SECOND / rate);
+                heard += gap + count;
+                IMFSample_SetSampleDuration(sample, (gap + count) * SECOND / rate);
+                TRY(IMFSinkWriter_WriteSample(writer, out[A], sample));
+                RELEASE(cut_buffer);
+            }
+            last |= heard >= sound_frames;
+        }
+        RELEASE(sample);
+        if (last) {
+            over[kind] = TRUE;
+            TRY(IMFSinkWriter_NotifyEndOfSegment(writer, out[kind]));
+        }
+    }
+    if (last_slot < 0) TRY(MF_E_INVALID_FILE_FORMAT);
+    TRY(IMFSinkWriter_Finalize(writer));
+done:
+    if (FAILED(hr) && !job_cancel) logf_("Encoding a small copy failed at line %d: 0x%08lx", where, hr);
+    RELEASE(buffer);
+    RELEASE(cut_buffer);
+    RELEASE(sample);
+    RELEASE(waiting);
+    RELEASE(stretched);
+    RELEASE(scaled);
+    RELEASE(input);
+    RELEASE(type);
+    RELEASE(options);
+    RELEASE(writer);
+    RELEASE(reader);
+    stretcher_close(&stretcher);
+    RELEASE(manager);
+    RELEASE(device);
+    return hr;
+}
+
+static BOOL shrink(Work *w) {
+    BcClip clip = {0};
+    Range range = {0};
+    HANDLE f = open_clip(w->path);
+    if (f == INVALID_HANDLE_VALUE) return FALSE;
+    LARGE_INTEGER size;
+    Span movie;
+    Movie *m = malloc(sizeof *m);
+    uint8_t *b = m && GetFileSizeEx(f, &size) ? load_movie(f, (uint64_t)size.QuadPart, 256 << 20, &movie, NULL) : NULL;
+    BOOL good = b && facts_of(f, &clip) && read_movie(movie, m) && m->video->edits <= 1;
+    if (good) {
+        range.video_start = (rescale(m->video->begin, m->video->scale, NS) - m->video->empty) / 100;
+        for (uint32_t i = 0; i < m->count && !range.sound; i++) {
+            const Track *t = &m->tracks[i];
+            if (t->video) continue;
+            range.sound = TRUE;
+            range.sound_start = (rescale(t->begin, t->scale, NS) - t->empty) / 100;
+        }
+        int64_t all = (m->video->empty + m->video->shown) / 100;
+        range.from = w->cut.from / 100;
+        range.to = w->cut.to ? min(w->cut.to / 100, all) : all;
+        good = range.to > range.from;
+    }
+    CloseHandle(f);
+    free(b);
+    free(m);
+    if (!good) {
+        logf_("The clip can't be understood.");
+        return FALSE;
+    }
+
+    wchar_t encoded[PATH + 32];
+    _snwprintf_s(encoded, PATH + 32, _TRUNCATE, L"%s.encoding.unfinished.mp4", w->to);
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    good = FALSE;
+    if (SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
+        double seconds = (double)(range.to - range.from) / SECOND;
+        double bits = 0.91 * // encoders came out up to 6% above what was asked
+                       (double)w->max_bytes * 8 / seconds;
+        BOOL gpu = TRUE;
+        for (int tries = 0; tries < 3 && !job_cancel; tries++) {
+            // About 14 bytes in the tables for each frame, and 5 for each of the 47 pieces of sound a second
+            Look look = choose_look(&clip, bits - 5 * 47 * 8 - 14 * 8 * 60 - 40000 / seconds);
+            int percent = tries ? 90 + tries * 3 : 0;
+            HRESULT hr = encode(w->path, encoded, &clip, &range, &look, gpu, percent, tries ? percent + 3 : 90);
+            if (FAILED(hr) && gpu && !job_cancel) {
+                logf_("Trying without the GPU.");
+                gpu = FALSE;
+                hr = encode(w->path, encoded, &clip, &range, &look, gpu, percent, tries ? percent + 3 : 90);
+            }
+            if (FAILED(hr)) break;
+            // Moves the movie box to the front.
+            Cut last = {.most = w->max_bytes, .from_percent = job_percent, .to_percent = 100};
+            uint64_t bytes = cut(encoded, w->to, &last);
+            if (!bytes) break;
+            good = bytes <= w->max_bytes;
+            logf_("Small copy: %ux%u at %u FPS, %.2f Mbps, %.2f MB%s", look.width, look.height, look.fps, look.video_bits / 1e6,
+                  bytes / 1e6, good ? "" : " is too large");
+            if (good) break;
+            bits *= 0.97 * (double)w->max_bytes / (double)bytes;
+        }
+        DeleteFileW(encoded);
+        MFShutdown();
+    }
+    CoUninitialize();
+    return good;
+}
+
+// ---- Files -----------------------------------------------------------------------------------------------
+
+int32_t bc_copy_file(const char *path) {
+    wchar_t name[PATH];
+    if (!widen(path, name) || GetFileAttributesW(name) == INVALID_FILE_ATTRIBUTES) return 0;
+    size_t length = (wcslen(name) + 1) * sizeof(wchar_t);
+    // The list of files ends with an empty name.
+    HGLOBAL drop = GlobalAlloc(GHND, sizeof(DROPFILES) + length + sizeof(wchar_t));
+    HGLOBAL effect = GlobalAlloc(GHND, sizeof(DWORD));
+    // Without a window of its own nobody owns the clipboard, and then Windows may refuse the data.
+    HWND window = CreateWindowExW(0, L"STATIC", NULL, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, NULL, NULL);
+    BOOL good = FALSE;
+    if (drop && effect && window) {
+        DROPFILES *d = GlobalLock(drop);
+        *d = (DROPFILES){.pFiles = sizeof *d, .fWide = TRUE};
+        memcpy(d + 1, name, length);
+        GlobalUnlock(drop);
+        *(DWORD *)GlobalLock(effect) = DROPEFFECT_COPY;
+        GlobalUnlock(effect);
+        BOOL open = FALSE;
+        for (int i = 0; i < 10 && !(open = OpenClipboard(window)); i++) Sleep(20);
+        if (open) {
+            if (EmptyClipboard() && SetClipboardData(CF_HDROP, drop)) {
+                drop = NULL; // Windows owns it now
+                good = TRUE;
+                if (SetClipboardData(RegisterClipboardFormatW(L"Preferred DropEffect"), effect)) effect = NULL;
+            }
+            CloseClipboard();
+        }
+    }
+    if (window) DestroyWindow(window);
+    if (drop) GlobalFree(drop);
+    if (effect) GlobalFree(effect);
+    return good;
+}
+
+// Windows deletes for good when a file can't go to the recycle bin. It tells before, and this says no.
+typedef struct { IFileOperationProgressSink sink; BOOL recycled; } Guard;
+
+static HRESULT STDMETHODCALLTYPE guard_query(IFileOperationProgressSink *s, REFIID id, void **out) {
+    BOOL known = IsEqualGUID(id, &IID_IUnknown) || IsEqualGUID(id, &IID_IFileOperationProgressSink);
+    *out = known ? s : NULL;
+    return known ? S_OK : E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE guard_ref(IFileOperationProgressSink *s) { (void)s; return 1; } // lives on the stack
+static HRESULT STDMETHODCALLTYPE guard_start(IFileOperationProgressSink *s) { (void)s; return S_OK; }
+static HRESULT STDMETHODCALLTYPE guard_finish(IFileOperationProgressSink *s, HRESULT hr) { (void)s; (void)hr; return S_OK; }
+static HRESULT STDMETHODCALLTYPE guard_pre_name(IFileOperationProgressSink *s, DWORD f, IShellItem *i, LPCWSTR n) { (void)s; (void)f; (void)i; (void)n; return S_OK; }
+static HRESULT STDMETHODCALLTYPE guard_post_name(IFileOperationProgressSink *s, DWORD f, IShellItem *i, LPCWSTR n, HRESULT hr, IShellItem *c) { (void)s; (void)f; (void)i; (void)n; (void)hr; (void)c; return S_OK; }
+static HRESULT STDMETHODCALLTYPE guard_pre_move(IFileOperationProgressSink *s, DWORD f, IShellItem *i, IShellItem *to, LPCWSTR n) { (void)s; (void)f; (void)i; (void)to; (void)n; return S_OK; }
+static HRESULT STDMETHODCALLTYPE guard_post_move(IFileOperationProgressSink *s, DWORD f, IShellItem *i, IShellItem *to, LPCWSTR n, HRESULT hr, IShellItem *c) { (void)s; (void)f; (void)i; (void)to; (void)n; (void)hr; (void)c; return S_OK; }
+static HRESULT STDMETHODCALLTYPE guard_pre_delete(IFileOperationProgressSink *s, DWORD flags, IShellItem *i) {
+    (void)s; (void)i;
+    return flags & TSF_DELETE_RECYCLE_IF_POSSIBLE ? S_OK : E_ABORT;
+}
+static HRESULT STDMETHODCALLTYPE guard_post_delete(IFileOperationProgressSink *s, DWORD f, IShellItem *i, HRESULT hr, IShellItem *bin) {
+    (void)f; (void)i;
+    if (SUCCEEDED(hr) && bin) ((Guard *)s)->recycled = TRUE;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE guard_pre_new(IFileOperationProgressSink *s, DWORD f, IShellItem *to, LPCWSTR n) { (void)s; (void)f; (void)to; (void)n; return S_OK; }
+static HRESULT STDMETHODCALLTYPE guard_post_new(IFileOperationProgressSink *s, DWORD f, IShellItem *to, LPCWSTR n, LPCWSTR t, DWORD a, HRESULT hr, IShellItem *i) { (void)s; (void)f; (void)to; (void)n; (void)t; (void)a; (void)hr; (void)i; return S_OK; }
+static HRESULT STDMETHODCALLTYPE guard_update(IFileOperationProgressSink *s, UINT all, UINT done) { (void)s; (void)all; (void)done; return S_OK; }
+
+static IFileOperationProgressSinkVtbl guard_table = {
+    guard_query, guard_ref, guard_ref, guard_start, guard_finish, guard_pre_name, guard_post_name, guard_pre_move,
+    guard_post_move, guard_pre_move, guard_post_move, guard_pre_delete, guard_post_delete, guard_pre_new, guard_post_new,
+    guard_update, guard_start, guard_start, guard_start,
+};
+
+int32_t bc_recycle(const char *path) {
+    wchar_t name[PATH];
+    if (!widen(path, name)) return 0;
+    HRESULT hr, com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    int where = 0;
+    IFileOperation *operation = NULL;
+    IShellItem *item = NULL;
+    Guard guard = {{&guard_table}, FALSE};
+    BOOL aborted = TRUE;
+    TRY(CoCreateInstance(&CLSID_FileOperation, NULL, CLSCTX_ALL, &IID_IFileOperation, (void **)&operation));
+    TRY(IFileOperation_SetOperationFlags(operation, FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT |
+                                                        FOF_NOERRORUI | FOFX_EARLYFAILURE));
+    TRY(SHCreateItemFromParsingName(name, NULL, &IID_IShellItem, (void **)&item));
+    TRY(IFileOperation_DeleteItem(operation, item, &guard.sink));
+    TRY(IFileOperation_PerformOperations(operation));
+    TRY(IFileOperation_GetAnyOperationsAborted(operation, &aborted));
+done:
+    if (FAILED(hr) || aborted || !guard.recycled) logf_("The clip was not recycled, line %d: 0x%08lx", where, hr);
+    RELEASE(item);
+    RELEASE(operation);
+    if (SUCCEEDED(com)) CoUninitialize();
+    return SUCCEEDED(hr) && !aborted && guard.recycled;
+}
+
+int32_t bc_reveal(const char *path) {
+    wchar_t name[PATH];
+    if (!widen(path, name)) return 0;
+    HRESULT com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    PIDLIST_ABSOLUTE item = NULL;
+    HRESULT hr = SHParseDisplayName(name, NULL, &item, 0, NULL);
+    if (SUCCEEDED(hr)) hr = SHOpenFolderAndSelectItems(item, 0, NULL, 0);
+    CoTaskMemFree((void *)item);
+    if (SUCCEEDED(com)) CoUninitialize();
+    return SUCCEEDED(hr);
+}

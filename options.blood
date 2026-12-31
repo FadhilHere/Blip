@@ -1,4 +1,4 @@
-/// What the user can choose on the command line.
+/// What the user can choose, on the command line and in the settings file.
 namespace blip
 
 @derive(Copy, std.Eq, std.Show)
@@ -12,32 +12,71 @@ pub enum Sign { Never, OnSave, Always }
 @derive(Copy, std.Eq, std.Show)
 pub enum Sound { Never, Auto, Always }
 
+/// What this process is.
+@derive(Copy, std.Eq, std.Show)
+pub enum Role {
+    /// Started by the user: makes sure a recorder runs, and opens the window.
+    Start,
+    Recorder,
+    Flyout,
+    Window,
+}
+
+/// Everything in the settings file.
 @derive(std.Eq, std.Show)
-pub struct Options {
-    pub fps: u32,
-    pub mbps: u32,
-    pub codec: Codec,
+pub struct Settings {
+    /// Off only leaves the icon in the tray.
+    pub replay: bool,
     /// Length of the replay.
     pub seconds: u32,
-    pub mic: bool,
-    /// Saves one clip after this many seconds and quits. 0 is off.
-    pub self_test: u32,
-    /// Seconds between two lines of numbers in the log.
-    pub stats: u32,
-    /// Listens for "clip that".
-    pub voice: bool,
-    pub sign: Sign,
-    pub sound: Sound,
-    /// Takes steady noise out of the microphone.
-    pub clean_mic: bool,
-    /// 0 top left, 1 top right, 2 bottom left, 3 bottom right.
-    pub corner: u32,
+    /// Lines of the video. 0 is as many as the screen has.
+    pub height: u32,
+    pub fps: u32,
+    /// 0 chooses one that looks good.
+    pub mbps: u32,
+    pub codec: Codec,
     /// The shape clips are shown in, like 4 and 3. 0 is that of the screen.
     pub wide: u32,
     pub high: u32,
+    /// The microphone in clips.
+    pub mic: bool,
+    /// Takes steady noise out of it.
+    pub clean_mic: bool,
+    /// Percent.
+    pub mic_volume: u32,
+    pub pc_volume: u32,
+    /// Listens for the phrase.
+    pub voice: bool,
+    pub phrase: str,
+    /// Windows' number of the key that saves, and 1 for Ctrl, 2 for Shift, 4 for Alt.
+    pub key: u32,
+    pub key_mods: u32,
+    /// The key that opens the app.
+    pub open_key: u32,
+    pub open_mods: u32,
+    pub sign: Sign,
+    /// 0 top left, 1 top right, 2 bottom left, 3 bottom right.
+    pub corner: u32,
+    pub sign_size: u32,
+    pub sound: Sound,
+    /// Empty is Videos\Blip.
+    pub folder: str,
+    /// The largest file, in MB, that the user can send on Discord.
+    pub discord: u32,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Options {
+    pub set: Settings,
+    pub role: Role,
+    /// Waits for an older recorder to end.
+    pub patient: bool,
     /// Changes the shape of this clip and quits. "last" is the newest one.
     pub reshape: str,
-    /// The rest is for tests.
+    /// Seconds between two lines of numbers in the log.
+    pub stats: u32,
+    /// The rest is for tests. This one saves one clip after this many seconds and quits. 0 is off.
+    pub self_test: u32,
     pub sign_everywhere: bool,
     pub log_heard: bool,
     pub test_mic: str,
@@ -46,90 +85,176 @@ pub struct Options {
 
 pub enum BadOption { Unknown { name: str }, Value { name: str } }
 
-pub fn defaults() -> Options {
-    Options { fps: 60, mbps: 20, codec: .Hevc, seconds: 60, mic: true, self_test: 0, stats: 60, voice: true, sign: .Always, sound: .Auto, clean_mic: true, corner: 1, wide: 0, high: 0, reshape: "", sign_everywhere: false, log_heard: false, test_mic: "", test_pc: "" }
+pub fn default_settings() -> Settings {
+    Settings {
+        replay: true, seconds: 60, height: 0, fps: 60, mbps: 0, codec: .Hevc, wide: 0, high: 0,
+        mic: true, clean_mic: true, mic_volume: 100, pc_volume: 100, voice: true, phrase: "clip that",
+        key: 121, key_mods: 0, open_key: 66, open_mods: 4, sign: .Always, corner: 1, sign_size: 0, sound: .Auto, folder: "", discord: 10,
+    }
 }
 
-priv fn number(args: Vec<str>, at: u64, low: u64, high: u64) -> u32 fails { BadOption } {
-    let name = args[at].clone()
-    if at + 1 >= args.len() { fail .Value { name: name } }
-    let n = std.num.parse_u64(args[at + 1]) ?? std.u64.MAX
-    if n < low || n > high { fail .Value { name: name } }
-    n.to_u32()
+pub fn defaults(set: Settings) -> Options {
+    Options { set: set.clone(), role: .Start, patient: false, reshape: "", stats: 60, self_test: 0, sign_everywhere: false, log_heard: false, test_mic: "", test_pc: "" }
 }
 
-priv fn word(args: Vec<str>, at: u64) -> str fails { BadOption } {
-    if at + 1 >= args.len() { fail .Value { name: args[at].clone() } }
-    args[at + 1].clone()
+@derive(Copy, std.Eq, std.Show)
+priv enum Outcome { Fine, NoSuchKey, BadValue }
+
+priv fn number(value: str, low: u32, high: u32) -> Option<u32> {
+    let n = std.num.parse_u64(value) ?? std.u64.MAX
+    if n < low.to_u64() || n > high.to_u64() { .None } else { .Some(n.to_u32()) }
 }
 
-pub fn parse(args: Vec<str>) -> Options fails { BadOption } {
-    let o = defaults()
+priv fn on_off(value: str) -> Option<bool> {
+    match value { "on" => .Some(true), "off" => .Some(false), _ => .None }
+}
+
+/// Changes one setting by its name in the file.
+priv fn change(mut s: Settings, key: str, value: str) -> Outcome {
+    let bad = Outcome.BadValue
+    match key {
+        "replay" => s.replay = on_off(value) ?? { return bad },
+        "seconds" => s.seconds = number(value, 5, 1200) ?? { return bad },
+        "height" => s.height = number(value, 0, 4320) ?? { return bad },
+        "fps" => s.fps = number(value, 10, 240) ?? { return bad },
+        "mbps" => s.mbps = number(value, 0, 200) ?? { return bad },
+        "codec" => s.codec = match value { "h264" => .H264, "hevc" => .Hevc, "av1" => .Av1, _ => return bad },
+        "shape" => {
+            let (w, h) = match value { "screen" => (0u32, 0u32), "4:3" => (4u32, 3u32), "5:4" => (5u32, 4u32), "16:10" => (16u32, 10u32), "16:9" => (16u32, 9u32), _ => return bad }
+            s.wide = w
+            s.high = h
+        }
+        "mic" => s.mic = on_off(value) ?? { return bad },
+        "clean-mic" => s.clean_mic = on_off(value) ?? { return bad },
+        "mic-volume" => s.mic_volume = number(value, 0, 200) ?? { return bad },
+        "pc-volume" => s.pc_volume = number(value, 0, 200) ?? { return bad },
+        "voice" => s.voice = on_off(value) ?? { return bad },
+        "phrase" => { if !good_phrase(value) { return bad }; s.phrase = value.clone() }
+        "key" => s.key = number(value, 0, 254) ?? { return bad },
+        "key-mods" => s.key_mods = number(value, 0, 7) ?? { return bad },
+        "open-key" => s.open_key = number(value, 0, 254) ?? { return bad },
+        "open-mods" => s.open_mods = number(value, 0, 7) ?? { return bad },
+        "sign" => s.sign = match value { "always" => .Always, "save" => .OnSave, "never" => .Never, _ => return bad },
+        "corner" => s.corner = number(value, 0, 3) ?? { return bad },
+        "sign-size" => s.sign_size = number(value, 0, 1) ?? { return bad },
+        "sound" => s.sound = match value { "always" => .Always, "auto" => .Auto, "never" => .Never, _ => return bad },
+        "folder" => s.folder = value.clone(),
+        "discord" => s.discord = number(value, 5, 500) ?? { return bad },
+        _ => return .NoSuchKey,
+    }
+    .Fine
+}
+
+priv fn yes(b: bool) -> str { if b { "on" } else { "off" } }
+
+/// The settings file: a name and a value on each line.
+pub fn write_settings(s: Settings) -> str {
+    let codec = match s.codec { .H264 => "h264", .Hevc => "hevc", .Av1 => "av1" }
+    let sign = match s.sign { .Always => "always", .OnSave => "save", .Never => "never" }
+    let sound = match s.sound { .Always => "always", .Auto => "auto", .Never => "never" }
+    let shape = if s.wide == 0 { "screen" } else { "${s.wide}:${s.high}" }
+    let out = "replay ${yes(s.replay)}\nseconds ${s.seconds}\nheight ${s.height}\nfps ${s.fps}\nmbps ${s.mbps}\ncodec $codec\nshape $shape\n"
+    out.push("mic ${yes(s.mic)}\nclean-mic ${yes(s.clean_mic)}\nmic-volume ${s.mic_volume}\npc-volume ${s.pc_volume}\n")
+    out.push("voice ${yes(s.voice)}\nphrase ${s.phrase}\nkey ${s.key}\nkey-mods ${s.key_mods}\nopen-key ${s.open_key}\nopen-mods ${s.open_mods}\n")
+    out.push("sign $sign\ncorner ${s.corner}\nsign-size ${s.sign_size}\nsound $sound\ndiscord ${s.discord}\n")
+    if !s.folder.is_empty() { out.push("folder ${s.folder}\n") }
+    out
+}
+
+/// Reads the file. A line that makes no sense keeps the default, so an old or damaged file never stops Blip.
+pub fn read_settings(text: str) -> Settings {
+    let s = default_settings()
+    for line in text.lines() {
+        let gap = line.find(" ") catch { std.NotFound => continue }
+        let _ = change(mut s, line[0..gap], line[gap + 1..line.len()].trim())
+    }
+    s
+}
+
+/// The command line. What it says about settings only counts for this run.
+pub fn parse(args: Vec<str>, saved: Settings) -> Options fails { BadOption } {
+    let o = defaults(saved)
     let i = 0u64
     while i < args.len() {
-        let step = 2u64
-        match args[i] {
-            "--fps" => o.fps = number(args, i, 10, 240)?,
-            "--mbps" => o.mbps = number(args, i, 1, 200)?,
-            "--seconds" => o.seconds = number(args, i, 5, 1200)?,
-            "--stats" => o.stats = number(args, i, 1, 3600)?,
-            "--self-test" => o.self_test = number(args, i, 3, 3600)?,
-            "--h264" => { o.codec = .H264; step = 1 }
-            "--av1" => { o.codec = .Av1; step = 1 }
-            "--no-mic" => { o.mic = false; step = 1 }
-            "--no-voice" => { o.voice = false; step = 1 }
-            "--sign" => o.sign = match word(args, i)? {
-                "always" => .Always,
-                "save" => .OnSave,
-                "never" => .Never,
-                _ => fail .Value { name: args[i].clone() },
-            },
-            "--raw-mic" => { o.clean_mic = false; step = 1 }
-            "--sound" => o.sound = match word(args, i)? {
-                "always" => .Always,
-                "auto" => .Auto,
-                "never" => .Never,
-                _ => fail .Value { name: args[i].clone() },
-            },
-            "--shape" => match word(args, i)? {
-                "screen" => { o.wide = 0; o.high = 0 }
-                "4:3" => { o.wide = 4; o.high = 3 }
-                "5:4" => { o.wide = 5; o.high = 4 }
-                "16:10" => { o.wide = 16; o.high = 10 }
-                "16:9" => { o.wide = 16; o.high = 9 }
-                _ => fail .Value { name: args[i].clone() },
-            },
-            "--reshape" => o.reshape = word(args, i)?,
-            "--corner" => o.corner = number(args, i, 0, 3)?,
-            "--sign-everywhere" => { o.sign_everywhere = true; step = 1 }
-            "--log-heard" => { o.log_heard = true; step = 1 }
-            "--test-mic" => o.test_mic = word(args, i)?,
-            "--test-pc" => o.test_pc = word(args, i)?,
-            _ => fail .Unknown { name: args[i].clone() },
+        let name = args[i].clone()
+        let step = 1u64
+        match name {
+            "--background" => o.role = .Recorder,
+            "--patient" => o.patient = true,
+            "--h264" => o.set.codec = .H264,
+            "--av1" => o.set.codec = .Av1,
+            "--no-mic" => o.set.mic = false,
+            "--no-voice" => o.set.voice = false,
+            "--raw-mic" => o.set.clean_mic = false,
+            "--sign-everywhere" => o.sign_everywhere = true,
+            "--log-heard" => o.log_heard = true,
+            _ => {
+                if !name.starts_with("--") { fail .Unknown { name: name } }
+                step = 2
+                let value = if i + 1 < args.len() { args[i + 1].clone() } else { fail .Value { name: name } }
+                match name {
+                    "--app" => o.role = match value { "flyout" => .Flyout, "window" => .Window, _ => fail .Value { name: name } },
+                    "--reshape" => o.reshape = value,
+                    "--test-mic" => o.test_mic = value,
+                    "--test-pc" => o.test_pc = value,
+                    "--stats" => o.stats = number(value, 1, 3600) ?? { fail .Value { name: name } },
+                    "--self-test" => o.self_test = number(value, 3, 3600) ?? { fail .Value { name: name } },
+                    _ => match change(mut o.set, name[2..name.len()], value) {
+                        .Fine => {}
+                        .NoSuchKey => fail .Unknown { name: name },
+                        .BadValue => fail .Value { name: name },
+                    },
+                }
+            }
         }
         i += step
     }
     o
 }
 
-test "no arguments give the defaults" {
-    assert parse([])? == defaults()
+test "no arguments keep the settings" {
+    let s = default_settings()
+    s.fps = 100
+    assert parse([], s)? == defaults(s)
 }
 
 test "options are read" {
-    let o = parse(["--fps", "100", "--no-mic", "--av1", "--seconds", "30"])?
-    assert o.fps == 100 && !o.mic && o.codec == .Av1 && o.seconds == 30
+    let o = parse(["--fps", "100", "--no-mic", "--av1", "--seconds", "30"], default_settings())?
+    assert o.set.fps == 100 && !o.set.mic && o.set.codec == .Av1 && o.set.seconds == 30
 }
 
 test "a clip can get another shape" {
-    let o = parse(["--reshape", "last", "--shape", "4:3"])?
-    assert o.reshape == "last" && o.wide == 4 && o.high == 3
+    let o = parse(["--reshape", "last", "--shape", "4:3"], default_settings())?
+    assert o.reshape == "last" && o.set.wide == 4 && o.set.high == 3
 }
 
 test "bad options are refused" {
-    assert (try parse(["--fps", "9"])).is_err()
-    assert (try parse(["--fps"])).is_err()
-    assert (try parse(["--nope"])).is_err()
-    assert (try parse(["--sign", "maybe"])).is_err()
-    assert (try parse(["--shape", "3:4"])).is_err()
+    let s = default_settings()
+    assert (try parse(["--fps", "9"], s)).is_err()
+    assert (try parse(["--fps"], s)).is_err()
+    assert (try parse(["--nope"], s)).is_err()
+    assert (try parse(["--sign", "maybe"], s)).is_err()
+    assert (try parse(["--shape", "3:4"], s)).is_err()
+}
+
+test "settings survive the file" {
+    let s = default_settings()
+    s.seconds = 300
+    s.height = 720
+    s.codec = .H264
+    s.wide = 4
+    s.high = 3
+    s.voice = false
+    s.phrase = "save it now"
+    s.sign = .OnSave
+    s.sound = .Never
+    s.folder = "D:/My clips"
+    assert read_settings(write_settings(s)) == s
+    assert read_settings(write_settings(default_settings())) == default_settings()
+}
+
+test "a damaged settings file is harmless" {
+    assert read_settings("") == default_settings()
+    let s = read_settings("fps 9999\nnonsense\nseconds 30\r\ncodec vhs\nunknown 1\n \n")
+    assert s.seconds == 30 && s.fps == 60 && s.codec == .Hevc
 }

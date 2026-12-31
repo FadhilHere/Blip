@@ -1,14 +1,22 @@
 #!/bin/sh
-# Builds build/blip.exe. Run it in Git Bash.
+# Builds build/blip.exe. Run it in Git Bash. `build.sh next` writes build/next.exe, for while Blip is running.
 set -e
 cd "$(dirname "$0")"
 export PATH="$LOCALAPPDATA/Programs/Blood/bin:/c/Program Files/LLVM/bin:$PATH"
-mkdir -p build/voice
-for tool in seticon checkclip corner; do
-    clang -O2 -municode tools/$tool.c -o build/$tool.exe -lmfplat -lmfreadwrite -lmfuuid -lole32 -luser32
+name=${1:-blip}
+# A window behind all others that never takes the keyboard, for tests next to the real one.
+extra=; [ "$name" = test ] && extra=-DBU_TEST
+mkdir -p build/voice build/lib
+for tool in seticon checkclip corner ask; do
+    clang -O2 -municode -D_CRT_SECURE_NO_WARNINGS tools/$tool.c -o build/$tool.exe -lmfplat -lmfreadwrite -lmfuuid -lole32 -luser32
 done
+# Blood builds the C files by itself, but not C++.
+for part in ui ui_video; do
+    clang++ -std=c++20 -O2 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fms-runtime-lib=dll -Wall $extra -Wno-missing-braces -c native/$part.cpp -o build/lib/$part.obj
+done
+llvm-lib -nologo -out:build/lib/blipui.lib build/lib/ui.obj build/lib/ui_video.obj
 blood check
 blood test
-blood build blip.main -o build/blip.exe
-build/seticon.exe build/blip.exe icon/blip.ico
+blood build blip.main -o build/$name.exe
+build/seticon.exe build/$name.exe icon/blip.ico
 cp voice/en.tzf voice/silero_vad.onnx voice/LICENSES.txt build/voice/

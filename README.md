@@ -4,7 +4,7 @@
 
 Perekam clip game untuk Windows yang ringan. Blip terus mengingat 60 detik terakhir, dan baru menulis file saat kamu minta.
 
-> Masih dalam pengembangan. Tampilan aplikasinya belum ada, jadi sekarang jalannya masih lewat terminal.
+> Masih dalam pengembangan.
 
 ## Cara menyimpan clip
 
@@ -12,6 +12,34 @@ Perekam clip game untuk Windows yang ringan. Blip terus mengingat 60 detik terak
 - bilang **"clip that"** ke mic.
 
 Clip tersimpan di `Videos\Blip`.
+
+## Membuka Blip
+
+- Tekan **Alt+B** untuk membuka dan menutup jendelanya, atau
+- klik ikon Blip di dekat jam untuk panel kecil. Klik kanan untuk menu, termasuk **Keluar**.
+
+Di sana kamu bisa:
+
+- melihat, memutar, dan mencari semua clip,
+- memotong clip tanpa menurunkan kualitas (clip aslinya tetap ada),
+- **Copy untuk Discord**: Blip membuat salinan yang muat batas Discord, tinggal Ctrl+V,
+- menghapus clip ke Recycle Bin.
+
+Menutup jendela tidak mematikan perekamnya. Kalau game kamu Fullscreen, membuka Blip akan me-minimize game.
+
+## Setting
+
+| Setting | Pilihan |
+| --- | --- |
+| Resolusi | Ikut layar, 1440p, 1080p, 720p, 480p |
+| FPS | 30, 60, 90, 120, 144 |
+| Bitrate | Otomatis, atau 2 sampai 100 Mbps |
+| Codec | H.264, HEVC, AV1 |
+| Panjang replay | 15 detik sampai 20 menit |
+| Tombol | Simpan clip, buka Blip |
+| Audio | Mic, peredam bising, volume mic dan game |
+
+Mengganti kualitas atau panjang replay membuat rekaman yang sedang diingat mulai lagi dari nol. Semua setting disimpan di `%APPDATA%\Blip\settings.txt`.
 
 ## Arti logo di dalam game
 
@@ -22,37 +50,30 @@ Logo Blip kecil muncul di pojok kanan atas layar.
 | <img src="docs/sign-ready.png" width="48" alt="Logo redup"> | **Siap.** Replay jalan, clip bisa disimpan kapan saja. |
 | <img src="docs/sign-saving.png" width="48" alt="Logo dengan segitiga putih"> | **Menyimpan.** Clip sedang ditulis. |
 | <img src="docs/sign-saved.png" width="48" alt="Logo dengan centang hijau"> | **Tersimpan.** Clip berhasil disimpan. |
-| <img src="docs/sign-failed.png" width="48" alt="Logo dengan silang oranye"> | **Gagal.** Clip tidak tersimpan. Alasannya ada di `Videos\Blip\blip.log`. |
+| <img src="docs/sign-failed.png" width="48" alt="Logo dengan silang oranye"> | **Gagal.** Clip tidak tersimpan. Alasannya ada di `%APPDATA%\Blip\blip.log`. |
 
 Main di mode Fullscreen biasa? Di sana game menguasai seluruh layar, jadi logo tidak bisa tampil. Sebagai gantinya Blip berbunyi pelan: satu nada saat siap, dua nada naik saat clip tersimpan, dua nada rendah saat gagal. Bunyinya dihapus dari clip.
 
 Logo ini hanya terlihat di layar kamu dan **tidak ikut terekam di clip**.
 
-| Opsi | Hasil |
-| --- | --- |
-| `--sign always` | Logo selalu tampil saat main (bawaan) |
-| `--sign save` | Logo hanya muncul saat menyimpan |
-| `--sign never` | Tanpa logo |
-| `--sound auto` | Bunyi hanya kalau logo tidak bisa tampil (bawaan). Pilihan lain: `always`, `never` |
-| `--corner 0` sampai `3` | Kiri atas, kanan atas (bawaan), kiri bawah, kanan bawah |
+Posisi, ukuran, dan kapan logo serta bunyinya muncul bisa diatur di Setting.
 
 ## Main di 4:3 stretched
 
-Clip direkam seperti yang tampil di monitor, jadi hasilnya ikut stretch. Bentuknya bisa diubah kapan saja tanpa encode ulang: kualitas videonya tetap dan bisa dibalikin.
+Clip direkam seperti yang tampil di monitor, jadi hasilnya ikut stretch. Bentuknya bisa diubah kapan saja lewat **Bentuk gambar** di detail clip, tanpa encode ulang: kualitas videonya tetap dan bisa dibalikin. Untuk semua clip baru, ada **Bentuk clip baru** di Setting. Dari terminal juga bisa:
 
 ```sh
 blip.exe --reshape last --shape 4:3      # clip terakhir jadi 4:3 asli
 blip.exe --reshape last --shape screen   # balik seperti di layar
-blip.exe --shape 4:3                     # semua clip baru langsung 4:3
 ```
 
 `last` bisa diganti lokasi file clip. Pilihan bentuk: `4:3`, `5:4`, `16:10`, `16:9`, `screen`. Yang diubah hanya petunjuk bentuk di file MP4, jadi aplikasi yang mengabaikannya tetap menampilkan versi stretch.
 
 ## Suara
 
-Suara dari mic diproses di PC kamu dan tidak dikirim ke mana pun. Obrolan selain frasa tadi tidak dicatat. Kalau frasanya terdengar dari suara PC, misalnya dari teman di Discord, Blip mengabaikannya. Matikan fitur ini dengan `--no-voice`.
+Suara dari mic diproses di PC kamu dan tidak dikirim ke mana pun. Enam kalimat terakhir yang terdengar bisa dilihat di halaman Suara supaya kamu tahu mic-nya jalan. Itu hanya ada di memori dan tidak ditulis ke file. Kalimat pemicunya bisa diganti di sana. Kalau frasanya terdengar dari suara PC, misalnya dari teman di Discord, Blip mengabaikannya. Fitur ini bisa dimatikan.
 
-Noise mic yang terus-menerus (dengung, desis, kipas) diredam saat clip disimpan. Kalau mau suara mic apa adanya, pakai `--raw-mic`.
+Noise mic yang terus-menerus (dengung, desis, kipas) diredam saat clip disimpan. Ini juga bisa dimatikan di Setting.
 
 ## Build sendiri
 

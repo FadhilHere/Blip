@@ -8,7 +8,6 @@
 #define RATE 48000        // sound frames a second
 
 extern BcConfig cfg;
-extern DWORD main_thread;
 extern HANDLE stop_event;
 
 int64_t now(void);
@@ -34,6 +33,14 @@ void clean_close(Cleaner *c);
 extern volatile int64_t chime_at; // sound frame when one was started, until it is taken out of the recording
 extern const int16_t *volatile chime_samples;
 void chime(uint32_t sign);
+
+void tell(uint32_t event); // to Blood, from any thread
+BOOL control_open(void);
+void control_update(void);
+void control_close(void);
+void engine_status(BcStatus *s);
+extern char phrase[128];
+BOOL voice_on(void);
 
 void overlay_open(void);
 void overlay_close(void);

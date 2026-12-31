@@ -23,40 +23,63 @@ priv fn words_of(text: str) -> Vec<str> {
     out
 }
 
-/// "clip that" anywhere in the text. The phrase is so short that only spellings nobody says on purpose are let through:
-/// "click that" and "flip that" are ordinary talk.
-pub fn is_trigger(text: str) -> bool {
+/// Whether a phrase can be used: two to five words. One word would come up in ordinary talk all the time.
+pub fn good_phrase(phrase: str) -> bool {
+    let n = words_of(phrase).len()
+    n >= 2 && n <= 5 && phrase.len() <= 60
+}
+
+/// Whether `word` is `wanted`, or a spelling of it that nobody says on purpose. "click" and "flip" for "clip" are
+/// ordinary talk, so they don't count.
+priv fn same(word: str, wanted: str) -> bool {
+    if word == wanted { return true }
+    match wanted {
+        "clip" => word == "klip" || word == "clipp",
+        "that" => word == "thats" || word == "dat",
+        _ => false,
+    }
+}
+
+/// The phrase anywhere in the text, but not after "don't".
+pub fn is_trigger(text: str, phrase: str) -> bool {
     let w = words_of(text)
-    let i = 0u64
-    while i + 1 < w.len() {
-        let clip = match w[i] { "clip" | "klip" | "clipp" => true, _ => false }
-        let that = match w[i + 1] { "that" | "thats" | "dat" => true, _ => false }
-        // "don't clip that"
-        let refused = i > 0 && match w[i - 1] { "dont" | "not" | "never" | "didnt" => true, _ => false }
-        if clip && that && !refused { return true }
-        i += 1
+    let p = words_of(phrase)
+    if p.is_empty() { return false }
+    let at = 0u64
+    while at + p.len() <= w.len() {
+        let k = 0u64
+        while k < p.len() && same(w[at + k], p[k]) { k += 1 }
+        let refused = at > 0 && match w[at - 1] { "dont" | "not" | "never" | "didnt" => true, _ => false }
+        if k == p.len() && !refused { return true }
+        at += 1
     }
     false
 }
 
 test "the phrase is heard" {
-    assert is_trigger("Clip that!")
-    assert is_trigger("bro, clip that bro")
-    assert is_trigger("Clip that shit.")
-    assert is_trigger("Oh my god... Clip that.")
+    assert is_trigger("Clip that!", "clip that")
+    assert is_trigger("bro, clip that bro", "clip that")
+    assert is_trigger("Clip that shit.", "clip that")
+    assert is_trigger("Oh my god... Clip that.", "clip that")
 }
 
 test "words that sound like it are not enough" {
-    assert !is_trigger("click that")
-    assert !is_trigger("flip that")
-    assert !is_trigger("clip it")
-    assert !is_trigger("clip this")
+    assert !is_trigger("click that", "clip that")
+    assert !is_trigger("flip that", "clip that")
+    assert !is_trigger("clip it", "clip that")
+    assert !is_trigger("clip this", "clip that")
 }
 
 test "other talk does nothing" {
-    assert !is_trigger("")
-    assert !is_trigger("clip")
-    assert !is_trigger("that clip was crazy")
-    assert !is_trigger("Don't clip that.")
-    assert !is_trigger("née clip — the")
+    assert !is_trigger("", "clip that")
+    assert !is_trigger("clip", "clip that")
+    assert !is_trigger("that clip was crazy", "clip that")
+    assert !is_trigger("Don't clip that.", "clip that")
+    assert !is_trigger("née clip — the", "clip that")
+}
+
+test "another phrase" {
+    assert is_trigger("Please save it now!", "save it now")
+    assert !is_trigger("save it", "save it now")
+    assert good_phrase("save it now") && !good_phrase("save") && !good_phrase("")
 }

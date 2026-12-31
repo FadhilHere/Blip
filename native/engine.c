@@ -92,10 +92,9 @@ HRESULT WINAPI CreateDirect3D11DeviceFromDXGIDevice(IDXGIDevice *device, IInspec
 
 BcConfig cfg;
 static volatile LONG stopping;
-DWORD main_thread;
 HANDLE stop_event;
 static HANDLE video_thread, audio_thread;
-static volatile LONG saves_running, stopped;
+static volatile LONG saves_running;
 
 int64_t now(void) {
     static LARGE_INTEGER rate;
@@ -555,15 +554,15 @@ static void sound_mix(int64_t at, int16_t *out, int frames, const float *clean) 
         int64_t f = at + i;
         if (f >= pc.first && f < pc.next && f >= pc.next - pc.size) {
             const int16_t *s = pc.data + f % pc.size * 2;
-            left = s[0];
-            right = s[1];
+            left = s[0] * (int)cfg.pc_volume / 100;
+            right = s[1] * (int)cfg.pc_volume / 100;
         }
         if (clean) {
-            int voice = (int)lrintf(clean[i] * 32768);
+            int voice = (int)lrintf(clean[i] * 327.68f * (float)cfg.mic_volume);
             left += voice;
             right += voice;
         } else if (mic.data && f >= mic.first && f < mic.next && f >= mic.next - mic.size) {
-            int voice = mic.data[f % mic.size];
+            int voice = mic.data[f % mic.size] * (int)cfg.mic_volume / 100;
             left += voice;
             right += voice;
         }
@@ -764,6 +763,13 @@ static void encoder_close(Encoder *e) {
     RELEASE(e->activate);
 }
 
+// A bitrate that looks good: 20 Mbps for H.264 at 1080p60. The newer codecs need less for the same picture.
+uint32_t bc_auto_mbps(uint32_t width, uint32_t height, uint32_t fps, uint32_t codec) {
+    double rate = 20 * pow(width * (double)height / (1920 * 1080), 0.75) * pow(fps / 60.0, 0.6);
+    rate *= codec == BC_AV1 ? 0.5 : codec == BC_HEVC ? 0.67 : 1;
+    return (uint32_t)max(2, lround(rate));
+}
+
 // Opens the best encoder of the graphics card that owns the device.
 static HRESULT encoder_create(Encoder *e, ID3D11Device *device, LUID luid, uint32_t width, uint32_t height) {
     static const char *names[] = {"H.264", "HEVC", "AV1"};
@@ -772,9 +778,8 @@ static HRESULT encoder_create(Encoder *e, ID3D11Device *device, LUID luid, uint3
     for (int c = 0; c < (cfg.codec == BC_H264 ? 1 : 2); c++) {
         Format *f = calloc(1, sizeof *f);
         if (!f) return E_OUTOFMEMORY;
-        uint32_t rate = cfg.mbps * 1000000;
         *f = (Format){.width = width, .height = height, .fps = cfg.fps, .codec = codecs[c]};
-        f->bitrate = f->codec == BC_AV1 ? rate / 2 : f->codec == BC_HEVC ? rate / 3 * 2 : rate;
+        f->bitrate = (cfg.mbps ? cfg.mbps : bc_auto_mbps(width, height, cfg.fps, f->codec)) * 1000000;
 
         IMFAttributes *where = NULL;
         IMFActivate **found = NULL;
@@ -1031,6 +1036,8 @@ HMONITOR game_monitor(void) {
     if (!window || window == GetShellWindow() || !GetWindowRect(window, &r)) return NULL;
     GetClassNameW(window, name, 32);
     if (!wcscmp(name, L"WorkerW") || !wcscmp(name, L"Progman") || !wcscmp(name, L"XamlExplorerHostIslandWindow")) return NULL;
+    // An ordinary window that is maximized, like Blip's own, covers a screen without a taskbar too.
+    if (IsZoomed(window) && GetWindowLongW(window, GWL_STYLE) & WS_THICKFRAME) return NULL;
     HMONITOR m = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
     if (!m || !GetMonitorInfoW(m, &info)) return NULL;
     RECT s = info.rcMonitor;
@@ -1098,6 +1105,10 @@ static HRESULT record(HMONITOR monitor, HANDLE timer) {
         // Started while a game already runs in 4:3. The panel stretches that, so the video does too, like when the game
         // starts later.
         width = (uint32_t)((int64_t)height * panel.Width / panel.Height) & ~1u;
+    }
+    if (cfg.height && cfg.height < height) {
+        width = (uint32_t)((uint64_t)width * cfg.height / height) & ~1u;
+        height = cfg.height & ~1u;
     }
     TRY(converter_open(&capture.converter, device, context, capture.size, width, height, TRUE));
     TRY(encoder_create(&encoder, device, card.AdapterLuid, width, height));
@@ -1371,6 +1382,8 @@ done:
     return hr;
 }
 
+static volatile LONG count_saved, count_failed;
+
 static DWORD WINAPI save_main(void *argument) {
     Job *job = argument;
     HRESULT hr = S_OK;
@@ -1405,7 +1418,8 @@ static DWORD WINAPI save_main(void *argument) {
     ReleaseSRWLockExclusive(&ring_lock);
     free(job);
     CoUninitialize();
-    PostThreadMessageW(main_thread, WM_APP + (SUCCEEDED(hr) ? BC_EVENT_SAVED : BC_EVENT_SAVE_FAILED), 0, 0);
+    InterlockedIncrement(SUCCEEDED(hr) ? &count_saved : &count_failed);
+    tell(SUCCEEDED(hr) ? BC_EVENT_SAVED : BC_EVENT_SAVE_FAILED);
     InterlockedDecrement(&saves_running);
     return 0;
 }
@@ -1454,23 +1468,9 @@ int32_t bc_save(const char *path, uint32_t seconds) {
 
 // ---- Control ---------------------------------------------------------------------------------------------
 
-// F10 also counts with Ctrl or Shift held, because games use those to crouch and walk, and to Windows that is another key.
-#define HOTKEY_SAVE 1
-static const UINT held[] = {0, MOD_CONTROL, MOD_SHIFT, MOD_CONTROL | MOD_SHIFT};
-static UINT_PTR stats_timer, trim_timer;
-
-static BOOL WINAPI on_console(DWORD type) {
-    (void)type;
-    PostThreadMessageW(main_thread, WM_QUIT, 0, 0);
-    // Windows ends the program when this returns, or after about 5 seconds.
-    for (int i = 0; i < 90 && (!stopped || saves_running); i++) Sleep(50);
-    return TRUE;
-}
-
 int32_t bc_start(const BcConfig *config) {
     cfg = *config;
-    if (cfg.fps < 10 || cfg.fps > 240 || cfg.seconds < 5 || cfg.seconds > 1200 || cfg.codec > BC_AV1 || !cfg.mbps) return 0;
-    main_thread = GetCurrentThreadId();
+    if (cfg.fps < 10 || cfg.fps > 240 || cfg.seconds < 5 || cfg.seconds > 1200 || cfg.codec > BC_AV1 || cfg.mbps > 200) return 0;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
@@ -1478,49 +1478,50 @@ int32_t bc_start(const BcConfig *config) {
         logf_("Media Foundation did not start: 0x%08lx", hr);
         return 0;
     }
+    if (!cfg.replay) return control_open();
     ring_size = (cfg.seconds + 5) * cfg.fps;
     ring = VirtualAlloc(NULL, ring_size * sizeof(Packet), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!ring || !track_alloc(&pc) || (cfg.mic && !track_alloc(&mic))) return 0;
-    MSG m;
-    PeekMessageW(&m, NULL, WM_USER, WM_USER, PM_NOREMOVE); // makes the message queue
-    for (int i = 0; i < 4; i++) {
-        if (RegisterHotKey(NULL, HOTKEY_SAVE + i, held[i] | MOD_NOREPEAT, VK_F10)) continue;
-        logf_("%s%sF10 is taken by another program.", held[i] & MOD_CONTROL ? "Ctrl+" : "", held[i] & MOD_SHIFT ? "Shift+" : "");
-    }
-    SetConsoleCtrlHandler(on_console, TRUE);
-    HANDLE keys = GetStdHandle(STD_INPUT_HANDLE);
-    DWORD mode;
-    // Selecting text in the console would block whichever thread logs next.
-    if (GetConsoleMode(keys, &mode)) SetConsoleMode(keys, (mode & ~ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS);
     stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!control_open()) return 0;
     video_thread = CreateThread(NULL, 0, video_main, NULL, 0, NULL);
     audio_thread = CreateThread(NULL, 0, audio_main, NULL, 0, NULL);
     overlay_open();
     if (cfg.voice && cfg.mic) voice_open();
-    if (cfg.stats_seconds) stats_timer = SetTimer(NULL, 0, cfg.stats_seconds * 1000, NULL);
-    trim_timer = SetTimer(NULL, 0, 10000, NULL);
     return stop_event && video_thread && audio_thread;
 }
 
-int32_t bc_next_event(void) {
-    MSG m;
-    while (GetMessageW(&m, NULL, 0, 0) > 0) {
-        if (m.message == WM_HOTKEY && m.wParam >= HOTKEY_SAVE && m.wParam < HOTKEY_SAVE + 4) return BC_EVENT_SAVE;
-        if (m.message == WM_APP + BC_EVENT_SAVED) return BC_EVENT_SAVED;
-        if (m.message == WM_APP + BC_EVENT_SAVE_FAILED) return BC_EVENT_SAVE_FAILED;
-        if (m.message == WM_APP + BC_EVENT_HEARD) return BC_EVENT_HEARD;
-        if (m.hwnd) {
-            DispatchMessageW(&m); // the sign
-            continue;
-        }
-        if (m.message == WM_TIMER && m.wParam == stats_timer) return BC_EVENT_STATS;
-        if (m.message == WM_TIMER && m.wParam == trim_timer) {
-            // Crust: once, because much is used only while the driver starts. Later it would push the replay out of RAM.
-            KillTimer(NULL, trim_timer);
-            K32EmptyWorkingSet(GetCurrentProcess());
-        }
+// Takes what can change while recording. The rest would lose the replay, so the caller starts a new recorder.
+int32_t bc_update(const BcConfig *c) {
+    if (c->fps != cfg.fps || c->mbps != cfg.mbps || c->codec != cfg.codec || c->seconds != cfg.seconds || c->mic != cfg.mic ||
+        c->voice != cfg.voice || c->height != cfg.height || c->replay != cfg.replay) return 0;
+    BOOL sign = cfg.sign || cfg.sound, now_ = c->sign || c->sound;
+    cfg = *c;
+    if (cfg.replay && sign != now_) {
+        overlay_close();
+        overlay_open();
     }
-    return BC_EVENT_QUIT;
+    control_update();
+    bc_sign(BC_SIGN_READY);
+    return 1;
+}
+
+void engine_status(BcStatus *s) {
+    AcquireSRWLockShared(&ring_lock);
+    s->ring_ms = ring_count ? (uint32_t)((ring_at(ring_count - 1)->pts - ring_at(0)->pts) / 10000) : 0;
+    s->ring_bytes = ring_bytes;
+    if (ring_count) {
+        const Format *f = ring_at(ring_count - 1)->format;
+        s->width = f->width;
+        s->height = f->height;
+        s->fps = f->fps;
+        s->codec = f->codec;
+        s->kbps = f->bitrate / 1000;
+    }
+    ReleaseSRWLockShared(&ring_lock);
+    s->saved = (uint32_t)count_saved;
+    s->failed = (uint32_t)count_failed;
+    s->voice = (uint32_t)voice_on();
 }
 
 void bc_stats(BcStats *out) {
@@ -1556,14 +1557,13 @@ BOOL recording(void) {
 }
 
 void bc_stop(void) {
-    InterlockedExchange(&stopping, 1);
-    SetEvent(stop_event);
-    WaitForSingleObject(video_thread, 5000);
-    WaitForSingleObject(audio_thread, 2000);
+    if (InterlockedExchange(&stopping, 1)) return;
+    if (stop_event) SetEvent(stop_event);
+    if (video_thread) WaitForSingleObject(video_thread, 5000);
+    if (audio_thread) WaitForSingleObject(audio_thread, 2000);
     overlay_close();
     voice_close();
     for (int i = 0; i < 600 && saves_running; i++) Sleep(50); // a clip that is being written is worth waiting for
-    for (int i = 0; i < 4; i++) UnregisterHotKey(NULL, HOTKEY_SAVE + i);
+    control_close();
     MFShutdown();
-    InterlockedExchange(&stopped, 1);
 }

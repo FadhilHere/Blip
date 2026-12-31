@@ -17,6 +17,16 @@ priv struct EngineConfig {
     shape_high: u32,
     sound: u32,
     clean_mic: u32,
+    mic_volume: u32,
+    pc_volume: u32,
+    height: u32,
+    key: u32,
+    key_mods: u32,
+    open_key: u32,
+    open_mods: u32,
+    replay: u32,
+    tray: u32,
+    patient: u32,
 }
 
 @repr(C) @derive(Copy)
@@ -38,6 +48,15 @@ priv struct EngineStats {
 /// The Windows side, in `native/engine.c`.
 extern service Engine {
     fn start(config: EngineConfig) -> i32 = "bc_start"
+    fn update(config: EngineConfig) -> i32 = "bc_update"
+    fn phrase(text: std.ffi.CStr) = "bc_phrase"
+    fn game(mut out: [u8]) -> i32 = "bc_game"
+    fn heard_was(verdict: u32, text: std.ffi.CStr) = "bc_heard_was"
+    fn run(arguments: std.ffi.CStr) -> i32 = "bc_run"
+    fn ask(what: u32) -> i32 = "bc_ask"
+    fn ask_save(seconds: u32) -> i32 = "bc_ask_save"
+    fn wanted() -> u32 = "bc_wanted"
+    fn say(text: std.ffi.CStr) = "bc_say"
     fn next_event() -> i32 = "bc_next_event"
     fn save(path: std.ffi.CStr, seconds: u32) -> i32 = "bc_save"
     fn stats(mut out: EngineStats) = "bc_stats"
@@ -56,6 +75,12 @@ const EVENT_SAVED: i32 = 2
 const EVENT_SAVE_FAILED: i32 = 3
 const EVENT_STATS: i32 = 4
 const EVENT_HEARD: i32 = 5
+const EVENT_RELOAD: i32 = 6
+
+/// What became of something that was heard.
+pub const HEARD_OTHER: u32 = 0
+pub const HEARD_TAKEN: u32 = 1
+pub const HEARD_FROM_PC: u32 = 2
 
 const SIGN_READY: u32 = 1
 const SIGN_SAVING: u32 = 2
@@ -73,23 +98,40 @@ priv fn text_of(buffer: Vec<u8>, length: i32) -> str {
     std.text.from_utf8_slice(buffer[0..length.to_u64()]) catch { std.Malformed { .. } => "(unreadable)" }
 }
 
+priv fn note(verdict: u32, text: str) needs { Engine } {
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(text)) is .Ok(c) { Engine.heard_was(verdict, c) }
+    }
+}
+
 /// Takes what was said from the engine and says whether it asks for a clip.
-/// Other talk is nobody's business, so it only reaches the log when asked for.
-priv fn asked_by_voice(log_all: bool) -> bool needs { Engine } {
+/// Other talk is nobody's business: the app shows the last few words to help with the microphone, but they only reach the
+/// log when asked for.
+priv fn asked_by_voice(phrase: str, log_all: bool) -> bool needs { Engine } {
     let buffer: Vec<u8> = std.Vec.filled(256, 0u8)
     let mine = text_of(buffer, Engine.heard(mut buffer))
-    if !is_trigger(mine) {
-        if log_all && !mine.is_empty() { log("Heard: $mine") }
+    if mine.is_empty() { return false }
+    if !is_trigger(mine, phrase) {
+        note(HEARD_OTHER, mine)
+        if log_all { log("Heard: $mine") }
         return false
     }
     // A friend or a streamer on the speakers says it too.
     let theirs = text_of(buffer, Engine.heard_from_pc(mut buffer))
-    if is_trigger(theirs) {
+    if is_trigger(theirs, phrase) {
+        note(HEARD_FROM_PC, mine)
         log("Heard the phrase, but it came from the PC.")
         return false
     }
-    log("Heard: $mine")
+    note(HEARD_TAKEN, mine)
+    log(if log_all { "Heard: $mine" } else { "Heard the phrase." })
     true
+}
+
+priv fn say(text: str) needs { Engine } {
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(text)) is .Ok(c) { Engine.say(c) }
+    }
 }
 
 priv fn log(text: str) needs { Engine } {
@@ -98,25 +140,73 @@ priv fn log(text: str) needs { Engine } {
     }
 }
 
+/// A game's title as the beginning of a file name.
+pub fn name_part(title: str) -> str {
+    let out = ""
+    for ch in title.chars() {
+        let u: u32 = ch
+        let bad = u < 32 || u == 127 || match u { 34 | 42 | 47 | 58 | 60 | 62 | 63 | 92 | 124 => true, _ => false }
+        // Titles like VALORANT's end in spaces.
+        if bad || u == 32 {
+            if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+        } else if out.len() < 40 {
+            std.text.push_char(mut out, ch)
+        }
+    }
+    let name = out.trim()
+    while name.ends_with(".") { name = name[0..name.len() - 1].trim() }
+    if name.is_empty() { "Desktop" } else { name }
+}
+
 /// The name of a clip. `taken` is how many clips of this second exist already.
-pub fn clip_name(at: std.time.DateTime, taken: u64) -> str {
-    let name = std.time.format_civil(at, "Clip %Y-%m-%d %H-%M-%S")
+pub fn clip_name(game: str, at: std.time.DateTime, taken: u64) -> str {
+    let name = "$game ${std.time.format_civil(at, "%Y-%m-%d %H-%M-%S")}"
     if taken > 0 { name.push(" (${taken + 1})") }
     name.push(".mp4")
     name
 }
 
-priv fn new_path(folder: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn new_path(folder: str, game: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(folder)?
     let at = std.time.local(std.sys.Clock.wall())?
     let taken = 0u64
-    while std.sys.Fs.exists("$folder/${clip_name(at, taken)}")? { taken += 1 }
-    "$folder/${clip_name(at, taken)}"
+    while std.sys.Fs.exists("$folder/${clip_name(game, at, taken)}")? { taken += 1 }
+    "$folder/${clip_name(game, at, taken)}"
+}
+
+/// The app shows which clips were asked for by voice. Losing this list loses nothing important.
+priv fn remember_voice(path: str) needs { std.sys.Fs, std.sys.Env } {
+    let list = "${data_folder()}/voice-clips.txt"
+    let old = std.sys.Fs.read_text(list) catch { _ => "" }
+    let name = path[(last_slash(path))..path.len()]
+    let _ = try std.sys.write_text(list, "$old$name\n")
+}
+
+/// Where the name begins in a path.
+pub fn last_slash(path: str) -> u64 {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != 47 && path.byte(i - 1) != 92 { i -= 1 }
+    i
+}
+
+/// Settings and the log, away from the clips.
+pub fn data_folder() -> str needs { std.sys.Env } {
+    "${std.sys.Env.var("APPDATA") ?? "."}/Blip"
+}
+
+pub fn load_settings() -> Settings needs { std.sys.Fs, std.sys.Env } {
+    read_settings(std.sys.Fs.read_text("${data_folder()}/settings.txt") catch { _ => "" })
+}
+
+pub fn clips_folder(s: Settings) -> str needs { std.sys.Env } {
+    if s.folder.is_empty() { "${std.sys.Env.var("USERPROFILE") ?? "."}/Videos/Blip" } else { s.folder.clone() }
 }
 
 /// Starts to save a clip. Says whether there was something to save.
-priv fn save(folder: str, seconds: u32) -> bool needs { Engine, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let path = new_path(folder)?
+priv fn save(folder: str, seconds: u32, by_voice: bool) -> bool needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let title: Vec<u8> = std.Vec.filled(64, 0u8)
+    let path = new_path(folder, name_part(text_of(title, Engine.game(mut title))))?
+    if by_voice { remember_voice(path) }
     provide { std.mem.Arena } {
         match try std.ffi.CStr.from_str(path) {
             .Ok(c) => Engine.save(c, seconds) != 0,
@@ -136,11 +226,31 @@ priv fn stats_line(s: EngineStats, cpu_ms: u64, wall_ms: u64) -> str {
     "private ${s.private_bytes / mb} MB, working ${s.working_set / mb} MB, replay ${s.ring_ms / 1000} s in ${s.ring_bytes / mb} MB, cpu ${cpu / 1000}.${(cpu % 1000) / 100}% of a core, handles ${s.handles}, frames ${s.frames} new ${s.fresh} late ${s.late} refused ${s.refused}, sessions ${s.sessions} rebuilds ${s.rebuilds}"
 }
 
-/// The newest clip. Their names sort by time.
+pub fn is_clip(name: str) -> bool { name.ends_with(".mp4") && !name.contains(".unfinished") }
+
+/// The date and time in a clip's name, which sorts by time. Empty in names that are not from Blip.
+pub fn when_made(name: str) -> str {
+    let i = 0u64
+    while i + 19 <= name.len() {
+        let k = 0u64
+        while k < 19 {
+            let b = name.byte(i + k)
+            let digit = b >= 48 && b <= 57
+            let right = match k { 4 | 7 | 13 | 16 => b == 45, 10 => b == 32, _ => digit }
+            if !right { break }
+            k += 1
+        }
+        if k == 19 { return name[i..name.len() - 4].clone() }
+        i += 1
+    }
+    ""
+}
+
+/// The newest clip.
 priv fn last_clip(folder: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let best = ""
     for entry in std.sys.Fs.list(folder)? {
-        if entry.name.starts_with("Clip ") && entry.name.ends_with(".mp4") && !entry.name.contains(".unfinished") && entry.name > best {
+        if is_clip(entry.name) && when_made(entry.name) > when_made(best) {
             best = entry.name.clone()
         }
     }
@@ -148,60 +258,79 @@ priv fn last_clip(folder: str) -> Option<str> needs { std.sys.Fs } fails { std.s
 }
 
 /// Changes how a clip is shown, without touching its video.
-priv fn change_shape(o: Options, folder: str) -> u8 needs { Engine, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn change_shape(o: Options, folder: str) -> u8 needs { Engine, std.sys.Fs } fails { std.sys.IoError } {
     let path = if o.reshape == "last" { last_clip(folder)? ?? "" } else { o.reshape.clone() }
     if path.is_empty() {
-        std.sys.Stdio.eprintln("There is no clip yet.")
+        say("There is no clip yet.")
         return 1
     }
     let done = provide { std.mem.Arena } {
         match try std.ffi.CStr.from_str(path) {
-            .Ok(c) => Engine.shape(c, o.wide, o.high) != 0,
+            .Ok(c) => Engine.shape(c, o.set.wide, o.set.high) != 0,
             .Err(_) => false,
         }
     }
-    std.sys.Stdio.eprintln(if done { "Changed: $path" } else { "Could not change $path. Is it open somewhere?" })
+    say(if done { "Changed: $path" } else { "Could not change $path. Is it open somewhere?" })
     if done { 0 } else { 1 }
 }
 
-priv fn run(o: Options, folder: str) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(folder)?
-    provide { std.mem.Arena } {
-        if (try std.ffi.CStr.from_str("$folder/blip.log")) is .Ok(c) { Engine.log_open(c) }
-    }
+priv fn config_of(o: Options) -> EngineConfig {
+    let s = o.set
     let testing = o.self_test > 0
-    let config = EngineConfig {
-        fps: o.fps,
-        mbps: o.mbps,
-        codec: codec_number(o.codec),
-        seconds: o.seconds,
-        mic: if o.mic { 1 } else { 0 },
+    EngineConfig {
+        fps: s.fps,
+        mbps: s.mbps,
+        codec: codec_number(s.codec),
+        seconds: s.seconds,
+        // The voice needs the microphone even when clips are to be without it.
+        mic: if s.mic || s.voice { 1 } else { 0 },
         stats_seconds: if testing { o.self_test } else { o.stats },
-        voice: if o.voice { 1 } else { 0 },
-        sign: match o.sign { .Never => 0, .OnSave => 1, .Always => 2 },
-        sign_corner: o.corner,
-        sign_size: 0,
+        voice: if s.voice { 1 } else { 0 },
+        sign: match s.sign { .Never => 0, .OnSave => 1, .Always => 2 },
+        sign_corner: s.corner,
+        sign_size: s.sign_size,
         sign_everywhere: if o.sign_everywhere { 1 } else { 0 },
-        shape_wide: o.wide,
-        shape_high: o.high,
-        sound: match o.sound { .Never => 0, .Auto => 1, .Always => 2 },
-        clean_mic: if o.clean_mic { 1 } else { 0 },
+        shape_wide: s.wide,
+        shape_high: s.high,
+        sound: match s.sound { .Never => 0, .Auto => 1, .Always => 2 },
+        clean_mic: if s.clean_mic && s.mic { 1 } else { 0 },
+        mic_volume: if s.mic { s.mic_volume } else { 0 },
+        pc_volume: s.pc_volume,
+        height: s.height,
+        key: s.key,
+        key_mods: s.key_mods,
+        open_key: s.open_key,
+        open_mods: s.open_mods,
+        replay: if s.replay { 1 } else { 0 },
+        tray: if testing { 0 } else { 1 },
+        patient: if o.patient { 1 } else { 0 },
     }
+}
+
+/// The part that stays: records, listens and saves until the user quits.
+priv fn record(o: Options) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(data_folder())?
+    let set = o.set.clone()
+    let folder = clips_folder(set)
     provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str("${data_folder()}/blip.log")) is .Ok(c) { Engine.log_open(c) }
+        if (try std.ffi.CStr.from_str(set.phrase)) is .Ok(c) { Engine.phrase(c) }
         if !o.test_pc.is_empty() { if (try std.ffi.CStr.from_str(o.test_pc)) is .Ok(c) { Engine.test_sound(0, c) } }
         if !o.test_mic.is_empty() { if (try std.ffi.CStr.from_str(o.test_mic)) is .Ok(c) { Engine.test_sound(1, c) } }
     }
-    if Engine.start(config) == 0 {
-        log("Could not start.")
+    let testing = o.self_test > 0
+    if Engine.start(config_of(o)) == 0 {
+        log("Could not start, or Blip runs already.")
         return 1
     }
-    log("Blip is on. F10 saves the last ${o.seconds} seconds.")
+    log(if set.replay { "Blip is on. It keeps the last ${set.seconds} seconds." } else { "Blip is on, with the replay off." })
     Engine.sign(SIGN_READY)
     let zero = EngineStats { private_bytes: 0, working_set: 0, ring_bytes: 0, cpu_ms: 0, ring_ms: 0, handles: 0, frames: 0, fresh: 0, late: 0, refused: 0, sessions: 0, rebuilds: 0 }
     let last_cpu = 0u64
     let last_time = std.sys.Clock.now()
     let last_save: Option<u64> = .None
     let result = 0u8
+    let again = false
     loop {
         let event = Engine.next_event()
         let now = std.sys.Clock.now()
@@ -212,16 +341,18 @@ priv fn run(o: Options, folder: str) -> u8 needs { Engine, std.sys.Fs, std.sys.C
             last_cpu = s.cpu_ms
             last_time = now
         }
-        let asked = event == EVENT_HEARD && asked_by_voice(o.log_heard)
+        let asked = event == EVENT_HEARD && asked_by_voice(set.phrase, o.log_heard)
         if event == EVENT_SAVE || asked || (testing && event == EVENT_STATS && last_save.is_none()) {
             let pause = if asked { VOICE_PAUSE_NS } else { SAVE_PAUSE_NS }
             let soon = if last_save is .Some(t) { now - t < pause } else { false }
             if !soon {
                 last_save = .Some(now)
-                let started = save(folder, o.seconds) catch { std.sys.IoError { .. } => false }
+                let wanted = if asked { 0 } else { Engine.wanted() }
+                let length = if wanted > 0 && wanted < set.seconds { wanted } else { set.seconds }
+                let started = save(folder, length, asked) catch { std.sys.IoError { .. } => false }
                 Engine.sign(if started { SIGN_SAVING } else { SIGN_FAILED })
                 if !started {
-                    log("Nothing to save yet.")
+                    log("Nothing to save yet, or the clips folder can't be used.")
                     if testing { result = 1; break }
                 }
             }
@@ -233,27 +364,55 @@ priv fn run(o: Options, folder: str) -> u8 needs { Engine, std.sys.Fs, std.sys.C
             Engine.sign(SIGN_FAILED)
             log("The clip could not be saved.")
             if testing { result = 1; break }
+        } else if event == EVENT_RELOAD {
+            let new = load_settings()
+            let changed = Options { set: new.clone(), ..defaults(new) }
+            if new.phrase == set.phrase && Engine.update(config_of(changed)) != 0 {
+                set = new
+                folder = clips_folder(set)
+            } else {
+                again = true
+                break
+            }
         } else if event == 0 {
             break
         }
     }
     Engine.stop()
-    log("Blip is off.")
+    if again {
+        log("The settings changed. Starting again.")
+        let _ = start_process("--background --patient")
+    } else {
+        log("Blip is off.")
+    }
     result
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
-    let options = parse(std.os.args()) catch {
-        BadOption.Unknown { name } => { std.sys.Stdio.eprintln("Unknown option: $name"); return 2 }
-        BadOption.Value { name } => { std.sys.Stdio.eprintln("Bad value for $name"); return 2 }
+priv fn start_process(arguments: str) -> bool needs { Engine } {
+    provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(arguments) { .Ok(c) => Engine.run(c) != 0, .Err(_) => false }
     }
-    let home = std.sys.Env.var("USERPROFILE") ?? "."
-    provide { Engine } {
-        let folder = "$home/Videos/Blip"
-        let work = if options.reshape.is_empty() { try run(options, folder) } else { try change_shape(options, folder) }
-        match work {
-            .Ok(code) => code,
-            .Err(_) => { std.sys.Stdio.eprintln("Could not use the clips folder."); 1 },
+}
+
+const ASK_NOTHING: u32 = 5
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    provide { Engine, Recorder, Shelf, Ui } {
+        let o = parse(std.os.args(), load_settings()) catch {
+            BadOption.Unknown { name } => { say("Unknown option: $name"); return 2 }
+            BadOption.Value { name } => { say("Bad value for $name"); return 2 }
+        }
+        if !o.reshape.is_empty() {
+            return change_shape(o, clips_folder(o.set)) catch { std.sys.IoError { .. } => { say("Could not use the clips folder."); 1 } }
+        }
+        let role = if o.self_test > 0 || !o.test_mic.is_empty() { Role.Recorder } else { o.role }
+        match role {
+            .Recorder => record(o) catch { std.sys.IoError { .. } => 1 },
+            .Start => {
+                if Engine.ask(ASK_NOTHING) == 0 { let _ = start_process("--background") }
+                show_app(.Window, o.set)
+            }
+            _ => show_app(role, o.set),
         }
     }
 }
@@ -263,6 +422,21 @@ test "clip names sort by time and never repeat" {
         date: std.time.Date { year: 2026, month: 12, day: 31 },
         time: std.time.TimeOfDay { hour: 20, minute: 5, second: 9, nano: 0 },
     }
-    assert clip_name(at, 0) == "Clip 2026-12-31 20-05-09.mp4"
-    assert clip_name(at, 1) == "Clip 2026-12-31 20-05-09 (2).mp4"
+    assert clip_name("VALORANT", at, 0) == "VALORANT 2026-12-31 20-05-09.mp4"
+    assert clip_name("Desktop", at, 1) == "Desktop 2026-12-31 20-05-09 (2).mp4"
+}
+
+test "game titles become file names" {
+    assert name_part("VALORANT  ") == "VALORANT"
+    assert name_part("Tom: \"The / Game\"?") == "Tom The Game"
+    assert name_part("") == "Desktop"
+    assert name_part("...") == "Desktop"
+    assert name_part("ゲーム") == "ゲーム"
+}
+
+test "clips are known by the time in their names" {
+    assert when_made("VALORANT 2026-12-31 20-05-09.mp4") == "2026-12-31 20-05-09"
+    assert when_made("Clip 2026-12-31 20-05-09 (2).mp4") == "2026-12-31 20-05-09 (2)"
+    assert when_made("holiday.mp4") == ""
+    assert is_clip("a.mp4") && !is_clip("a.mp4.unfinished.mp4") && !is_clip("a.txt")
 }

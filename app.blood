@@ -1,0 +1,1360 @@
+/// The app's screens. It is a process of its own: closing it leaves nothing behind but the recorder.
+namespace blip
+
+@repr(C) @derive(Copy)
+priv struct Status {
+    ram: u64,
+    ring_bytes: u64,
+    on: u32,
+    ring_ms: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: u32,
+    kbps: u32,
+    saved: u32,
+    failed: u32,
+    heard: u32,
+    voice: u32,
+    key_taken: u32,
+    open_taken: u32,
+    unused: u32,
+    pc_level: f32,
+    mic_level: f32,
+}
+
+/// The recorder, from the app's side.
+extern service Recorder {
+    fn status(mut out: Status) -> i32 = "bc_status"
+    fn status_text(which: u32, mut verdict: u32, mut out: [u8]) -> i32 = "bc_status_text"
+    fn loud(mut out: [u8]) -> i32 = "bc_loud"
+    fn flyout_closed() = "bc_flyout_closed"
+    fn pick_folder(mut out: [u8]) -> i32 = "bc_pick_folder"
+    fn autostart(set: u32) -> i32 = "bc_autostart"
+    fn auto_mbps(width: u32, height: u32, fps: u32, codec: u32) -> u32 = "bc_auto_mbps"
+}
+
+@derive(Copy, std.Eq)
+priv enum Page { Clips, Voice, Settings }
+
+@derive(Copy, std.Eq)
+priv enum Choice { None, Save, Open }
+
+@derive(std.Eq)
+priv enum Job { None, Cut { name: str }, Share { path: str } }
+
+/// What is dragged on the strip under a clip.
+@derive(Copy, std.Eq)
+priv enum Grab { Start, End, Head }
+
+priv struct App {
+    p: Pen,
+    set: Settings,
+    status: Status,
+    running: bool,
+    /// Asked the recorder to start, and gives it time.
+    starting: u64,
+    clips: Vec<Clip>,
+    today: std.time.Date,
+    folder: str,
+    data: str,
+    temp: str,
+    voices: str,
+    flyout: bool,
+    page: Page,
+    /// The game whose clips are shown, or empty for all.
+    filter: str,
+    search: str,
+    /// The clip that is open, or empty.
+    open: str,
+    from: u32,
+    to: u32,
+    volume: f32,
+    grab: Grab,
+    list: Scroll,
+    gallery: Scroll,
+    pane: Scroll,
+    /// Seconds to save. 0 is the whole replay.
+    take: u32,
+    toast: str,
+    toast_until: u64,
+    /// When to give the recorder the new settings. 0 is never.
+    write_at: u64,
+    /// The key the user is choosing now.
+    choosing: Choice,
+    phrase: str,
+    writing_phrase: bool,
+    job: Job,
+    percent: u32,
+    autostart: bool,
+    saw_saved: u32,
+    saw_failed: u32,
+    looked_at: u64,
+    closing: bool,
+}
+
+const FIELD_SEARCH: u32 = 1
+const FIELD_PHRASE: u32 = 2
+
+const ASK_RELOAD: u32 = 1
+const ASK_QUIT: u32 = 2
+const ASK_KEYS_OFF: u32 = 3
+const ASK_KEYS_ON: u32 = 4
+
+const FLY_W: f32 = 400.0
+const FLY_H: f32 = 660.0
+const WIN_W: f32 = 1180.0
+const WIN_H: f32 = 740.0
+const PANEL: f32 = 400.0
+
+priv fn no_status() -> Status {
+    Status { ram: 0, ring_bytes: 0, on: 0, ring_ms: 0, width: 0, height: 0, fps: 0, codec: 0, kbps: 0, saved: 0, failed: 0, heard: 0, voice: 0, key_taken: 0, open_taken: 0, unused: 0, pc_level: 0.0, mic_level: 0.0 }
+}
+
+priv fn App.say(mut a: App, text: str) {
+    a.toast = text.clone()
+    a.toast_until = a.p.now.time_ms + 4000
+}
+
+priv fn App.path(a: App, name: str) -> str { "${a.folder}/$name" }
+
+priv fn App.look(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    a.voices = std.sys.Fs.read_text("${a.data}/voice-clips.txt") catch { _ => "" }
+    let fresh = find_clips(a.folder, a.voices)
+    // What is known stays known.
+    let i = 0u64
+    while i < fresh.len() {
+        let j = 0u64
+        while j < a.clips.len() {
+            if a.clips[j].name == fresh[i].name {
+                fresh[i].facts = a.clips[j].facts
+                fresh[i].looked = a.clips[j].looked
+                break
+            }
+            j += 1
+        }
+        i += 1
+    }
+    a.clips = fresh
+    a.looked_at = a.p.now.time_ms
+    if (try std.time.local(std.sys.Clock.wall())) is .Ok(now) { a.today = now.date }
+}
+
+priv fn App.find(a: App, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < a.clips.len() {
+        if a.clips[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Reads the length and size when a clip is on the screen for the first time.
+priv fn App.know(mut a: App, i: u64) needs { Shelf } {
+    if a.clips[i].looked { return }
+    a.clips[i].looked = true
+    let f = no_facts()
+    let path = a.path(a.clips[i].name)
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(path)) is .Ok(c) {
+            if Shelf.facts(c, mut f) != 0 { a.clips[i].facts = f }
+        }
+    }
+}
+
+/// The user changed a setting. The recorder hears of it when no more changes come, because some make it start again.
+priv fn App.changed(mut a: App) {
+    a.write_at = a.p.now.time_ms + 700
+    a.p.again = true
+}
+
+priv fn App.write(mut a: App) needs { Engine, std.sys.Fs } {
+    a.write_at = 0
+    let _ = try std.sys.Fs.make_dir_all(a.data)
+    let done = try std.sys.Fs.write_atomic("${a.data}/settings.txt", write_settings(a.set))
+    if done.is_err() { a.say("Setting tidak bisa disimpan.") }
+    if Engine.ask(ASK_RELOAD) == 0 { a.wake_recorder() }
+}
+
+priv fn App.wake_recorder(mut a: App) needs { Engine } {
+    if a.starting != 0 { return }
+    a.starting = a.p.now.time_ms
+    let _ = Engine.run(c"--background --patient")
+}
+
+priv fn App.power(mut a: App) needs { Engine } {
+    if a.running {
+        a.set.replay = !a.set.replay
+    } else {
+        a.set.replay = true
+        a.wake_recorder()
+    }
+    a.changed()
+    a.write_at = a.p.now.time_ms + 1
+}
+
+priv fn App.ready(a: App) -> bool { a.running && a.set.replay && a.status.on != 0 }
+
+priv fn App.state_line(a: App) -> str {
+    if !a.running { return if a.starting != 0 { "Sedang dinyalakan" } else { "Blip belum jalan" } }
+    if !a.set.replay { return "Nyalakan untuk mulai merekam" }
+    if a.status.on == 0 { return "Sebentar, sedang siap-siap" }
+    let have = a.status.ring_ms / 1000
+    if have + 2 < a.set.seconds { "${length_name(have)} dari ${length_name(a.set.seconds)}" } else { "${length_name(a.set.seconds)} terakhir siap disimpan" }
+}
+
+priv fn App.ram_line(a: App) -> str { if a.running && a.status.ram > 0 { "RAM ${a.status.ram / 1048576} MB" } else { "" } }
+
+priv fn App.save_clip(mut a: App) needs { Recorder, Engine } {
+    let whole = a.take == 0 || a.take >= a.set.seconds
+    if Engine.ask_save(if whole { 0 } else { a.take }) == 0 { a.say("Blip belum jalan.") }
+}
+
+// ---- What can be done with a clip --------------------------------------------------------------------------
+
+priv fn App.show(mut a: App, name: str) needs { Ui, Shelf } {
+    if a.flyout {
+        a.flyout = false
+        Ui.mode(WINDOW, WIN_W, WIN_H)
+    }
+    a.page = .Clips
+    a.open = name.clone()
+    if a.find(name) is .Some(i) {
+        a.know(i)
+        a.from = 0
+        a.to = a.clips[i].facts.duration_ms
+    }
+    let path = a.path(name)
+    if Ui.video_open(path) == 0 { a.say("Clip ini tidak bisa dibuka.") }
+    Ui.video_volume(a.volume)
+    a.p.focus = 0
+    a.p.typing = 0
+    a.p.again = true
+}
+
+priv fn App.leave(mut a: App) needs { Ui } {
+    Ui.video_close()
+    a.open = ""
+    a.p.focus = 0
+    a.p.typing = 0
+    a.p.again = true
+}
+
+priv fn App.throw_away(mut a: App, name: str) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    let path = a.path(name)
+    if a.open == name { a.leave() }
+    Ui.forget(path)
+    let done = provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(path) { .Ok(c) => Shelf.recycle(c) != 0, .Err(_) => false }
+    }
+    a.say(if done { "Dipindah ke Recycle Bin." } else { "Clip ini tidak bisa dihapus." })
+    a.look()
+    a.p.again = true
+}
+
+/// Makes a copy that Discord takes and shows everywhere, and puts it on the clipboard.
+priv fn App.share(mut a: App, name: str, start: u32, end: u32) needs { Shelf, std.sys.Fs } {
+    if a.job != .None {
+        a.say("Tunggu yang tadi selesai dulu.")
+        return
+    }
+    let _ = try std.sys.Fs.make_dir_all(a.temp)
+    let path = a.path(name)
+    let to = "${a.temp}/$name"
+    // The copy from last time; a job never writes over a file.
+    let _ = try std.sys.Fs.remove(to)
+    // A little less than the limit, which counts more than the file.
+    let most = a.set.discord.to_u64() * 1_000_000
+    let began = provide { std.mem.Arena } {
+        match (try std.ffi.CStr.from_str(path), try std.ffi.CStr.from_str(to)) {
+            (.Ok(c), .Ok(d)) => Shelf.shrink(c, start, end, most, d) != 0,
+            _ => false,
+        }
+    }
+    if began { a.job = .Share { path: to }; a.percent = 0 } else { a.say("Copy gagal.") }
+    a.p.again = true
+}
+
+priv fn App.cut(mut a: App) needs { Shelf, std.sys.Fs } {
+    if a.job != .None {
+        a.say("Tunggu yang tadi selesai dulu.")
+        return
+    }
+    let name = cut_name(a.folder, a.open)
+    let path = a.path(a.open)
+    let to = a.path(name)
+    let began = provide { std.mem.Arena } {
+        match (try std.ffi.CStr.from_str(path), try std.ffi.CStr.from_str(to)) {
+            (.Ok(c), .Ok(d)) => Shelf.cut(c, a.from, a.to, d) != 0,
+            _ => false,
+        }
+    }
+    if began { a.job = .Cut { name: name }; a.percent = 0 } else { a.say("Potong gagal.") }
+    a.p.again = true
+}
+
+priv fn App.follow_job(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    if a.job == .None { return }
+    let percent = 0u32
+    let state = Shelf.job(mut percent)
+    a.percent = percent
+    if state == 1 { Ui.wake(100); return }
+    let job = std.mem.replace(mut a.job, .None)
+    a.p.again = true
+    match job {
+        .Cut { name } => {
+            if state != 2 { a.say("Potong gagal."); return }
+            a.look()
+            a.show(name)
+            a.say("Potongan disimpan. Clip aslinya masih ada.")
+        }
+        .Share { path } => {
+            let copied = state == 2 && provide { std.mem.Arena } {
+                match try std.ffi.CStr.from_str(path) { .Ok(c) => Shelf.copy_file(c) != 0, .Err(_) => false }
+            }
+            a.say(if copied { "Sudah di-copy. Tinggal Ctrl+V di Discord." } else { "Copy gagal." })
+        }
+        .None => {}
+    }
+}
+
+/// The flyout closes when the user goes to Discord, often before the copy is ready. It gets there all the same.
+priv fn App.finish(a: App) needs { Shelf, std.sys.Clock } {
+    if a.job == .None { return }
+    let percent = 0u32
+    let state = Shelf.job(mut percent)
+    while state == 1 {
+        std.sys.Clock.sleep(std.time.millis(50))
+        state = Shelf.job(mut percent)
+    }
+    if state != 2 { return }
+    if a.job is .Share { path } {
+        provide { std.mem.Arena } {
+            if (try std.ffi.CStr.from_str(path)) is .Ok(c) { let _ = Shelf.copy_file(c) }
+        }
+    }
+}
+
+/// Shows a clip stretched as in the game or in the shape of the screen, without touching its video.
+priv fn App.reshape(mut a: App, i: u64, wide: u32, high: u32) needs { Ui, Engine, Shelf } {
+    let name = a.clips[i].name.clone()
+    let path = a.path(name)
+    let from = a.from
+    let to = a.to
+    Ui.video_close()
+    Ui.forget(path)
+    let done = provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(path) { .Ok(c) => Engine.shape(c, wide, high) != 0, .Err(_) => false }
+    }
+    a.clips[i].looked = false
+    a.show(name)
+    a.from = from
+    a.to = to
+    if !done { a.say("Bentuknya tidak bisa diubah.") }
+}
+
+// Translucent colors are black only: over a picture the software renderer turns some pixels under any other into white
+// specks.
+
+// ---- Pieces ------------------------------------------------------------------------------------------------
+
+/// How a clip was made and when.
+priv fn how(c: Clip, x: f32, y: f32, w: f32, text: str, red: bool) needs { Ui } {
+    Ui.icon(if c.by_voice { I_MIC } else { I_KEYBOARD }, x, y + 2.0, 13.0, if c.by_voice && red { 0xFFFF7A7E } else { TEXT_2 })
+    put(x + 18.0, y, w - 18.0, 17.0, if text.is_empty() { if c.by_voice { "Suara" } else { "Hotkey" } } else { "${if c.by_voice { "Suara" } else { "Hotkey" }} · $text" }, 12.0, 400, TEXT_2)
+}
+
+priv fn length_mark(x: f32, y: f32, ms: u32) needs { Ui } {
+    let text = clock(ms)
+    let w = Ui.text_width(text, 11.0, 400) + 8.0
+    Ui.rect(x - w, y - 16.0, w, 16.0, 3.0, 0xDC000000)
+    put_center(x - w, y - 16.0, w, 16.0, text, 11.0, 400, WHITE)
+}
+
+/// A picture near the end of a clip, where people press the key.
+priv fn best_moment(f: Facts) -> u32 { if f.duration_ms > 8000 { f.duration_ms - 6000 } else { f.duration_ms / 2 } }
+
+priv fn App.toast_draw(mut a: App) needs { Ui } {
+    let now = a.p.now.time_ms
+    if a.job is .Share { .. } {
+        a.toast = "Menyiapkan copy untuk Discord, ${a.percent}%"
+        a.toast_until = now + 400
+    }
+    if now >= a.toast_until { return }
+    let left = a.toast_until - now
+    let w = Ui.text_width(a.toast, 13.0, 600) + 40.0
+    let x = (a.p.now.width - w) / 2.0
+    let y = a.p.now.height - (if a.flyout { 100.0 } else { 88.0 })
+    Ui.rect(x, y, w, 40.0, 8.0, 0xFF3A3838)
+    Ui.border(x, y, w, 40.0, 8.0, 1.0, 0xFF5A5757)
+    put_center(x, y, w, 40.0, a.toast, 13.0, 600, WHITE)
+    Ui.wake(left.to_u32() + 1)
+}
+
+// ---- Flyout ------------------------------------------------------------------------------------------------
+
+priv fn App.flyout_draw(mut a: App) needs { Ui, Shelf, Recorder, Engine, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let w = a.p.now.width
+    let h = a.p.now.height
+    Ui.rect(0.0, 0.0, w, h, 8.0, SURFACE)
+    Ui.border(0.0, 0.0, w, h, 8.0, 1.0, LINE_2)
+    Ui.logo(14.0, 22.0, 24.0, if a.ready() { 0 } else { FAINT })
+    put(46.0, 14.0, w - 110.0, 20.0, if a.running && a.set.replay { "Replay nyala" } else { "Replay mati" }, 14.0, 600, TEXT)
+    let ram = a.ram_line()
+    put(46.0, 34.0, w - 110.0, 16.0, if ram.is_empty() { a.state_line() } else { "${a.state_line()} · $ram" }, 12.0, 400, TEXT_2)
+    if a.p.toggle(w - 56.0, 24.0, a.running && a.set.replay) { a.power() }
+    a.replay_strip(16.0, 64.0, w - 32.0)
+    Ui.line(0.0, 246.5, w, 246.5, 1.0, LINE)
+    let body = box4(1.0, 247.0, w - 2.0, h - 247.0 - 46.0)
+    match a.page {
+        .Clips => a.recent(body),
+        .Voice => a.voice_pane(body),
+        .Settings => a.settings_pane(body),
+    }
+    // The tabs
+    Ui.rect(1.0, h - 46.0, w - 2.0, 45.0, 7.0, BAR)
+    Ui.line(0.0, h - 45.5, w, h - 45.5, 1.0, LINE)
+    let each = (w - 16.0) / 3.0
+    let pages = [Page.Clips, Page.Voice, Page.Settings]
+    let names = ["Clip", "Suara", "Setting"]
+    let icons = [I_VIDEO, I_MIC, I_SETTINGS]
+    for i in 0u64..3 {
+        let b = box4(8.0 + each * i.to_f32(), h - 41.0, each - 4.0, 36.0)
+        let mine = a.page == pages[i]
+        if a.p.hot(b) { Ui.rect(b.x, b.y, b.w, b.h, 4.0, 0xFF2A2929) }
+        let color = if mine { WHITE } else { TEXT_2 }
+        let wide = Ui.text_width(names[i], 13.0, if mine { 600 } else { 400 }) + 24.0
+        let x = b.x + (b.w - wide) / 2.0
+        Ui.icon(icons[i], x, b.y + 10.0, 16.0, color)
+        put(x + 24.0, b.y, wide, b.h, names[i], 13.0, if mine { 600 } else { 400 }, color)
+        if mine { Ui.rect(b.x + b.w / 2.0 - 8.0, b.y + 32.0, 16.0, 3.0, 1.5, 0xFFE8E5E5) }
+        if a.p.click(b, 4.0) { a.turn(pages[i]) }
+    }
+}
+
+priv fn App.turn(mut a: App, page: Page) {
+    a.page = page
+    a.pane = new_scroll()
+    a.choosing = .None
+    a.p.typing = 0
+    a.writing_phrase = false
+}
+
+/// How loud the last seconds were, with a grip to choose how many of them to save.
+priv fn App.replay_strip(mut a: App, x: f32, y: f32, w: f32) needs { Ui, Recorder, Engine } {
+    let seconds = a.set.seconds
+    let take = if a.take == 0 || a.take > seconds { seconds } else { a.take }
+    put(x, y, w, 16.0, "${length_name(take)} terakhir", 12.0, 600, TEXT)
+    let title: Vec<u8> = std.Vec.filled(64, 0u8)
+    let verdict = 0u32
+    let game = std.text.from_utf8_lossy(title[0..Recorder.status_text(0, mut verdict, mut title).to_u64()]).trim()
+    put_right(x, y, w, 16.0, game, 12.0, 400, TEXT_3)
+    let top = y + 24.0
+    let high = 64.0f32
+    let on = a.ready()
+    Ui.rect(x, top, w, high, 5.0, 0xFF141313)
+    let start = x + w - w * take.to_f32() / seconds.to_f32()
+    if on {
+        let loud: Vec<u8> = std.Vec.filled(seconds.to_u64(), 0u8)
+        let _ = Recorder.loud(mut loud)
+        let have = std.num.min((a.status.ring_ms / 1000).to_u64(), seconds.to_u64())
+        let bars = std.num.min(seconds.to_u64(), 92)
+        let each = w / bars.to_f32()
+        for i in 0u64..bars {
+            let first = i * seconds.to_u64() / bars
+            let last = std.num.max(first + 1, (i + 1) * seconds.to_u64() / bars)
+            let v = 0u8
+            let k = first
+            while k < last { if loud[k] > v { v = loud[k] }; k += 1 }
+            if last + have > seconds.to_u64() {
+                // Quiet sounds are most of a game, so show them larger.
+                let part = std.f32.sqrt(v.to_f32() / 255.0)
+                let tall = std.f32.max(2.0, part * (high - 16.0))
+                let bx = x + each * i.to_f32()
+                Ui.rect(bx + each * 0.2, top + (high - tall) / 2.0, each * 0.6, tall, std.f32.min(1.5, each * 0.3), if bx + each > start { 0xFFD8D5D5 } else { 0xFF5A5757 })
+            }
+        }
+        Ui.border(start, top, x + w - start, high, 5.0, 2.0, PALE)
+        Ui.rect(x + w - 2.0, top, 2.0, high, 1.0, RED)
+        let grip = box4(start - 6.0, top - 3.0, 12.0, high + 6.0)
+        Ui.rect(grip.x, grip.y, grip.w, grip.h, 4.0, PALE)
+        Ui.rect(grip.x + 5.0, top + high / 2.0 - 9.0, 2.0, 18.0, 1.0, 0xFF6B6767)
+        let place = box4(x - 8.0, top - 3.0, w + 16.0, high + 6.0)
+        if a.p.hot(place) { Ui.cursor(SIZE_WE) }
+        if a.p.held(place) {
+            let part = std.f32.clamp((x + w - a.p.now.x) / w, 0.0, 1.0)
+            let s = (part * seconds.to_f32() + 0.5).to_u32()
+            a.take = if s >= seconds { 0 } else { std.num.max(s, 5) }
+            a.p.again = true
+        }
+    } else {
+        Ui.border(x, top, w, high, 5.0, 1.0, LINE_2)
+        put_center(x, top, w, high, a.state_line(), 12.0, 400, TEXT_3)
+    }
+    for i in 0u32..5 {
+        let s = seconds * (4 - i) / 4
+        let tx = x + w * i.to_f32() / 4.0
+        if i == 4 { put_right(x, top + high + 6.0, w, 14.0, "sekarang", 11.0, 400, TEXT_3) } else if i == 0 { put(tx, top + high + 6.0, 60.0, 14.0, "-${clock(s * 1000)}", 11.0, 400, TEXT_3) } else { put_center(tx - 30.0, top + high + 6.0, 60.0, 14.0, "-${clock(s * 1000)}", 11.0, 400, TEXT_3) }
+    }
+    let lengths = [std.num.max(5u32, seconds / 4), std.num.max(5u32, seconds / 2), seconds]
+    let names: Vec<str> = []
+    let chosen = -1i64
+    for i in 0u64..3 {
+        names.push(if lengths[i] < 60 { "${lengths[i]}" } else { clock(lengths[i] * 1000) })
+        if lengths[i] == take { chosen = i.to_i64() }
+    }
+    let below = top + high + 28.0
+    let picked = a.p.choice(box4(x, below, 126.0, 40.0), names, chosen)
+    if picked >= 0 { a.take = if picked == 2 { 0 } else { lengths[picked.to_u64()] } }
+    let b = box4(x + 134.0, below, w - 134.0, 40.0)
+    let pressed = a.p.main_button(b, on)
+    put(b.x + 14.0, b.y, b.w - 80.0, b.h, "Simpan ${length_name(take)}", 14.0, 600, if on { WHITE } else { 0xFF8B8787 })
+    let key = key_name(a.set.key, a.set.key_mods)
+    let kw = Ui.text_width(key, 11.0, 400) + 12.0
+    if a.set.key != 0 && kw < 80.0 {
+        Ui.border(b.x + b.w - kw - 10.0, b.y + 10.0, kw, 20.0, 3.0, 1.0, if on { 0xFFE0989C } else { 0xFF4A4747 })
+        put_center(b.x + b.w - kw - 10.0, b.y + 10.0, kw, 20.0, key, 11.0, 400, if on { WHITE } else { 0xFF8B8787 })
+    }
+    if pressed { a.save_clip() }
+}
+
+priv fn App.recent(mut a: App, b: Box4) needs { Ui, Shelf, std.sys.Fs } {
+    a.list.begin(mut a.p, b)
+    let y = b.y + 12.0 - a.list.at
+    put(b.x + 15.0, y, 200.0, 28.0, "Clip terbaru", 12.0, 600, TEXT)
+    let all = "Lihat semua (${a.clips.len()})"
+    let wide = Ui.text_width(all, 13.0, 400) + 24.0
+    if a.p.button(box4(b.x + b.w - 15.0 - wide, y, wide, 28.0), 0, all, true) {
+        a.flyout = false
+        Ui.mode(WINDOW, WIN_W, WIN_H)
+    }
+    y += 36.0
+    if a.clips.is_empty() {
+        put_center(b.x, y + 40.0, b.w, 20.0, "Belum ada clip", 14.0, 600, TEXT)
+        put_center(b.x, y + 62.0, b.w, 18.0, a.how_to(), 12.0, 400, TEXT_2)
+    }
+    let show = ""
+    let copy = ""
+    let n = std.num.min(a.clips.len(), 30)
+    for i in 0u64..n {
+        let row = box4(b.x + 8.0, y, b.w - 16.0, 57.0)
+        if row.y < b.y + b.h && row.y + row.h > b.y {
+            a.know(i)
+            let hot = a.p.hot(row)
+            if hot { Ui.rect(row.x, row.y, row.w, row.h, 5.0, 0xFF2A2929) }
+            let path = a.path(a.clips[i].name)
+            Ui.rect(row.x + 8.0, row.y + 6.0, 80.0, 45.0, 4.0, 0xFF141313)
+            let _ = Ui.thumb(path, best_moment(a.clips[i].facts), row.x + 8.0, row.y + 6.0, 80.0, 45.0, 4.0)
+            length_mark(row.x + 85.0, row.y + 48.0, a.clips[i].facts.duration_ms)
+            put(row.x + 100.0, row.y + 10.0, row.w - 150.0, 18.0, a.clips[i].game, 13.0, 600, TEXT)
+            how(a.clips[i], row.x + 100.0, row.y + 29.0, row.w - 150.0, a.when_text(i), false)
+            if a.p.icon_button(box4(row.x + row.w - 38.0, row.y + 12.0, 32.0, 32.0), I_COPY, true) { copy = a.clips[i].name.clone() }
+            if a.p.click(row, 5.0) { show = a.clips[i].name.clone() }
+        }
+        y += 57.0
+    }
+    a.list.end(mut a.p, b, y + a.list.at - b.y + 8.0)
+    if !copy.is_empty() { a.share(copy, 0, 0) }
+    if !show.is_empty() { a.show(show) }
+}
+
+priv fn App.how_to(a: App) -> str {
+    let key = key_name(a.set.key, a.set.key_mods)
+    if a.set.voice && a.set.key != 0 { "Tekan $key atau bilang \"${a.set.phrase}\" saat main" } else if a.set.voice { "Bilang \"${a.set.phrase}\" saat main" } else { "Tekan $key saat main" }
+}
+
+// ---- Gallery -----------------------------------------------------------------------------------------------
+
+priv fn App.window_draw(mut a: App) needs { Ui, Shelf, Recorder, Engine, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let w = a.p.now.width
+    let h = a.p.now.height
+    Ui.rect(0.0, 0.0, w, h, 0.0, BACK)
+    let body = box4(0.0, 53.0, w, h - 53.0)
+    let panel = a.page != .Clips
+    // What is under the panel does not feel the mouse.
+    let mouse = a.p.now
+    let side = box4(w - PANEL, body.y, PANEL, body.h)
+    let covered = panel && (side.has(mouse.x, mouse.y) || side.has(a.p.down_x, a.p.down_y))
+    let down_x = a.p.down_x
+    if covered {
+        a.p.now.x = -1.0
+        a.p.now.y = -1.0
+        a.p.now.wheel = 0.0
+        a.p.now.pressed = 0
+        a.p.down_x = -9000.0
+    }
+    if a.open.is_empty() { a.gallery_draw(body) } else { a.detail(body) }
+    if covered {
+        a.p.now = mouse
+        a.p.down_x = down_x
+    }
+    if a.page != .Clips {
+        Ui.rect(side.x, side.y, side.w, side.h, 0.0, SURFACE)
+        Ui.line(side.x + 0.5, side.y, side.x + 0.5, side.y + side.h, 1.0, LINE_2)
+        put(side.x + 16.0, side.y + 10.0, 200.0, 28.0, if a.page == .Voice { "Suara" } else { "Setting" }, 20.0, 600, TEXT)
+        if a.p.icon_button(box4(side.x + side.w - 42.0, side.y + 8.0, 32.0, 32.0), I_CLOSE, true) { a.turn(.Clips) }
+        let inside = box4(side.x + 1.0, side.y + 48.0, side.w - 1.0, side.h - 48.0)
+        match a.page {
+            .Voice => a.voice_pane(inside),
+            .Settings => a.settings_pane(inside),
+            .Clips => {}
+        }
+    }
+    a.top_bar(w)
+    if a.p.took(KEY_ESC) || a.p.took(KEY_BACK) {
+        if a.page != .Clips { a.turn(.Clips) } else if !a.open.is_empty() { a.leave() } else if !a.search.is_empty() { a.search = "" }
+        a.p.again = true
+    }
+}
+
+priv fn App.top_bar(mut a: App, w: f32) needs { Ui, Engine } {
+    Ui.rect(0.0, 0.0, w, 52.0, 0.0, 0xFF201F1F)
+    Ui.line(0.0, 52.5, w, 52.5, 1.0, LINE)
+    Ui.title(0.0, 0.0, w, 52.0)
+    Ui.logo(14.0, 16.0, 20.0, if a.ready() { 0 } else { FAINT })
+    put(40.0, 0.0, 40.0, 52.0, "Blip", 14.0, 600, TEXT)
+    Ui.line(80.5, 18.0, 80.5, 34.0, 1.0, LINE_2)
+    Ui.hole(92.0, 10.0, 48.0, 32.0)
+    if a.p.toggle(96.0, 16.0, a.running && a.set.replay) { a.power() }
+    let state = a.state_line()
+    put(146.0, 10.0, 190.0, 16.0, state, 12.0, 400, TEXT)
+    put(146.0, 26.0, 190.0, 15.0, a.ram_line(), 12.0, 400, TEXT_3)
+    // Windows' own buttons
+    let caps = [I_MINIMIZE, if a.p.now.maximized != 0 { I_RESTORE } else { I_MAXIMIZE }, I_CLOSE]
+    for i in 0u64..3 {
+        let b = box4(w - 138.0 + 46.0 * i.to_f32(), 0.0, 46.0, 52.0)
+        Ui.hole(b.x, b.y, b.w, b.h)
+        let hot = a.p.hot(b)
+        if hot { Ui.rect(b.x, b.y, b.w, b.h, 0.0, if i == 2 { 0xFFC42B1C } else { 0xFF3D3B3B }) }
+        Ui.icon(caps[i], b.x + 18.0, b.y + 21.0, 10.0, if hot { WHITE } else { TEXT_2 })
+        if a.p.tapped(b) {
+            match i { 0 => Ui.minimize(), 1 => Ui.maximize(), _ => a.closing = true }
+        }
+    }
+    let x = w - 138.0 - 80.0
+    Ui.hole(x, 10.0, 72.0, 32.0)
+    let pages = [Page.Voice, Page.Settings]
+    let icons = [I_MIC, I_SETTINGS]
+    for i in 0u64..2 {
+        let b = box4(x + 36.0 * i.to_f32(), 10.0, 32.0, 32.0)
+        if a.page == pages[i] { Ui.rect(b.x, b.y, b.w, b.h, 4.0, 0xFF454343) }
+        if a.p.icon_button(b, icons[i], true) { a.turn(if a.page == pages[i] { .Clips } else { pages[i] }) }
+    }
+    if w > 760.0 && a.open.is_empty() {
+        let find = box4(x - 212.0, 10.0, 200.0, 32.0)
+        Ui.hole(find.x, find.y, find.w, find.h)
+        let _ = a.p.field(FIELD_SEARCH, find, mut a.search, "Cari clip", 40, 34.0)
+        Ui.icon(I_SEARCH, find.x + 10.0, find.y + 8.0, 16.0, TEXT_3)
+        // The games
+        let games: Vec<str> = [""]
+        for c in a.clips {
+            if !games.contains(c.game) { games.push(c.game.clone()) }
+        }
+        let px = 344.0f32
+        for g in games {
+            let name = if g.is_empty() { "Semua" } else { g.clone() }
+            let mine = g == a.filter
+            let wide = std.f32.min(150.0, Ui.text_width(name, 13.0, if mine { 600 } else { 400 }) + 24.0)
+            if px + wide > find.x - 12.0 { break }
+            let b = box4(px, 11.0, wide, 30.0)
+            Ui.hole(b.x, b.y, b.w, b.h)
+            if mine { Ui.rect(b.x, b.y, b.w, b.h, 15.0, 0xFF3D3B3B); Ui.border(b.x, b.y, b.w, b.h, 15.0, 1.0, LINE_2) } else if a.p.hot(b) { Ui.rect(b.x, b.y, b.w, b.h, 15.0, CONTROL) }
+            put_center(b.x + 8.0, b.y, b.w - 16.0, b.h, name, 13.0, if mine { 600 } else { 400 }, if mine { WHITE } else { TEXT_2 })
+            if a.p.click(b, 15.0) { a.filter = g.clone(); a.gallery = new_scroll() }
+            px += wide + 2.0
+        }
+    }
+}
+
+/// The clips that fit the chosen game and the search.
+priv fn App.shown(a: App) -> Vec<u64> {
+    let result: Vec<u64> = []
+    let wanted = std.text.lower(a.search.trim())
+    let i = 0u64
+    while i < a.clips.len() {
+        let c = a.clips[i]
+        let right = a.filter.is_empty() || c.game == a.filter
+        if right && (wanted.is_empty() || std.text.lower("${c.name} ${day_name(c.day, a.today)}").contains(wanted)) { result.push(i) }
+        i += 1
+    }
+    result
+}
+
+priv fn App.gallery_draw(mut a: App, b: Box4) needs { Ui, Shelf, Engine, Recorder, std.sys.Fs, std.sys.Clock } {
+    let shown = a.shown()
+    a.gallery.begin(mut a.p, b)
+    let y = b.y - a.gallery.at
+    let show = ""
+    let copy = ""
+    let gone = ""
+    let gap = 3.0f32
+    let columns = std.num.max(2u64, (b.w / 294.0 + 0.4).to_u64())
+    let cw = (b.w - gap * (columns - 1).to_f32()) / columns.to_f32()
+    let ch = cw * 9.0 / 16.0
+    if shown.is_empty() {
+        let title = if a.clips.is_empty() { "Belum ada clip" } else { "Tidak ada yang cocok" }
+        put_center(b.x, b.y + 160.0, b.w, 28.0, title, 18.0, 600, TEXT)
+        put_center(b.x, b.y + 190.0, b.w, 20.0, if a.clips.is_empty() { a.how_to() } else { "Coba kata atau game lain." }, 13.0, 400, TEXT_2)
+    }
+    let i = 0u64
+    while i < shown.len() {
+        let day = a.clips[shown[i]].day.clone()
+        let end = i
+        while end < shown.len() && a.clips[shown[end]].day == day { end += 1 }
+        // The day
+        let name = day_name(day, a.today)
+        put(b.x + 16.0, y, 400.0, 44.0, name, 14.0, 600, TEXT)
+        put(b.x + 26.0 + Ui.text_width(name, 14.0, 600), y, 100.0, 44.0, "${end - i} clip", 12.0, 400, TEXT_3)
+        if i == 0 {
+            let on = a.ready()
+            let save = box4(b.x + b.w - 116.0, y + 6.0, 100.0, 32.0)
+            if a.p.main_button(save, on) { a.take = 0; a.save_clip() }
+            put_center(save.x, save.y, save.w, save.h, "Simpan clip", 13.0, 600, if on { WHITE } else { 0xFF8B8787 })
+            if b.w > 700.0 { put_right(b.x, y, b.w - 128.0, 44.0, a.how_to(), 12.0, 400, TEXT_3) }
+        }
+        y += 44.0
+        // The newest is large when there are enough others to fill the place next to it.
+        let hero = i == 0 && columns >= 3 && end - i >= 3
+        let cell = 0u64
+        let k = i
+        let rows = 0u64
+        while k < end {
+            let column = cell % columns
+            let row = cell / columns
+            if hero && k > i && column < 2 && row < 2 { cell += 1; continue }
+            let large = hero && k == i
+            let x = b.x + (cw + gap) * column.to_f32()
+            let ty = y + (ch + gap) * row.to_f32()
+            let t = if large { box4(x, ty, cw * 2.0 + gap, ch * 2.0 + gap) } else { box4(x, ty, cw, ch) }
+            rows = std.num.max(rows, if large { row + 2 } else { row + 1 })
+            if t.y < b.y + b.h && t.y + t.h > b.y {
+                match a.tile(shown[k], t, large) {
+                    1 => show = a.clips[shown[k]].name.clone(),
+                    2 => copy = a.clips[shown[k]].name.clone(),
+                    3 => gone = a.clips[shown[k]].name.clone(),
+                    _ => {}
+                }
+            }
+            cell += 1
+            k += 1
+        }
+        y += (ch + gap) * rows.to_f32()
+        i = end
+    }
+    a.gallery.end(mut a.p, b, y + a.gallery.at - b.y)
+    if !copy.is_empty() { a.share(copy, 0, 0) }
+    if !gone.is_empty() { a.throw_away(gone) }
+    if !show.is_empty() { a.show(show) }
+}
+
+/// One clip in the gallery. Returns 1 to open, 2 to copy and 3 to delete it.
+priv fn App.tile(mut a: App, i: u64, t: Box4, large: bool) -> u32 needs { Ui, Shelf } {
+    a.know(i)
+    let f = a.clips[i].facts
+    let path = a.path(a.clips[i].name)
+    Ui.rect(t.x, t.y, t.w, t.h, 0.0, 0xFF222121)
+    let _ = Ui.thumb(path, best_moment(f), t.x, t.y, t.w, t.h, 0.0)
+    let shade = if large { 110.0f32 } else { 76.0 }
+    Ui.gradient(t.x, t.y + t.h - shade, t.w, shade, 0.0, 0x00000000, 0xE0000000)
+    let hot = a.p.hot(t)
+    let name = if large { 18.0f32 } else { 13.0 }
+    let x = t.x + (if large { 16.0 } else { 12.0 })
+    let bottom = t.y + t.h - (if large { 12.0 } else { 8.0 })
+    put(x, bottom - 17.0 - name * 1.4, t.w - 80.0, name * 1.4, a.clips[i].game, name, 600, WHITE)
+    how(a.clips[i], x, bottom - 17.0, t.w - 90.0, a.clips[i].time, true)
+    length_mark(t.x + t.w - (if large { 14.0 } else { 10.0 }), bottom, f.duration_ms)
+    let result = 0u32
+    if hot || a.job_is_for(path) {
+        let copy = box4(t.x + t.w - 72.0, t.y + 8.0, 30.0, 30.0)
+        let gone = box4(t.x + t.w - 38.0, t.y + 8.0, 30.0, 30.0)
+        if hot {
+            Ui.border(t.x + 1.0, t.y + 1.0, t.w - 2.0, t.h - 2.0, 0.0, 2.0, PALE)
+            for b in [copy, gone] {
+                Ui.rect(b.x, b.y, b.w, b.h, 4.0, 0xFF141213)
+                Ui.border(b.x, b.y, b.w, b.h, 4.0, 1.0, LINE_2)
+            }
+            if a.p.icon_button(copy, I_COPY, true) { result = 2 }
+            if a.p.icon_button(gone, I_DELETE, true) { result = 3 }
+        }
+    }
+    if a.p.click(box4(t.x + 2.0, t.y + 2.0, t.w - 4.0, t.h - 4.0), 0.0) { result = 1 }
+    result
+}
+
+priv fn App.job_is_for(a: App, path: str) -> bool {
+    match a.job { .Share { path: p } => p.ends_with(path[last_slash(path)..path.len()]), _ => false }
+}
+
+// ---- One clip ----------------------------------------------------------------------------------------------
+
+priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, std.sys.Clock } {
+    let .Some(i) = a.find(a.open) else {
+        a.leave()
+        return
+    }
+    let shown = a.shown()
+    let at = 0u64
+    let k = 0u64
+    while k < shown.len() { if shown[k] == i { at = k }; k += 1 }
+    let next = ""
+    // The bar
+    Ui.rect(b.x, b.y, b.w, 48.0, 0.0, BAR)
+    if a.p.button(box4(b.x + 8.0, b.y + 7.0, 104.0, 34.0), I_BACK, "Kembali", true) { a.leave(); return }
+    put(b.x + 124.0, b.y + 7.0, b.w - 320.0, 17.0, a.clips[i].game, 13.0, 600, TEXT)
+    how(a.clips[i], b.x + 124.0, b.y + 25.0, b.w - 320.0, a.when_text(i), false)
+    put_right(b.x, b.y, b.w - 86.0, 48.0, "${at + 1} dari ${shown.len()}", 12.0, 400, TEXT_2)
+    if a.p.icon_button(box4(b.x + b.w - 78.0, b.y + 8.0, 32.0, 32.0), I_LEFT, at > 0) { next = a.clips[shown[at - 1]].name.clone() }
+    if a.p.icon_button(box4(b.x + b.w - 42.0, b.y + 8.0, 32.0, 32.0), I_RIGHT, at + 1 < shown.len()) { next = a.clips[shown[at + 1]].name.clone() }
+    Ui.line(b.x, b.y + 48.5, b.x + b.w, b.y + 48.5, 1.0, LINE)
+
+    let v = Video { ready: 0, playing: 0, ended: 0, failed: 0, position_ms: 0, duration_ms: 0, width: 0.0, height: 0.0 }
+    Ui.video_state(mut v)
+    let long = if v.duration_ms > 0 { v.duration_ms } else { a.clips[i].facts.duration_ms }
+    // The file and the player disagree by a few milliseconds about the length.
+    if a.to == 0 || a.to + 100 > long { a.to = long }
+    // The cut plays as it will be.
+    if v.playing != 0 && a.to < long && v.position_ms >= a.to {
+        Ui.video_play(0)
+        Ui.video_seek(a.to)
+    }
+
+    let side = 264.0f32
+    let foot = 116.0f32
+    let screen = box4(b.x, b.y + 49.0, b.w - side, b.h - 49.0 - foot)
+    Ui.rect(screen.x, screen.y, screen.w, screen.h, 0.0, 0xFF0C0B0B)
+    Ui.video_draw(screen.x, screen.y, screen.w, screen.h, 0.0)
+    if v.failed != 0 { put_center(screen.x, screen.y, screen.w, screen.h, "Clip ini tidak bisa diputar.", 14.0, 400, TEXT_2) }
+    if v.playing == 0 && v.ready != 0 {
+        let cx = screen.x + screen.w / 2.0
+        let cy = screen.y + screen.h / 2.0
+        Ui.circle(cx, cy, 27.0, 0xFF5A5757)
+        Ui.circle(cx, cy, 26.0, if a.p.hot(screen) { 0xFF2C2A2A } else { 0xD6000000 })
+        Ui.icon(I_PLAY, cx - 9.0, cy - 10.0, 20.0, WHITE)
+    }
+    let toggle = a.p.tapped(screen)
+
+    // Controls and the strip
+    let y = b.y + b.h - foot
+    Ui.rect(b.x, y, b.w, foot, 0.0, BAR)
+    Ui.line(b.x, y + 0.5, b.x + b.w, y + 0.5, 1.0, LINE)
+    if a.p.icon_button(box4(b.x + 12.0, y + 6.0, 32.0, 32.0), if v.playing != 0 { I_PAUSE } else { I_PLAY }, true) { toggle = true }
+    put(b.x + 50.0, y + 6.0, 200.0, 32.0, "${clock(v.position_ms)} / ${clock(long)}", 13.0, 400, TEXT)
+    if a.p.icon_button(box4(b.x + b.w - 44.0, y + 6.0, 32.0, 32.0), if a.volume > 0.0 { I_VOLUME } else { I_MUTE }, true) {
+        a.volume = if a.volume > 0.0 { 0.0 } else { 1.0 }
+        Ui.video_volume(a.volume)
+    }
+    let loud = a.p.slider(b.x + b.w - 150.0, y + 10.0, 96.0, a.volume)
+    if loud != a.volume { a.volume = loud; Ui.video_volume(loud) }
+    a.trim_strip(i, box4(b.x + 22.0, y + 42.0, b.w - 44.0, 44.0), long, v)
+    put(b.x + 22.0, y + 92.0, 200.0, 16.0, "Mulai ${clock(a.from)}", 12.0, 400, TEXT_2)
+    put_right(b.x + 22.0, y + 92.0, b.w - 44.0, 16.0, "Selesai ${clock(a.to)}", 12.0, 400, TEXT_2)
+    let cut = a.from > 0 || a.to < long
+    put_center(b.x + 200.0, y + 92.0, b.w - 400.0, 16.0, if cut { "${clock(a.to - a.from)} dipilih" } else { "Geser ujungnya untuk memotong" }, 12.0, 400, if cut { TEXT } else { TEXT_2 })
+
+    // The side
+    let sx = b.x + b.w - side
+    let sh = b.h - 49.0 - foot
+    Ui.rect(sx, screen.y, side, sh, 0.0, BAR)
+    Ui.line(sx + 0.5, screen.y, sx + 0.5, screen.y + sh, 1.0, LINE)
+    put(sx + 16.0, screen.y + 14.0, side - 32.0, 28.0, "Info clip", 20.0, 600, TEXT)
+    let f = a.clips[i].facts
+    let names = ["Panjang", "Ukuran", "Kualitas", "Codec", "Dibuat pakai"]
+    let values = [clock(long), size_name(f.bytes), quality_name(f), codec_name(f.codec), if a.clips[i].by_voice { "Suara" } else { "Hotkey" }]
+    let ry = screen.y + 50.0
+    let buttons = screen.y + sh - 16.0 - 32.0 * 3.0 - 16.0
+    for n in 0u64..5 {
+        if ry + 32.0 < buttons {
+            Ui.line(sx + 16.0, ry + 0.5, sx + side - 16.0, ry + 0.5, 1.0, LINE)
+            put(sx + 16.0, ry, side - 32.0, 32.0, names[n], 13.0, 400, TEXT_3)
+            put_right(sx + 16.0, ry, side - 32.0, 32.0, values[n], 13.0, 400, TEXT)
+            ry += 32.0
+        }
+    }
+    let chosen = -1i64
+    let shape = f.shape_wide.to_f32() * f.width.to_f32() / std.f32.max(1.0, f.shape_high.to_f32() * f.height.to_f32())
+    if shape > 1.7 && shape < 1.85 { chosen = 0 }
+    if shape > 1.3 && shape < 1.36 { chosen = 1 }
+    if ry + 76.0 < buttons {
+        Ui.line(sx + 16.0, ry + 0.5, sx + side - 16.0, ry + 0.5, 1.0, LINE)
+        put(sx + 16.0, ry + 8.0, side - 32.0, 18.0, "Bentuk gambar", 13.0, 400, TEXT_3)
+        let picked = a.p.choice(box4(sx + 16.0, ry + 32.0, side - 32.0, 32.0), ["Lebar 16:9", "Asli 4:3"], chosen)
+        if picked == 0 { a.reshape(i, 16, 9) }
+        if picked == 1 { a.reshape(i, 4, 3) }
+    }
+    let bw = side - 32.0
+    // With the panel open the keys are for what is in there.
+    let keys = a.page == .Clips
+    let busy = a.job != .None
+    let cutting = match a.job { .Cut { .. } => true, _ => false }
+    if a.p.button(box4(sx + 16.0, buttons, bw, 32.0), I_CUT, if cutting { "Memotong ${a.percent}%" } else { "Potong" }, cut && !busy) { a.cut() }
+    let sharing = busy && !cutting
+    if a.p.button(box4(sx + 16.0, buttons + 40.0, bw, 32.0), I_COPY, if sharing { "Menyiapkan ${a.percent}%" } else { "Copy untuk Discord" }, !busy) {
+        let name = a.open.clone()
+        a.share(name, if cut { a.from } else { 0 }, if cut { a.to } else { 0 })
+    }
+    if a.p.button(box4(sx + 16.0, buttons + 80.0, bw, 32.0), I_DELETE, "Hapus", !busy) || (keys && !busy && a.p.took(KEY_DELETE)) {
+        let name = a.open.clone()
+        a.throw_away(name)
+        return
+    }
+
+    if keys && a.p.took(KEY_SPACE) { toggle = true }
+    if keys && a.p.took(KEY_LEFT) { Ui.video_seek(if v.position_ms > 5000 { v.position_ms - 5000 } else { 0 }); a.p.again = true }
+    if keys && a.p.took(KEY_RIGHT) { Ui.video_seek(std.num.min(v.position_ms + 5000, long)); a.p.again = true }
+    if toggle {
+        if v.playing != 0 { Ui.video_play(0) } else {
+            if v.ended != 0 || v.position_ms < a.from || v.position_ms + 50 >= a.to { Ui.video_seek(a.from) }
+            Ui.video_play(1)
+        }
+        a.p.again = true
+    }
+    if !next.is_empty() { a.show(next) }
+}
+
+/// Pictures of the whole clip with a grip at each end.
+priv fn App.trim_strip(mut a: App, i: u64, b: Box4, long: u32, v: Video) needs { Ui } {
+    let path = a.path(a.clips[i].name)
+    Ui.rect(b.x, b.y, b.w, b.h, 4.0, 0xFF141313)
+    let n = std.num.max(1u32, (b.w / 78.0).to_u32())
+    let each = b.w / n.to_f32()
+    for k in 0u32..n {
+        let _ = Ui.thumb(path, (long.to_u64() * (k.to_u64() * 2 + 1) / (n.to_u64() * 2)).to_u32(), b.x + each * k.to_f32(), b.y, each - 1.0, b.h, 0.0)
+    }
+    if long == 0 { return }
+    let scale = b.w / long.to_f32()
+    let left = b.x + a.from.to_f32() * scale
+    let right = b.x + a.to.to_f32() * scale
+    Ui.rect(b.x, b.y, left - b.x, b.h, 0.0, 0xC8000000)
+    Ui.rect(right, b.y, b.x + b.w - right, b.h, 0.0, 0xC8000000)
+    Ui.rect(left, b.y, right - left, 2.0, 0.0, PALE)
+    Ui.rect(left, b.y + b.h - 2.0, right - left, 2.0, 0.0, PALE)
+    let start = box4(left - 12.0, b.y, 12.0, b.h)
+    let end = box4(right, b.y, 12.0, b.h)
+    for g in [start, end] {
+        Ui.rect(g.x, g.y, g.w, g.h, 4.0, PALE)
+        Ui.rect(g.x + 5.0, g.y + 13.0, 2.0, 18.0, 1.0, 0xFF6B6767)
+    }
+    let head = b.x + v.position_ms.to_f32() * scale
+    Ui.rect(head - 2.0, b.y - 4.0, 4.0, b.h + 8.0, 1.0, 0x99000000)
+    Ui.rect(head - 1.0, b.y - 3.0, 2.0, b.h + 6.0, 1.0, WHITE)
+    let all = box4(b.x - 14.0, b.y - 4.0, b.w + 28.0, b.h + 8.0)
+    if !a.p.hot(all) && !a.p.held(all) { return }
+    let near_start = a.p.now.x < left + 4.0 && a.p.now.x > left - 16.0
+    let near_end = a.p.now.x > right - 4.0 && a.p.now.x < right + 16.0
+    Ui.cursor(if near_start || near_end { SIZE_WE } else { HAND })
+    if a.p.now.pressed != 0 && a.p.held(all) {
+        a.grab = if near_start { .Start } else if near_end { .End } else { .Head }
+        if v.playing != 0 && a.grab != .Head { Ui.video_play(0) }
+    }
+    if !a.p.held(all) { return }
+    let ms = (std.f32.clamp((a.p.now.x - b.x) / b.w, 0.0, 1.0) * long.to_f32()).to_u32()
+    // Shorter than a second is nothing.
+    let least = std.num.min(1000u32, long)
+    match a.grab {
+        .Start => a.from = std.num.min(ms, a.to - least),
+        .End => a.to = std.num.max(ms, a.from + least),
+        .Head => {}
+    }
+    Ui.video_seek(match a.grab { .Start => a.from, .End => a.to, .Head => ms })
+    a.p.again = true
+}
+
+// ---- Voice -------------------------------------------------------------------------------------------------
+
+priv fn head(x: f32, mut y: f32, text: str) needs { Ui } {
+    y += 10.0
+    put(x, y, 300.0, 20.0, text, 13.0, 600, TEXT)
+    y += 26.0
+}
+
+/// A setting with a switch. Returns true when it was switched.
+priv fn App.switch_row(mut a: App, x: f32, mut y: f32, w: f32, title: str, about: str, on: bool) -> bool needs { Ui } {
+    put(x, y, w - 60.0, 18.0, title, 13.0, 400, TEXT)
+    let result = a.p.toggle(x + w - 40.0, if about.is_empty() { y - 1.0 } else { y + 6.0 }, on)
+    let h = if about.is_empty() { 0.0f32 } else { put_lines(x, y + 18.0, w - 64.0, about, 12.0, TEXT_3) }
+    y += std.f32.max(32.0, 18.0 + h) + 12.0
+    result
+}
+
+priv fn App.voice_pane(mut a: App, b: Box4) needs { Ui, Recorder, Engine } {
+    a.pane.begin(mut a.p, b)
+    let x = b.x + 15.0
+    let w = b.w - 32.0
+    let y = b.y + 12.0 - a.pane.at
+    let on = a.set.voice
+    if a.switch_row(x, mut y, w, "Clip pakai suara", if on { "Bilang \"${a.set.phrase}\" untuk menyimpan clip." } else { "Mati. Blip tidak mendengarkan." }, on) {
+        a.set.voice = !on
+        a.changed()
+    }
+    // The microphone, live
+    let bars = 40u64
+    let level = if a.running && (a.set.voice || a.set.mic) { std.f32.sqrt(a.status.mic_level) } else { 0.0f32 }
+    Ui.rect(x, y, w, 40.0, 6.0, LAYER)
+    Ui.icon(I_MIC, x + 10.0, y + 12.0, 16.0, if level > 0.1 { RED } else { TEXT_3 })
+    let each = (w - 48.0) / bars.to_f32()
+    for i in 0u64..bars {
+        let lit = (i.to_f32() + 0.5) / bars.to_f32() < level
+        Ui.rect(x + 36.0 + each * i.to_f32(), y + 12.0, each * 0.6, 16.0, 1.0, if lit { if i > 34 { RED } else { PALE } } else { 0xFF454242 })
+    }
+    y += 48.0
+    put(x, y, w, 16.0, if !a.running || !a.set.replay { "Nyalakan replay untuk mencoba mic." } else if level > 0.05 { "Mic kedengaran." } else { "Coba ngomong, garisnya harus bergerak." }, 12.0, 400, TEXT_3)
+    y += 24.0
+    head(x, mut y, "Kalimat")
+    if a.writing_phrase {
+        let writing = a.p.field(FIELD_PHRASE, box4(x, y, w - 88.0, 32.0), mut a.phrase, "clip that", 32, 10.0)
+        let enter = writing && a.p.took(KEY_ENTER)
+        let good = good_phrase(a.phrase.trim())
+        if a.p.button(box4(x + w - 80.0, y, 80.0, 32.0), 0, "Simpan", good) || (enter && good) {
+            a.set.phrase = std.text.lower(a.phrase.trim())
+            a.writing_phrase = false
+            a.changed()
+        }
+        y += 38.0
+        y += put_lines(x, y, w, "Dua sampai lima kata bahasa Inggris, yang jarang kamu ucapkan saat main.", 12.0, if good || a.phrase.is_empty() { TEXT_3 } else { 0xFFFF7A7E }) + 8.0
+    } else {
+        put(x, y, w - 90.0, 32.0, "\"${a.set.phrase}\"", 16.0, 600, TEXT)
+        if a.p.button(box4(x + w - 80.0, y, 80.0, 32.0), 0, "Ganti", true) {
+            a.writing_phrase = true
+            a.phrase = a.set.phrase.clone()
+            a.p.typing = FIELD_PHRASE
+        }
+        y += 42.0
+    }
+    head(x, mut y, "Terakhir terdengar")
+    let buffer: Vec<u8> = std.Vec.filled(64, 0u8)
+    let any = false
+    for i in 1u32..7 {
+        let verdict = 0u32
+        let n = Recorder.status_text(i, mut verdict, mut buffer).to_u64()
+        if n > 0 {
+            any = true
+            let words = std.text.from_utf8_lossy(buffer[0..n])
+            let result = match verdict { HEARD_TAKEN => "Clip disimpan", HEARD_FROM_PC => "Diabaikan, suaranya dari PC", _ => "Bukan kalimatnya" }
+            Ui.icon(I_MIC, x, y + 3.0, 16.0, if verdict == HEARD_TAKEN { RED } else { TEXT_3 })
+            put(x + 26.0, y, w - 26.0, 18.0, "\"$words\"", 13.0, 600, TEXT)
+            put(x + 26.0, y + 18.0, w - 26.0, 16.0, result, 12.0, 400, TEXT_2)
+            y += 42.0
+        }
+    }
+    if !any {
+        put(x, y, w, 18.0, "Belum ada.", 12.0, 400, TEXT_3)
+        y += 26.0
+    }
+    y += put_lines(x, y, w, "Semua diproses di PC ini. Yang bukan kalimatnya cuma diingat di sini sampai Blip ditutup.", 12.0, TEXT_3) + 16.0
+    a.pane.end(mut a.p, b, y + a.pane.at - b.y)
+    if a.running { Ui.wake(60) }
+}
+
+// ---- Settings ----------------------------------------------------------------------------------------------
+
+/// Where `value` is in `values`, or -1.
+priv fn place(values: Vec<u32>, value: u32) -> i64 {
+    let i = 0u64
+    while i < values.len() {
+        if values[i] == value { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+priv fn App.volume_row(mut a: App, x: f32, mut y: f32, w: f32, title: str, value: u32) -> u32 needs { Ui } {
+    put(x, y, 150.0, 24.0, title, 13.0, 400, TEXT)
+    // Up to 200 percent, in steps of 5.
+    let at = a.p.slider(x + 150.0, y, w - 210.0, value.to_f32() / 200.0)
+    let new = (at * 40.0 + 0.5).to_u32() * 5
+    put_right(x, y, w, 24.0, "$new%", 12.0, 400, TEXT_2)
+    y += 34.0
+    new
+}
+
+priv fn App.key_row(mut a: App, x: f32, mut y: f32, w: f32, title: str, which: Choice, name: str, taken: bool) needs { Ui, Engine } {
+    let mine = a.choosing == which
+    put(x, y, w - 100.0, 18.0, title, 13.0, 400, TEXT)
+    put(x, y + 18.0, w - 90.0, 20.0, if mine { "Tekan tombolnya, Esc untuk batal" } else { name }, if mine { 12.0 } else { 14.0 }, 600, if mine { 0xFFFF7A7E } else { TEXT })
+    if a.p.button(box4(x + w - 80.0, y + 3.0, 80.0, 32.0), 0, if mine { "Batal" } else { "Ubah" }, true) {
+        a.choosing = if mine { .None } else { which }
+        a.p.focus = 0
+        let _ = Engine.ask(if mine { ASK_KEYS_ON } else { ASK_KEYS_OFF })
+    }
+    y += 44.0
+    if taken && !mine { y += put_lines(x, y, w, "Tombol ini sudah dipakai aplikasi lain. Pilih yang lain.", 12.0, 0xFFFF7A7E) + 8.0 }
+}
+
+/// Megabits per second of what the settings ask for.
+priv fn App.rate(a: App) -> u32 needs { Recorder } {
+    if a.set.mbps > 0 { return a.set.mbps }
+    let h = if a.set.height == 0 { 1080 } else { a.set.height }
+    Recorder.auto_mbps(h * 16 / 9, h, a.set.fps, codec_number(a.set.codec))
+}
+
+priv fn App.settings_pane(mut a: App, b: Box4) needs { Ui, Recorder, Engine, Shelf, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    a.pane.begin(mut a.p, b)
+    let x = b.x + 15.0
+    let w = b.w - 32.0
+    let y = b.y + 4.0 - a.pane.at
+
+    head(x, mut y, "Kualitas")
+    let titles = ["Ringan", "Seimbang", "Tajam"]
+    let abouts = ["720p, 30 FPS", "1080p, 60 FPS", "Layar, 120 FPS"]
+    let heights = [720u32, 1080, 0]
+    let rates = [30u32, 60, 120]
+    let each = (w - 16.0) / 3.0
+    for i in 0u64..3 {
+        let c = box4(x + (each + 8.0) * i.to_f32(), y, each, 54.0)
+        // On a 1080p screen "Layar" is the same as 1080p.
+        let same = a.set.height == heights[i] || (i == 1 && a.set.height == 0)
+        let mine = same && a.set.fps == rates[i] && a.set.mbps == 0
+        Ui.rect(c.x, c.y, c.w, c.h, 6.0, if mine || a.p.hot(c) { CONTROL } else { LAYER })
+        Ui.border(c.x, c.y, c.w, c.h, 6.0, if mine { 2.0 } else { 1.0 }, if mine { PALE } else { LINE_2 })
+        put(c.x + 10.0, c.y + 9.0, c.w - 12.0, 18.0, titles[i], 13.0, 600, TEXT)
+        put(c.x + 10.0, c.y + 27.0, c.w - 12.0, 18.0, abouts[i], 12.0, 400, TEXT_2)
+        if a.p.click(c, 6.0) && !mine {
+            a.set.height = heights[i]
+            a.set.fps = rates[i]
+            a.set.mbps = 0
+            a.changed()
+        }
+    }
+    y += 66.0
+    put(x, y, w, 18.0, "Resolusi", 13.0, 400, TEXT)
+    y += 24.0
+    let sizes: Vec<u32> = [0, 1440, 1080, 720, 480]
+    let r = a.p.choice(box4(x, y, w, 32.0), ["Layar", "1440p", "1080p", "720p", "480p"], place(sizes, a.set.height))
+    if r >= 0 { a.set.height = sizes[r.to_u64()]; a.changed() }
+    y += 44.0
+    put(x, y, w, 18.0, "FPS", 13.0, 400, TEXT)
+    y += 24.0
+    let fps: Vec<u32> = [30, 60, 90, 120, 144]
+    let r = a.p.choice(box4(x, y, w, 32.0), ["30", "60", "90", "120", "144"], place(fps, a.set.fps))
+    if r >= 0 { a.set.fps = fps[r.to_u64()]; a.changed() }
+    y += 44.0
+    put(x, y, w, 18.0, "Bitrate", 13.0, 400, TEXT)
+    put_right(x, y, w, 18.0, "${a.rate()} Mbps", 12.0, 400, TEXT_2)
+    y += 24.0
+    let own = a.set.mbps > 0
+    let r = a.p.choice(box4(x, y, w, 32.0), ["Otomatis", "Atur sendiri"], if own { 1 } else { 0 })
+    if r == 0 { a.set.mbps = 0; a.changed() }
+    if r == 1 { a.set.mbps = a.rate(); a.changed() }
+    y += 40.0
+    if own {
+        let at = a.p.slider(x + 9.0, y, w - 18.0, (a.set.mbps.to_f32() - 2.0) / 98.0)
+        let new = (at * 98.0 + 2.5).to_u32()
+        if new != a.set.mbps { a.set.mbps = new; a.changed() }
+        y += 32.0
+    }
+    y += 4.0
+    put(x, y, w, 18.0, "Codec", 13.0, 400, TEXT)
+    y += 24.0
+    let r = a.p.choice(box4(x, y, w, 32.0), ["H.264", "HEVC", "AV1"], codec_number(a.set.codec).to_i64())
+    if r >= 0 { a.set.codec = match r { 0 => .H264, 1 => .Hevc, _ => .Av1 }; a.changed() }
+    y += 38.0
+    y += put_lines(x, y, w, match a.set.codec { .H264 => "Bisa diputar di mana saja, filenya paling besar.", .Hevc => "Lebih kecil dengan gambar yang sama bagusnya.", .Av1 => "Paling kecil, tapi butuh kartu grafis baru." }, 12.0, TEXT_3) + 8.0
+
+    head(x, mut y, "Panjang replay")
+    let lengths: Vec<u32> = [30, 60, 120, 300, 600, 1200]
+    let r = a.p.choice(box4(x, y, w, 32.0), ["30 dtk", "1 mnt", "2 mnt", "5 mnt", "10 mnt", "20 mnt"], place(lengths, a.set.seconds))
+    if r >= 0 { a.set.seconds = lengths[r.to_u64()]; a.take = 0; a.changed() }
+    y += 40.0
+    let mb = a.rate().to_u64() * a.set.seconds.to_u64() / 8
+    put(x, y, w - 90.0, 28.0, "${length_name(a.set.seconds)}, replay butuh sampai $mb MB RAM", 12.0, 400, TEXT_2)
+    if a.p.button(box4(x + w - 64.0, y, 28.0, 28.0), 0, "-", a.set.seconds > 15) { a.set.seconds = std.num.max(15u32, a.set.seconds - 15); a.take = 0; a.changed() }
+    if a.p.button(box4(x + w - 28.0, y, 28.0, 28.0), 0, "+", a.set.seconds < 1200) { a.set.seconds = std.num.min(1200u32, a.set.seconds + 15); a.take = 0; a.changed() }
+    y += 34.0
+    y += put_lines(x, y, w, "Ganti kualitas atau panjang bikin replay mulai lagi dari nol.", 12.0, TEXT_3) + 8.0
+
+    head(x, mut y, "Tombol")
+    a.key_row(x, mut y, w, "Simpan clip", .Save, key_name(a.set.key, a.set.key_mods), a.status.key_taken != 0)
+    a.key_row(x, mut y, w, "Buka dan tutup Blip", .Open, key_name(a.set.open_key, a.set.open_mods), a.status.open_taken != 0)
+
+    head(x, mut y, "Audio")
+    if a.switch_row(x, mut y, w, "Rekam mic", "", a.set.mic) { a.set.mic = !a.set.mic; a.changed() }
+    if a.set.mic {
+        if a.switch_row(x, mut y, w, "Bersihkan suara bising", "", a.set.clean_mic) { a.set.clean_mic = !a.set.clean_mic; a.changed() }
+        let v = a.volume_row(x, mut y, w, "Volume mic", a.set.mic_volume)
+        if v != a.set.mic_volume { a.set.mic_volume = v; a.changed() }
+    }
+    let v = a.volume_row(x, mut y, w, "Volume game", a.set.pc_volume)
+    if v != a.set.pc_volume { a.set.pc_volume = v; a.changed() }
+
+    head(x, mut y, "Logo di game")
+    let r = a.p.choice(box4(x, y, w, 32.0), ["Selalu", "Saat simpan", "Mati"], match a.set.sign { .Always => 0, .OnSave => 1, .Never => 2 })
+    if r >= 0 { a.set.sign = match r { 0 => .Always, 1 => .OnSave, _ => .Never }; a.changed() }
+    y += 44.0
+    if a.set.sign != .Never {
+        let screen = box4(x, y, 112.0, 64.0)
+        Ui.rect(screen.x, screen.y, screen.w, screen.h, 5.0, 0xFF141313)
+        Ui.border(screen.x, screen.y, screen.w, screen.h, 5.0, 1.0, 0xFF6B6767)
+        for i in 0u32..4 {
+            let c = box4(x + (if i % 2 == 0 { 2.0 } else { 74.0 }), y + (if i < 2 { 2.0 } else { 34.0 }), 36.0, 28.0)
+            if a.p.hot(c) { Ui.rect(c.x, c.y, c.w, c.h, 4.0, CONTROL) }
+            if a.set.corner == i { Ui.logo(c.x + 11.0, c.y + 7.0, 14.0, 0) } else { Ui.circle(c.x + 18.0, c.y + 14.0, 3.0, 0xFF6B6767) }
+            if a.p.click(c, 4.0) && a.set.corner != i { a.set.corner = i; a.changed() }
+        }
+        let r = a.p.choice(box4(x + 128.0, y, w - 128.0, 32.0), ["Kecil", "Sedang"], a.set.sign_size.to_i64())
+        if r >= 0 { a.set.sign_size = r.to_u32(); a.changed() }
+        let _ = put_lines(x + 128.0, y + 38.0, w - 128.0, "Tidak pernah ikut masuk clip.", 12.0, TEXT_3)
+        y += 76.0
+    }
+    put(x, y, w, 18.0, "Bunyi", 13.0, 400, TEXT)
+    y += 24.0
+    let r = a.p.choice(box4(x, y, w, 32.0), ["Otomatis", "Selalu", "Mati"], match a.set.sound { .Auto => 0, .Always => 1, .Never => 2 })
+    if r >= 0 { a.set.sound = match r { 0 => .Auto, 1 => .Always, _ => .Never }; a.changed() }
+    y += 38.0
+    y += put_lines(x, y, w, "Otomatis: bunyi hanya di game Fullscreen, karena logonya tidak bisa muncul di sana.", 12.0, TEXT_3) + 8.0
+
+    head(x, mut y, "Bentuk clip baru")
+    let r = a.p.choice(box4(x, y, w, 32.0), ["Ikut layar", "4:3"], if a.set.wide == 0 { 0 } else if a.set.wide == 4 { 1 } else { -1 })
+    if r == 0 { a.set.wide = 0; a.set.high = 0; a.changed() }
+    if r == 1 { a.set.wide = 4; a.set.high = 3; a.changed() }
+    y += 38.0
+    y += put_lines(x, y, w, "Pilih 4:3 kalau main stretched dan mau clipnya tidak melar. Tiap clip masih bisa diubah nanti.", 12.0, TEXT_3) + 8.0
+
+    head(x, mut y, "Batas file Discord")
+    let limits: Vec<u32> = [10, 25, 50, 500]
+    let r = a.p.choice(box4(x, y, w, 32.0), ["10 MB", "25 MB", "50 MB", "500 MB"], place(limits, a.set.discord))
+    if r >= 0 { a.set.discord = limits[r.to_u64()]; a.changed() }
+    y += 38.0
+    y += put_lines(x, y, w, "Tanpa Nitro 10 MB, Nitro Basic 50 MB, Nitro 500 MB.", 12.0, TEXT_3) + 8.0
+
+    head(x, mut y, "Umum")
+    if a.switch_row(x, mut y, w, "Nyala bareng Windows", "", a.autostart) { a.autostart = Recorder.autostart(if a.autostart { 0 } else { 1 }) != 0 }
+    put(x, y, w, 18.0, "Folder clip", 13.0, 400, TEXT)
+    put(x, y + 18.0, w - 172.0, 18.0, a.folder.replace("/", "\\"), 12.0, 400, TEXT_3)
+    if a.p.button(box4(x + w - 164.0, y + 2.0, 78.0, 32.0), 0, "Buka", true) {
+        provide { std.mem.Arena } {
+            if (try std.ffi.CStr.from_str(if a.clips.is_empty() { a.folder.clone() } else { a.path(a.clips[0].name) })) is .Ok(c) { let _ = Shelf.reveal(c) }
+        }
+    }
+    let pick = a.p.button(box4(x + w - 78.0, y + 2.0, 78.0, 32.0), 0, "Ganti", true)
+    y += 52.0
+    let quit = a.p.button(box4(x, y, w, 32.0), 0, "Matikan Blip sepenuhnya", a.running)
+    y += 48.0
+    a.pane.end(mut a.p, b, y + a.pane.at - b.y)
+
+    // The flyout goes away when another window opens, so only the window can ask.
+    if pick && a.flyout {
+        a.flyout = false
+        Ui.mode(WINDOW, WIN_W, WIN_H)
+    } else if pick {
+        let buffer: Vec<u8> = std.Vec.filled(1024, 0u8)
+        let n = Recorder.pick_folder(mut buffer).to_u64()
+        if n > 0 {
+            a.set.folder = std.text.from_utf8_lossy(buffer[0..n])
+            a.folder = clips_folder(a.set)
+            a.changed()
+            a.look()
+        }
+    }
+    if quit {
+        if a.write_at != 0 { a.write() }
+        let _ = Engine.ask(ASK_QUIT)
+        a.closing = true
+    }
+}
+
+/// While the user chooses a key every key is a candidate.
+priv fn App.choose_key(mut a: App) needs { Engine } {
+    if a.choosing == .None { return }
+    let vk = a.p.now.vk
+    // Ctrl, Shift, Alt and the Windows key alone are not enough.
+    if vk == 0 || (vk >= 16 && vk <= 18) || vk == 91 || vk == 92 || (vk >= 160 && vk <= 165) || vk < 8 { return }
+    let which = a.choosing
+    a.choosing = .None
+    a.p.used = true
+    a.p.now.key = 0
+    a.p.now.character = 0
+    let mods = a.p.now.mods & 7
+    if vk == 27 {} else if which == .Save {
+        a.set.key = vk
+        a.set.key_mods = mods
+        a.changed()
+    } else if (mods & 5) == 0 && !(vk >= 112 && vk <= 135) {
+        // Or the letter could not be typed anywhere any more.
+        a.say("Pakai bareng Ctrl atau Alt, atau pilih F1 sampai F12.")
+    } else {
+        a.set.open_key = vk
+        a.set.open_mods = mods
+        a.changed()
+    }
+    let _ = Engine.ask(ASK_KEYS_ON)
+}
+
+// ---- The loop ----------------------------------------------------------------------------------------------
+
+priv fn App.refresh(mut a: App) needs { Ui, Shelf, Recorder, Engine, std.sys.Fs, std.sys.Clock } {
+    let s = no_status()
+    a.running = Recorder.status(mut s) != 0
+    a.status = s
+    let now = a.p.now.time_ms
+    if a.running && s.on != 0 { a.starting = 0 }
+    if a.starting != 0 && now > a.starting + 15000 { a.starting = 0 }
+    // A new clip: the recorder counts them from 0 again after it was started again.
+    if s.saved != a.saw_saved {
+        if s.saved > a.saw_saved { a.say("Clip tersimpan."); a.look() }
+        a.saw_saved = s.saved
+    }
+    if s.failed != a.saw_failed {
+        if s.failed > a.saw_failed { a.say("Clip gagal disimpan.") }
+        a.saw_failed = s.failed
+    }
+    // Files that came or went without Blip.
+    if now > a.looked_at + 10000 && a.p.now.active != 0 { a.look() }
+    if a.write_at != 0 && now >= a.write_at && a.p.now.down == 0 { a.write() }
+    a.follow_job()
+}
+
+pub fn show_app(role: Role, set: Settings) -> u8 needs { Ui, Shelf, Recorder, Engine, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let flyout = role == .Flyout
+    if Ui.post(if flyout { 1 } else { 2 }) != 0 { return 0 }
+    let opened = if flyout { Ui.open(FLYOUT, FLY_W, FLY_H) } else { Ui.open(WINDOW, WIN_W, WIN_H) }
+    if opened == 0 { return 1 }
+    let today = std.time.local(std.sys.Clock.wall()) catch { _ => std.time.DateTime { date: std.time.Date { year: 2000, month: 1, day: 1 }, time: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 } } }
+    let a = App {
+        p: new_pen(), set: set.clone(), status: no_status(), running: false, starting: 0, clips: [], today: today.date, folder: clips_folder(set),
+        data: data_folder(), temp: "${std.sys.Env.var("TEMP") ?? "."}/Blip", voices: "", flyout: flyout, page: .Clips, filter: "", search: "", open: "",
+        from: 0, to: 0, volume: 1.0, grab: .Head, list: new_scroll(), gallery: new_scroll(), pane: new_scroll(), take: 0, toast: "", toast_until: 0,
+        write_at: 0, choosing: .None, phrase: "", writing_phrase: false, job: .None, percent: 0, autostart: Recorder.autostart(2) != 0,
+        saw_saved: 0, saw_failed: 0, looked_at: 0, closing: false,
+    }
+    let s = no_status()
+    let _ = Recorder.status(mut s)
+    a.saw_saved = s.saved
+    a.saw_failed = s.failed
+    a.look()
+    while !a.closing && Ui.begin(mut a.p.now) != 0 {
+        a.p.start()
+        if a.p.now.message != 0 {
+            let fly = a.p.now.message == 1
+            if fly != a.flyout {
+                if !a.open.is_empty() { a.leave() }
+                a.flyout = fly
+                a.turn(.Clips)
+                if fly { Ui.mode(FLYOUT, FLY_W, FLY_H) } else { Ui.mode(WINDOW, WIN_W, WIN_H) }
+                a.p.again = true
+            }
+        }
+        a.refresh()
+        a.choose_key()
+        if a.flyout {
+            a.flyout_draw()
+            if a.p.took(KEY_ESC) { if a.page != .Clips { a.turn(.Clips); a.p.again = true } else { a.closing = true } }
+        } else { a.window_draw() }
+        a.toast_draw()
+        if a.p.again { Ui.wake(1) }
+        if a.write_at != 0 { Ui.wake(200) }
+        Ui.wake(if a.running && a.set.replay { 500 } else { 1000 })
+        Ui.end()
+    }
+    if a.choosing != .None { let _ = Engine.ask(ASK_KEYS_ON) }
+    if a.write_at != 0 { a.write() }
+    Ui.video_close()
+    if a.flyout { Recorder.flyout_closed() }
+    Ui.close()
+    a.finish()
+    0
+}
+
+priv fn App.when_text(a: App, i: u64) -> str {
+    let day = day_name(a.clips[i].day, a.today)
+    if a.clips[i].time.is_empty() { day } else { "$day, ${a.clips[i].time}" }
+}

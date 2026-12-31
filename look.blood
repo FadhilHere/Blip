@@ -1,0 +1,433 @@
+/// Drawing and controls for the app's window, over `native/ui.h`.
+/// Every frame the whole window is drawn again, and a control answers in the same call that draws it.
+namespace blip
+
+@repr(C) @derive(Copy)
+pub struct Input {
+    width: f32,
+    height: f32,
+    x: f32,
+    y: f32,
+    wheel: f32,
+    down: u32,
+    pressed: u32,
+    released: u32,
+    double_click: u32,
+    right_pressed: u32,
+    key: u32,
+    vk: u32,
+    mods: u32,
+    character: u32,
+    active: u32,
+    maximized: u32,
+    message: u32,
+    time_ms: u64,
+}
+
+@repr(C) @derive(Copy)
+pub struct Video {
+    ready: u32,
+    playing: u32,
+    ended: u32,
+    failed: u32,
+    position_ms: u32,
+    duration_ms: u32,
+    width: f32,
+    height: f32,
+}
+
+extern service Ui {
+    fn open(mode: u32, width: f32, height: f32) -> i32 = "bu_open"
+    fn begin(mut out: Input) -> i32 = "bu_begin"
+    fn end() = "bu_end"
+    fn close() = "bu_close"
+    fn wake(ms: u32) = "bu_wake"
+    fn mode(mode: u32, width: f32, height: f32) = "bu_mode"
+    fn title(x: f32, y: f32, w: f32, h: f32) = "bu_title"
+    fn hole(x: f32, y: f32, w: f32, h: f32) = "bu_hole"
+    fn minimize() = "bu_minimize"
+    fn maximize() = "bu_maximize"
+    fn cursor(cursor: u32) = "bu_cursor"
+    fn post(message: u32) -> i32 = "bu_post"
+    fn rect(x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) = "bu_rect"
+    fn gradient(x: f32, y: f32, w: f32, h: f32, radius: f32, top: u32, bottom: u32) = "bu_gradient"
+    fn border(x: f32, y: f32, w: f32, h: f32, radius: f32, thick: f32, color: u32) = "bu_border"
+    fn line(x1: f32, y1: f32, x2: f32, y2: f32, thick: f32, color: u32) = "bu_line"
+    fn circle(x: f32, y: f32, radius: f32, color: u32) = "bu_circle"
+    fn logo(x: f32, y: f32, size: f32, color: u32) = "bu_logo"
+    fn text(x: f32, y: f32, w: f32, h: f32, text: [u8], size: f32, weight: u32, color: u32, flags: u32) -> f32 = "bu_text"
+    fn text_width(text: [u8], size: f32, weight: u32) -> f32 = "bu_text_width"
+    fn text_height(text: [u8], size: f32, weight: u32, width: f32) -> f32 = "bu_text_height"
+    fn icon(glyph: u32, x: f32, y: f32, size: f32, color: u32) = "bu_icon"
+    fn push_clip(x: f32, y: f32, w: f32, h: f32, radius: f32) = "bu_push_clip"
+    fn pop_clip() = "bu_pop_clip"
+    fn push_opacity(opacity: f32) = "bu_push_opacity"
+    fn pop_opacity() = "bu_pop_opacity"
+    fn thumb(path: [u8], at_ms: u32, x: f32, y: f32, w: f32, h: f32, radius: f32) -> i32 = "bu_thumb"
+    fn forget(path: [u8]) = "bu_forget"
+    fn video_open(path: [u8]) -> i32 = "bu_video_open"
+    fn video_close() = "bu_video_close"
+    fn video_play(play: u32) = "bu_video_play"
+    fn video_seek(ms: u32) = "bu_video_seek"
+    fn video_volume(volume: f32) = "bu_video_volume"
+    fn video_state(mut out: Video) = "bu_video_state"
+    fn video_draw(x: f32, y: f32, w: f32, h: f32, radius: f32) = "bu_video_draw"
+}
+
+pub const FLYOUT: u32 = 0
+pub const WINDOW: u32 = 1
+
+pub const KEY_ESC: u32 = 1
+pub const KEY_ENTER: u32 = 2
+pub const KEY_TAB: u32 = 3
+pub const KEY_LEFT: u32 = 4
+pub const KEY_RIGHT: u32 = 5
+pub const KEY_DELETE: u32 = 12
+pub const KEY_BACKSPACE: u32 = 13
+pub const KEY_SPACE: u32 = 14
+pub const KEY_BACK: u32 = 15
+
+pub const CENTER: u32 = 1
+pub const RIGHT: u32 = 2
+pub const WRAP: u32 = 4
+
+pub const HAND: u32 = 1
+pub const TEXT_CURSOR: u32 = 2
+pub const SIZE_WE: u32 = 3
+
+// The colors of the mockup in design/mockup-final.html.
+pub const BACK: u32 = 0xFF171616
+pub const SURFACE: u32 = 0xFF1E1D1D
+pub const BAR: u32 = 0xFF1A1919
+pub const LAYER: u32 = 0xFF272626
+pub const CONTROL: u32 = 0xFF302F2F
+pub const CONTROL_HOT: u32 = 0xFF393838
+pub const CONTROL_DOWN: u32 = 0xFF2A2929
+pub const LINE: u32 = 0xFF383636
+pub const LINE_2: u32 = 0xFF474545
+pub const TEXT: u32 = 0xFFF4F3F3
+pub const TEXT_2: u32 = 0xFFC2BFBF
+pub const TEXT_3: u32 = 0xFF9D9999
+pub const FAINT: u32 = 0xFF7F7B7B
+pub const RED: u32 = 0xFFE5484D
+pub const RED_FILL: u32 = 0xFFCB3238
+pub const RED_HOT: u32 = 0xFFD63D43
+pub const RED_DOWN: u32 = 0xFFB72B31
+pub const WHITE: u32 = 0xFFFFFFFF
+pub const PALE: u32 = 0xFFF1EFEF
+
+// Segoe Fluent Icons.
+pub const I_PLAY: u32 = 0xE768
+pub const I_PAUSE: u32 = 0xE769
+pub const I_VOLUME: u32 = 0xE767
+pub const I_MUTE: u32 = 0xE74F
+pub const I_MIC: u32 = 0xE720
+pub const I_KEYBOARD: u32 = 0xE765
+pub const I_SETTINGS: u32 = 0xE713
+pub const I_SEARCH: u32 = 0xE721
+pub const I_BACK: u32 = 0xE72B
+pub const I_LEFT: u32 = 0xE76B
+pub const I_RIGHT: u32 = 0xE76C
+pub const I_COPY: u32 = 0xE8C8
+pub const I_DELETE: u32 = 0xE74D
+pub const I_CUT: u32 = 0xE8C6
+pub const I_CLOSE: u32 = 0xE8BB
+pub const I_MINIMIZE: u32 = 0xE921
+pub const I_MAXIMIZE: u32 = 0xE922
+pub const I_RESTORE: u32 = 0xE923
+pub const I_VIDEO: u32 = 0xE714
+pub const I_FOLDER: u32 = 0xE8B7
+
+@derive(Copy)
+pub struct Box4 { x: f32, y: f32, w: f32, h: f32 }
+
+pub fn box4(x: f32, y: f32, w: f32, h: f32) -> Box4 { Box4 { x: x, y: y, w: w, h: h } }
+
+pub fn Box4.has(b: Box4, x: f32, y: f32) -> bool { x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h }
+
+/// What the controls need to know of this frame and the one before.
+@derive(Copy)
+pub struct Pen {
+    now: Input,
+    /// Where the button went down.
+    down_x: f32,
+    down_y: f32,
+    /// Only what is inside can be clicked.
+    clip: Box4,
+    /// The control with the keyboard, counted from 1. 0 is none.
+    focus: u32,
+    counted: u32,
+    /// The text field being written in, by its own number: controls before it can come and go while the user types.
+    typing: u32,
+    typing_at: u32,
+    /// Something changed after it was drawn.
+    again: bool,
+    /// The click or key was meant for a control already.
+    used: bool,
+    /// Where the control with the keyboard is, to scroll there.
+    focus_at: f32,
+    focus_moved: bool,
+}
+
+const NOWHERE: Box4 = Box4 { x: -9999.0, y: -9999.0, w: 0.0, h: 0.0 }
+const EVERYWHERE: Box4 = Box4 { x: -9999.0, y: -9999.0, w: 99999.0, h: 99999.0 }
+
+pub fn new_pen() -> Pen {
+    let now = Input { width: 0.0, height: 0.0, x: -1.0, y: -1.0, wheel: 0.0, down: 0, pressed: 0, released: 0, double_click: 0, right_pressed: 0, key: 0, vk: 0, mods: 0, character: 0, active: 0, maximized: 0, message: 0, time_ms: 0 }
+    Pen { now: now, down_x: -1.0, down_y: -1.0, clip: EVERYWHERE, focus: 0, counted: 0, typing: 0, typing_at: 0, again: false, used: false, focus_at: 0.0, focus_moved: false }
+}
+
+/// Called right after a frame began.
+pub fn Pen.start(mut p: Pen) {
+    if p.now.pressed != 0 {
+        p.down_x = p.now.x
+        p.down_y = p.now.y
+        p.focus = 0
+        p.typing = 0
+    }
+    p.focus_moved = false
+    if p.now.key == KEY_TAB {
+        if p.typing != 0 { p.focus = p.typing_at }
+        p.typing = 0
+        let back = (p.now.mods & 2) != 0
+        // One too many or few goes around.
+        let n = p.counted
+        p.focus = if back { if p.focus <= 1 { n } else { p.focus - 1 } } else if p.focus >= n { 1 } else { p.focus + 1 }
+        p.focus_moved = true
+    }
+    p.counted = 0
+    p.used = false
+    p.clip = EVERYWHERE
+    p.again = p.now.pressed != 0 || p.now.released != 0 || p.now.key != 0 || p.now.character != 0
+}
+
+pub fn Pen.hot(p: Pen, b: Box4) -> bool {
+    p.clip.has(p.now.x, p.now.y) && b.has(p.now.x, p.now.y) && (p.now.down == 0 || b.has(p.down_x, p.down_y))
+}
+
+/// The button is held and went down in here.
+pub fn Pen.held(p: Pen, b: Box4) -> bool { p.now.down != 0 && b.has(p.down_x, p.down_y) && p.clip.has(p.down_x, p.down_y) }
+
+/// Clicked, without a place in the Tab order.
+pub fn Pen.tapped(mut p: Pen, b: Box4) -> bool {
+    let yes = !p.used && p.now.released != 0 && b.has(p.down_x, p.down_y) && p.clip.has(p.down_x, p.down_y) && b.has(p.now.x, p.now.y)
+    if yes { p.used = true }
+    yes
+}
+
+/// The key, once, if nobody else took it.
+pub fn Pen.took(mut p: Pen, key: u32) -> bool {
+    let yes = !p.used && p.now.key == key
+    if yes { p.used = true }
+    yes
+}
+
+/// Clicked or chosen with the keyboard. Draws the ring around what has the keyboard.
+pub fn Pen.click(mut p: Pen, b: Box4, radius: f32) -> bool needs { Ui } {
+    p.counted += 1
+    if p.hot(b) { Ui.cursor(HAND) }
+    let keyed = false
+    if p.focus == p.counted {
+        Ui.border(b.x - 2.0, b.y - 2.0, b.w + 4.0, b.h + 4.0, radius + 2.0, 2.0, WHITE)
+        p.focus_at = b.y
+        keyed = p.took(KEY_ENTER) || p.took(KEY_SPACE)
+    }
+    let yes = p.tapped(b) || keyed
+    if yes { p.again = true }
+    yes
+}
+
+pub fn put(x: f32, y: f32, w: f32, h: f32, text: str, size: f32, weight: u32, color: u32) needs { Ui } {
+    let _ = Ui.text(x, y, w, h, text, size, weight, color, 0)
+}
+
+pub fn put_right(x: f32, y: f32, w: f32, h: f32, text: str, size: f32, weight: u32, color: u32) needs { Ui } {
+    let _ = Ui.text(x, y, w, h, text, size, weight, color, RIGHT)
+}
+
+pub fn put_center(x: f32, y: f32, w: f32, h: f32, text: str, size: f32, weight: u32, color: u32) needs { Ui } {
+    let _ = Ui.text(x, y, w, h, text, size, weight, color, CENTER)
+}
+
+/// Text over several lines. Returns its height.
+pub fn put_lines(x: f32, y: f32, w: f32, text: str, size: f32, color: u32) -> f32 needs { Ui } {
+    let h = Ui.text_height(text, size, 400, w)
+    let _ = Ui.text(x, y, w, h, text, size, 400, color, WRAP)
+    h
+}
+
+/// A button. `glyph` 0 has no icon.
+pub fn Pen.button(mut p: Pen, b: Box4, glyph: u32, text: str, on: bool) -> bool needs { Ui } {
+    let hot = on && p.hot(b)
+    let fill = if !on { 0xFF262525u32 } else if p.held(b) { CONTROL_DOWN } else if hot { CONTROL_HOT } else { CONTROL }
+    let color = if on { TEXT } else { FAINT }
+    Ui.rect(b.x, b.y, b.w, b.h, 4.0, fill)
+    Ui.border(b.x, b.y, b.w, b.h, 4.0, 1.0, if on { LINE_2 } else { 0xFF343232 })
+    let gap = if text.is_empty() || glyph == 0 { 0.0f32 } else { 8.0 }
+    let icon = if glyph == 0 { 0.0f32 } else { 16.0 }
+    let wide = Ui.text_width(text, 13.0, 400)
+    let x = b.x + (b.w - wide - gap - icon) / 2.0
+    if glyph != 0 { Ui.icon(glyph, x, b.y + (b.h - 16.0) / 2.0, 16.0, color) }
+    put(x + icon + gap, b.y, wide + 2.0, b.h, text, 13.0, 400, color)
+    on && p.click(b, 4.0)
+}
+
+/// Only an icon, without a border until the mouse is there.
+pub fn Pen.icon_button(mut p: Pen, b: Box4, glyph: u32, on: bool) -> bool needs { Ui } {
+    let hot = on && p.hot(b)
+    if hot { Ui.rect(b.x, b.y, b.w, b.h, 4.0, 0xFF3D3B3B) }
+    Ui.icon(glyph, b.x + (b.w - 16.0) / 2.0, b.y + (b.h - 16.0) / 2.0, 16.0, if !on { 0xFF5E5A5A } else if hot { WHITE } else { TEXT_2 })
+    on && p.click(b, 4.0)
+}
+
+/// The red one, for the one thing that matters most here.
+pub fn Pen.main_button(mut p: Pen, b: Box4, on: bool) -> bool needs { Ui } {
+    let fill = if !on { 0xFF2C2B2Bu32 } else if p.held(b) { RED_DOWN } else if p.hot(b) { RED_HOT } else { RED_FILL }
+    Ui.rect(b.x, b.y, b.w, b.h, 4.0, fill)
+    Ui.border(b.x, b.y, b.w, b.h, 4.0, 1.0, if on { 0xFFDA5257 } else { 0xFF373535 })
+    on && p.click(b, 4.0)
+}
+
+pub fn Pen.toggle(mut p: Pen, x: f32, y: f32, on: bool) -> bool needs { Ui } {
+    let b = box4(x, y, 40.0, 20.0)
+    let hot = p.hot(b)
+    if on {
+        Ui.rect(x, y, 40.0, 20.0, 10.0, if hot { RED_HOT } else { RED_FILL })
+        Ui.circle(x + 30.0, y + 10.0, if hot { 7.0 } else { 6.0 }, WHITE)
+    } else {
+        Ui.rect(x, y, 40.0, 20.0, 10.0, if hot { 0xFF343232 } else { 0xFF262525 })
+        Ui.border(x, y, 40.0, 20.0, 10.0, 1.0, TEXT_3)
+        Ui.circle(x + 10.0, y + 10.0, if hot { 7.0 } else { 6.0 }, 0xFFCFCCCC)
+    }
+    p.click(b, 10.0)
+}
+
+/// Choices side by side. Returns the one just chosen, or -1.
+pub fn Pen.choice(mut p: Pen, b: Box4, names: Vec<str>, chosen: i64) -> i64 needs { Ui } {
+    Ui.rect(b.x, b.y, b.w, b.h, 5.0, LAYER)
+    Ui.border(b.x, b.y, b.w, b.h, 5.0, 1.0, LINE_2)
+    let result = -1i64
+    let n = names.len()
+    let each = (b.w - 6.0) / n.to_f32()
+    let i = 0u64
+    while i < n {
+        let c = box4(b.x + 3.0 + each * i.to_f32(), b.y + 3.0, each, b.h - 6.0)
+        let mine = i.to_i64() == chosen
+        if mine { Ui.rect(c.x, c.y, c.w, c.h, 3.0, 0xFF454343) } else if p.hot(c) { Ui.rect(c.x, c.y, c.w, c.h, 3.0, CONTROL) }
+        put_center(c.x, c.y, c.w, c.h, names[i], 13.0, if mine { 600 } else { 400 }, if mine { WHITE } else { TEXT_2 })
+        if p.click(c, 3.0) && !mine { result = i.to_i64() }
+        i += 1
+    }
+    result
+}
+
+/// `at` is from 0 to 1. Returns where it is now.
+pub fn Pen.slider(mut p: Pen, x: f32, y: f32, w: f32, at: f32) -> f32 needs { Ui } {
+    let b = box4(x - 8.0, y, w + 16.0, 24.0)
+    let now = at
+    if p.held(b) {
+        now = std.f32.clamp((p.now.x - x) / w, 0.0, 1.0)
+        p.again = true
+    }
+    p.counted += 1
+    if p.focus == p.counted {
+        Ui.border(b.x, b.y, b.w, b.h, 4.0, 2.0, WHITE)
+        p.focus_at = y
+        if p.took(KEY_LEFT) { now = std.f32.max(0.0, at - 0.05) }
+        if p.took(KEY_RIGHT) { now = std.f32.min(1.0, at + 0.05) }
+    }
+    if p.hot(b) { Ui.cursor(HAND) }
+    let middle = y + 12.0
+    Ui.rect(x, middle - 2.0, w, 4.0, 2.0, 0xFF5A5757)
+    Ui.rect(x, middle - 2.0, w * now, 4.0, 2.0, PALE)
+    Ui.circle(x + w * now, middle, 9.0, 0xFF454343)
+    Ui.circle(x + w * now, middle, if p.held(b) { 4.5 } else if p.hot(b) { 6.5 } else { 5.5 }, PALE)
+    now
+}
+
+/// One line of text the user can write in. Says whether it has the keyboard.
+pub fn Pen.field(mut p: Pen, id: u32, b: Box4, mut text: str, hint: str, longest: u64, left: f32) -> bool needs { Ui } {
+    p.counted += 1
+    let mine = p.counted
+    if p.hot(b) { Ui.cursor(TEXT_CURSOR) }
+    if (p.now.pressed != 0 && p.hot(b)) || (p.focus_moved && p.focus == mine) { p.typing = id }
+    let writing = p.typing == id
+    if writing {
+        p.typing_at = mine
+        p.focus = 0
+        p.focus_at = b.y
+        if p.took(KEY_BACKSPACE) && !text.is_empty() {
+            let end = text.len() - 1
+            // A character can be several bytes.
+            while end > 0 && (text.byte(end) & 0xC0) == 0x80 { end -= 1 }
+            text = text[0..end].clone()
+        }
+        let c = p.now.character
+        if c >= 32 && c != 127 && text.len() < longest {
+            if std.text.Char.check(c) is .Some(ch) { std.text.push_char(mut text, ch) }
+        }
+        if p.now.key == KEY_SPACE { p.used = true }
+    }
+    Ui.rect(b.x, b.y, b.w, b.h, 4.0, if writing { 0xFF1A1919 } else { 0xFF2A2929 })
+    Ui.border(b.x, b.y, b.w, b.h, 4.0, 1.0, LINE_2)
+    Ui.rect(b.x + 1.0, b.y + b.h - (if writing { 2.0 } else { 1.0 }), b.w - 2.0, if writing { 2.0 } else { 1.0 }, 1.0, if writing { RED } else { TEXT_3 })
+    let room = b.w - left - 10.0
+    if text.is_empty() {
+        put(b.x + left, b.y, room, b.h, hint, 13.0, 400, TEXT_3)
+    } else {
+        put(b.x + left, b.y, room, b.h, text, 13.0, 400, TEXT)
+    }
+    if writing {
+        let at = b.x + left + std.f32.min(Ui.text_width(text, 13.0, 400), room) + 1.0
+        if p.now.time_ms / 500 % 2 == 0 { Ui.rect(at, b.y + 8.0, 1.0, b.h - 16.0, 0.0, WHITE) }
+        Ui.wake(500)
+    }
+    writing
+}
+
+/// A part that can be longer than its place.
+@derive(Copy)
+pub struct Scroll { at: f32, goal: f32, long: f32, grabbed: f32 }
+
+pub fn new_scroll() -> Scroll { Scroll { at: 0.0, goal: 0.0, long: 0.0, grabbed: -1.0 } }
+
+/// Draw everything `at` higher after this, and say with `end` how long it was.
+pub fn Scroll.begin(mut s: Scroll, mut p: Pen, b: Box4) needs { Ui } {
+    let most = std.f32.max(0.0, s.long - b.h)
+    if b.has(p.now.x, p.now.y) && p.clip.has(p.now.x, p.now.y) { s.goal = s.goal - p.now.wheel * 32.0 }
+    if p.focus_moved && b.w > 0.0 && p.focus > 0 { p.again = true }
+    let bar = box4(b.x + b.w - 12.0, b.y, 12.0, b.h)
+    if most > 0.0 && p.held(bar) {
+        let thumb = std.f32.max(32.0, b.h * b.h / s.long)
+        if s.grabbed < 0.0 { s.grabbed = p.down_y - (b.y + (b.h - thumb) * s.at / most) }
+        s.goal = (p.now.y - b.y - s.grabbed) / (b.h - thumb) * most
+        s.at = std.f32.clamp(s.goal, 0.0, most)
+    } else { s.grabbed = -1.0 }
+    s.goal = std.f32.clamp(s.goal, 0.0, most)
+    let way = s.goal - s.at
+    if way > 0.5 || way < -0.5 {
+        s.at = s.at + way * 0.3
+        Ui.wake(1)
+    } else { s.at = s.goal }
+    Ui.push_clip(b.x, b.y, b.w, b.h, 0.0)
+    p.clip = b
+}
+
+pub fn Scroll.end(mut s: Scroll, mut p: Pen, b: Box4, long: f32) needs { Ui } {
+    s.long = long
+    let most = std.f32.max(0.0, long - b.h)
+    if s.at > most { s.at = most; p.again = true }
+    if most > 0.0 {
+        let thumb = std.f32.max(32.0, b.h * b.h / long)
+        let wide = if p.hot(box4(b.x + b.w - 12.0, b.y, 12.0, b.h)) || s.grabbed >= 0.0 { 6.0f32 } else { 2.0 }
+        Ui.rect(b.x + b.w - wide - 3.0, b.y + (b.h - thumb) * s.at / most, wide, thumb, wide / 2.0, 0xFF6B6767)
+    }
+    // Tab went to something outside.
+    if p.focus > 0 && p.now.key == KEY_TAB && p.focus_at != 0.0 {
+        if p.focus_at < b.y + 8.0 { s.goal = std.f32.max(0.0, s.at + p.focus_at - b.y - 40.0); p.again = true }
+        if p.focus_at > b.y + b.h - 48.0 { s.goal = std.f32.min(most, s.at + p.focus_at - b.y - b.h + 90.0); p.again = true }
+    }
+    p.focus_at = 0.0
+    Ui.pop_clip()
+    p.clip = EVERYWHERE
+}

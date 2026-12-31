@@ -1,0 +1,184 @@
+/// The clips in the folder, as the app shows them.
+namespace blip
+
+@repr(C) @derive(Copy)
+pub struct Facts {
+    bytes: u64,
+    made_ms: i64,
+    duration_ms: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    shape_wide: u32,
+    shape_high: u32,
+    codec: u32,
+}
+
+/// What can be done with finished clips, in `native/clips.c`.
+extern service Shelf {
+    fn facts(path: std.ffi.CStr, mut out: Facts) -> i32 = "bc_clip_facts"
+    fn cut(path: std.ffi.CStr, start_ms: u32, end_ms: u32, to: std.ffi.CStr) -> i32 = "bc_cut"
+    fn shrink(path: std.ffi.CStr, start_ms: u32, end_ms: u32, max_bytes: u64, to: std.ffi.CStr) -> i32 = "bc_shrink"
+    fn job(mut percent: u32) -> u32 = "bc_job"
+    fn job_cancel() = "bc_job_cancel"
+    fn copy_file(path: std.ffi.CStr) -> i32 = "bc_copy_file"
+    fn recycle(path: std.ffi.CStr) -> i32 = "bc_recycle"
+    fn reveal(path: std.ffi.CStr) -> i32 = "bc_reveal"
+}
+
+pub struct Clip {
+    /// Of the file.
+    name: str,
+    game: str,
+    /// Like 2026-12-31, or empty for a video that is not from Blip.
+    day: str,
+    /// Like 20.05.
+    time: str,
+    /// Sorts by time.
+    when: str,
+    by_voice: bool,
+    facts: Facts,
+    /// The facts were read. This waits until the clip is on the screen.
+    looked: bool,
+}
+
+pub fn no_facts() -> Facts {
+    Facts { bytes: 0, made_ms: 0, duration_ms: 0, width: 0, height: 0, fps: 0, shape_wide: 1, shape_high: 1, codec: 9 }
+}
+
+pub fn clip_of(name: str, voices: str) -> Clip {
+    let when = when_made(name)
+    let day = if when.len() >= 19 { when[0..10].clone() } else { "" }
+    let time = if when.len() >= 19 { "${when[11..13]}.${when[14..16]}" } else { "" }
+    let game = if when.is_empty() { name[0..name.len() - 4].clone() } else { name[0..name.len() - 4 - when.len()].trim() }
+    // Older versions called every clip this.
+    if game.is_empty() || game == "Clip" { game = "Desktop" }
+    // A cut one keeps the time of the whole one.
+    let whole = if when.len() >= 19 { name[0..name.len() - 4 - when.len() + 19].clone() } else { "" }
+    let by_voice = !whole.is_empty() && voices.contains(whole)
+    Clip { name: name.clone(), game: game, day: day, time: time, when: when, by_voice: by_voice, facts: no_facts(), looked: false }
+}
+
+/// All clips, the newest first.
+pub fn find_clips(folder: str, voices: str) -> Vec<Clip> needs { std.sys.Fs } {
+    let clips: Vec<Clip> = []
+    let entries = std.sys.Fs.list(folder) catch { _ => return clips }
+    for e in entries {
+        if is_clip(e.name) { clips.push(clip_of(e.name, voices)) }
+    }
+    clips.sort_by { a, b => b.when.cmp(a.when) }
+    clips
+}
+
+/// 0:07, 1:00 or 1:02:03.
+pub fn clock(ms: u32) -> str {
+    let s = ms / 1000
+    let out = if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}" } else { "${s / 60}" }
+    out.push(":${two(s % 60)}")
+    out
+}
+
+pub fn two(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// 90 is 1 mnt 30 dtk.
+pub fn length_name(s: u32) -> str {
+    if s < 60 { "$s dtk" } else if s % 60 == 0 { "${s / 60} mnt" } else { "${s / 60} mnt ${s % 60} dtk" }
+}
+
+pub fn size_name(bytes: u64) -> str {
+    let tenth = bytes * 10 / 1048576
+    if tenth >= 10240 { "${tenth / 10240},${tenth % 10240 / 1024} GB" } else if tenth >= 100 { "${tenth / 10} MB" } else { "${tenth / 10},${tenth % 10} MB" }
+}
+
+pub fn quality_name(f: Facts) -> str {
+    // Encoders round 1080 up to 1088.
+    let h = if f.height == 1088 { 1080 } else if f.height == 736 { 720 } else { f.height }
+    "${h}p, ${f.fps} FPS"
+}
+
+pub fn codec_name(codec: u32) -> str { match codec { 0 => "H.264", 1 => "HEVC", 2 => "AV1", _ => "Lainnya" } }
+
+pub fn key_name(key: u32, mods: u32) -> str {
+    let out = ""
+    if (mods & 1) != 0 { out.push("Ctrl+") }
+    if (mods & 2) != 0 { out.push("Shift+") }
+    if (mods & 4) != 0 { out.push("Alt+") }
+    let name = if key >= 112 && key <= 135 { "F${key - 111}" } else if key >= 96 && key <= 105 { "Num ${key - 96}" } else if (key >= 48 && key <= 57) || (key >= 65 && key <= 90) {
+        let s = ""
+        s.push_byte(key.to_u8())
+        s
+    } else {
+        match key {
+            0 => "Tidak ada", 8 => "Backspace", 9 => "Tab", 13 => "Enter", 19 => "Pause", 20 => "Caps Lock", 32 => "Spasi", 33 => "Page Up", 34 => "Page Down",
+            35 => "End", 36 => "Home", 37 => "Kiri", 38 => "Atas", 39 => "Kanan", 40 => "Bawah", 44 => "Print Screen", 45 => "Insert", 46 => "Delete",
+            106 => "Num *", 107 => "Num +", 109 => "Num -", 110 => "Num .", 111 => "Num /", 145 => "Scroll Lock", 186 => ";", 187 => "=", 188 => ",",
+            189 => "-", 190 => ".", 191 => "/", 192 => "`", 219 => "[", 220 => "\\", 221 => "]", 222 => "'", _ => "Tombol $key",
+        }
+    }
+    out.push(name)
+    out
+}
+
+pub fn day_text(d: std.time.Date) -> str {
+    let m: u32 = d.month.to_u32()
+    let n: u32 = d.day.to_u32()
+    "${d.year}-${two(m)}-${two(n)}"
+}
+
+/// "Hari ini", "Kemarin" or "Selasa, 29 Desember".
+pub fn day_name(day: str, today: std.time.Date) -> str {
+    if day.len() < 10 { return "Lainnya" }
+    if day == day_text(today) { return "Hari ini" }
+    if day == day_text(std.time.add_days(today, -1)) { return "Kemarin" }
+    let year = std.num.parse_u64(day[0..4]) ?? 0
+    let month = std.num.parse_u64(day[5..7]) ?? 0
+    let number = std.num.parse_u64(day[8..10]) ?? 0
+    let month_name = match month {
+        1 => "Januari", 2 => "Februari", 3 => "Maret", 4 => "April", 5 => "Mei", 6 => "Juni", 7 => "Juli",
+        8 => "Agustus", 9 => "September", 10 => "Oktober", 11 => "November", 12 => "Desember", _ => return day.clone(),
+    }
+    let .Some(m) = std.time.Month.check(month.to_u8()) else { return day.clone() }
+    let .Some(d) = std.time.Day.check(number.to_u8()) else { return day.clone() }
+    let date = std.time.date(year.to_i32(), m, d) catch { std.Malformed { .. } => return day.clone() }
+    let week = match std.time.weekday(date) { .Mon => "Senin", .Tue => "Selasa", .Wed => "Rabu", .Thu => "Kamis", .Fri => "Jumat", .Sat => "Sabtu", .Sun => "Minggu" }
+    if date.year == today.year { "$week, $number $month_name" } else { "$number $month_name $year" }
+}
+
+/// A name for the cut one that does not exist yet.
+pub fn cut_name(folder: str, name: str) -> str needs { std.sys.Fs } {
+    let base = name[0..name.len() - 4].clone()
+    let at = base.find(" potong") catch { std.NotFound => base.len() }
+    let n = 1u64
+    loop {
+        let new = if n == 1 { "${base[0..at]} potong.mp4" } else { "${base[0..at]} potong $n.mp4" }
+        let there = std.sys.Fs.exists("$folder/$new") catch { _ => false }
+        if !there { break new }
+        n += 1
+    }
+}
+
+test "a clip's name tells what it is" {
+    let c = clip_of("Tom Clancy 2 2026-12-31 20-05-09.mp4", "VALORANT 2026-12-30 11-00-00.mp4\nTom Clancy 2 2026-12-31 20-05-09.mp4\n")
+    assert c.game == "Tom Clancy 2" && c.day == "2026-12-31" && c.time == "20.05" && c.by_voice
+    let cut = clip_of("Tom Clancy 2 2026-12-31 20-05-09 potong.mp4", "Tom Clancy 2 2026-12-31 20-05-09.mp4\n")
+    assert cut.game == "Tom Clancy 2" && cut.by_voice
+    let other = clip_of("holiday.mp4", "")
+    assert other.game == "holiday" && other.day == "" && !other.by_voice
+    assert clip_of("Clip 2026-12-31 20-05-09.mp4", "").game == "Desktop"
+}
+
+test "numbers for people" {
+    assert clock(7000) == "0:07" && clock(60_000) == "1:00" && clock(3_723_000) == "1:02:03"
+    assert length_name(30) == "30 dtk" && length_name(90) == "1 mnt 30 dtk" && length_name(120) == "2 mnt"
+    assert size_name(120 * 1048576) == "120 MB" && size_name(1572864) == "1,5 MB" && size_name(1610612736) == "1,5 GB"
+    assert key_name(121, 0) == "F10" && key_name(83, 5) == "Ctrl+Alt+S"
+}
+
+test "days have names" {
+    let today = std.time.date(2026, 12, 31)?
+    assert day_name("2026-12-31", today) == "Hari ini"
+    assert day_name("2026-12-30", today) == "Kemarin"
+    assert day_name("2026-12-29", today) == "Selasa, 29 Desember"
+    assert day_name("2025-01-05", today) == "5 Januari 2025"
+    assert day_name("", today) == "Lainnya"
+}

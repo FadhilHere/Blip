@@ -11,6 +11,7 @@ enum {
     BC_EVENT_SAVE_FAILED = 3,
     BC_EVENT_STATS = 4,      // once per stats interval
     BC_EVENT_HEARD = 5,      // someone spoke, see bc_heard
+    BC_EVENT_RELOAD = 6,     // the app changed the settings
 };
 
 enum { BC_H264 = 0, BC_HEVC = 1, BC_AV1 = 2 };
@@ -24,7 +25,7 @@ enum { BC_SOUND_NEVER = 0, BC_SOUND_AUTO = 1, BC_SOUND_ALWAYS = 2 };
 
 typedef struct BcConfig {
     uint32_t fps;
-    uint32_t mbps;           // for H.264; HEVC gets two thirds and AV1 half
+    uint32_t mbps;           // 0 chooses, see bc_auto_mbps
     uint32_t codec;
     uint32_t seconds;        // length of the replay
     uint32_t mic;            // 1 records the default microphone too
@@ -38,6 +39,16 @@ typedef struct BcConfig {
     uint32_t shape_high;
     uint32_t sound;          // BC_SOUND_...
     uint32_t clean_mic;      // takes steady noise out of the microphone in clips
+    uint32_t mic_volume;     // percent, in clips
+    uint32_t pc_volume;
+    uint32_t height;         // of the video, 0 for that of the screen; never larger than the screen
+    uint32_t key;            // virtual key that saves, 0 for none
+    uint32_t key_mods;       // 1 Ctrl, 2 Shift, 4 Alt
+    uint32_t open_key;       // opens the app, the same way
+    uint32_t open_mods;
+    uint32_t replay;         // 0 only shows the tray icon
+    uint32_t tray;           // 0 in tests: no icon, no app
+    uint32_t patient;        // waits for an older recorder to end
 } BcConfig;
 
 typedef struct BcStats {
@@ -55,7 +66,43 @@ typedef struct BcStats {
     uint32_t rebuilds;       // capture rebuilt with the replay kept
 } BcStats;
 
+// What the app may see of the recorder, and ask of it
+typedef struct BcStatus {
+    uint64_t ram;            // private working set in bytes
+    uint64_t ring_bytes;
+    uint32_t on;             // a clip could be saved now
+    uint32_t ring_ms;
+    uint32_t width, height, fps, codec, kbps; // of the video
+    uint32_t saved, failed;  // clips since the start
+    uint32_t heard;          // counts bc_heard_was
+    uint32_t voice;          // listens
+    uint32_t key_taken;      // the save key belongs to another program
+    uint32_t open_taken;     // and the one that opens the app
+    uint32_t unused;
+    float pc_level, mic_level; // loudest of the last moment, 0 to 1
+} BcStatus;
+#define BC_HEARD 6
+enum { BC_ASK_SAVE = 0, BC_ASK_RELOAD = 1, BC_ASK_QUIT = 2, BC_ASK_KEYS_OFF = 3, BC_ASK_KEYS_ON = 4, BC_ASK_WATCH = 5 };
+
+int32_t bc_ask(uint32_t what);          // 0 if no recorder runs
+int32_t bc_ask_save(uint32_t seconds);  // only the last seconds, 0 for the whole replay
+uint32_t bc_wanted(void);               // what bc_ask_save said, for the save event that just came
+#define BC_SECONDS 1200
+void bc_flyout_closed(void);
+int32_t bc_loud(uint8_t *out, size_t size);
+int32_t bc_pick_folder(uint8_t *out, size_t size);
+int32_t bc_status(BcStatus *out);       // the same
+int32_t bc_status_text(uint32_t which, uint32_t *verdict, uint8_t *out, size_t size);
+int32_t bc_autostart(uint32_t set);
+int32_t bc_run(const char *arguments);  // this program again
+void bc_say(const char *text);
+uint32_t bc_auto_mbps(uint32_t width, uint32_t height, uint32_t fps, uint32_t codec);
+
 int32_t bc_start(const BcConfig *config);
+int32_t bc_update(const BcConfig *config); // 0 if this needs a new start
+void bc_phrase(const char *phrase);     // before bc_start: what the voice recognition expects
+int32_t bc_game(uint8_t *out, size_t size); // title of the game being played, or 0
+void bc_heard_was(uint32_t verdict, const char *text);
 int32_t bc_next_event(void);
 int32_t bc_save(const char *path, uint32_t seconds);
 void bc_stats(BcStats *out);
