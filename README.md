@@ -22,6 +22,7 @@ Di sana kamu bisa:
 
 - melihat, memutar, dan mencari semua clip,
 - memotong clip tanpa menurunkan kualitas (clip aslinya tetap ada),
+- **Reframe**: bikin versi TikTok, Reels, Story, Shorts, dan bentuk lainnya,
 - **Copy untuk Discord**: Blip membuat salinan yang muat batas Discord, tinggal Ctrl+V,
 - menghapus clip ke Recycle Bin.
 
@@ -57,6 +58,28 @@ Main di mode Fullscreen biasa? Di sana game menguasai seluruh layar, jadi logo t
 Logo ini hanya terlihat di layar kamu dan **tidak ikut terekam di clip**.
 
 Posisi, ukuran, dan kapan logo serta bunyinya muncul bisa diatur di Setting.
+
+## Reframe untuk TikTok, Story, dan lainnya
+
+Buka clip, lalu klik **Reframe**. Hasilnya jadi file baru di folder clip, dan clip aslinya tidak berubah.
+
+| Template | Bentuk | Ukuran di 1080p |
+| --- | --- | --- |
+| TikTok, Reels, Story IG, Shorts | 9:16 | 1080 x 1920 |
+| Feed IG 4:5 | 4:5 | 1080 x 1350 |
+| Feed IG 3:4 | 3:4 | 1080 x 1440 |
+| Kotak | 1:1 | 1080 x 1080 |
+| YouTube | 16:9 | 1920 x 1080 |
+| Klasik | 4:3 | 1440 x 1080 |
+| Ultrawide | 21:9 | 2520 x 1080 |
+
+Semuanya juga ada di 720p dan 1440p. Tata letaknya bisa dipilih:
+
+- **Penuh**: gambar memenuhi layar, sisanya dipotong.
+- **Latar blur**: seluruh gambar kelihatan, sisa layarnya diisi versi blur.
+- **Dua bagian**: misalnya peta di atas dan gameplay di bawah.
+
+Geser gambarnya di preview untuk memilih bagian yang kelihatan, dan scroll untuk zoom. Area gelap di preview adalah perkiraan bagian yang tertutup tombol aplikasinya, dan tidak ikut ke hasil. Kalau clip dipotong di garis waktu, hanya bagian itu yang disimpan. Videonya di-encode ulang jadi H.264, maksimal 60 FPS.
 
 ## Main di 4:3 stretched
 

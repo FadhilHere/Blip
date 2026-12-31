@@ -3,6 +3,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "frame.h"
 
 typedef struct BcClip {
     uint64_t bytes;
@@ -23,7 +24,9 @@ int32_t bc_cut(const char *path, uint32_t from_ms, uint32_t to_ms, const char *t
 // A copy that fits in max_bytes for Discord: H.264 and AAC, at most 1080p60 and lower where the bitrate would be too low, with
 // square pixels (the shape baked in). Uses the hardware encoder. from/to 0 is the whole clip.
 int32_t bc_shrink(const char *path, uint32_t from_ms, uint32_t to_ms, uint64_t max_bytes, const char *to);
-uint32_t bc_job(uint32_t *percent);       // state of the last bc_cut or bc_shrink; DONE and FAILED are told once
+// A copy in another shape: H.264 and AAC, at most 60 FPS. The same range as above.
+int32_t bc_reframe(const char *path, uint32_t from_ms, uint32_t to_ms, const BcFrame *frame, const char *to);
+uint32_t bc_job(uint32_t *percent);       // state of the last of these three; DONE and FAILED are told once
 void bc_job_cancel(void);
 int32_t bc_copy_file(const char *path);   // puts the file on the clipboard, as Explorer does
 int32_t bc_recycle(const char *path);     // to the recycle bin, never deletes for good

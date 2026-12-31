@@ -2,6 +2,7 @@
 //   cliptest facts <clip>...                     what bc_clip_facts says
 //   cliptest cut <clip> <from ms> <to ms> <new>
 //   cliptest shrink <clip> <from ms> <to ms> <max bytes> <new>
+//   cliptest reframe <clip> <from ms> <to ms> <fill|blur|split> <width> <height> <new>
 //   cliptest cancel <clip> <max bytes, 0 cuts> <new>    stops after 300 ms
 //   cliptest same <clip> <from ms> <cut>         is the cut clip the right part of the clip? Decodes both.
 //   cliptest times <clip>                        first time stamps from Media Foundation
@@ -252,6 +253,17 @@ int wmain(int count, wchar_t **wide) {
         bad = !bc_cut(a[2], atoi(a[3]), atoi(a[4]), a[5]) || wait_job(TRUE) != BC_JOB_DONE || !facts(a[5]);
     } else if (!strcmp(what, "shrink") && count == 7) {
         bad = !bc_shrink(a[2], atoi(a[3]), atoi(a[4]), _strtoui64(a[5], NULL, 10), a[6]) || wait_job(TRUE) != BC_JOB_DONE || !facts(a[6]);
+    } else if (!strcmp(what, "reframe") && count == 9) { // for a 16:9 clip into a tall one
+        float out = (float)atoi(a[6]) / (float)atoi(a[7]), w = out * 9 / 16, high = out * 9 / 16;
+        BcFrame f = {.width = atoi(a[6]), .height = atoi(a[7]), .count = 1, .back = {0.5f - w / 2, 0, w, 1, 0, 0, 1, 1}};
+        f.layers[0] = f.back;
+        if (a[5][0] == 'b') f.blur = 1, f.layers[0] = (BcLayer){0, 0, 1, 1, 0, 0.5f - high / 2, 1, high};
+        if (a[5][0] == 's') {
+            f.count = 2;
+            f.layers[0] = (BcLayer){0.5f - w / 1.2f, 0, w / 0.6f, 1, 0, 0.4f, 1, 0.6f};
+            f.layers[1] = (BcLayer){0, 0, w / 0.4f / 2, 0.5f, 0, 0, 1, 0.4f};
+        }
+        bad = !bc_reframe(a[2], atoi(a[3]), atoi(a[4]), &f, a[8]) || wait_job(TRUE) != BC_JOB_DONE || !facts(a[8]);
     } else if (!strcmp(what, "cancel") && count == 5) {
         uint64_t most = _strtoui64(a[3], NULL, 10);
         bad = most ? !bc_shrink(a[2], 0, 0, most, a[4]) : !bc_cut(a[2], 0, 0, a[4]);

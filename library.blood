@@ -19,6 +19,7 @@ extern service Shelf {
     fn facts(path: std.ffi.CStr, mut out: Facts) -> i32 = "bc_clip_facts"
     fn cut(path: std.ffi.CStr, start_ms: u32, end_ms: u32, to: std.ffi.CStr) -> i32 = "bc_cut"
     fn shrink(path: std.ffi.CStr, start_ms: u32, end_ms: u32, max_bytes: u64, to: std.ffi.CStr) -> i32 = "bc_shrink"
+    fn reframe(path: std.ffi.CStr, start_ms: u32, end_ms: u32, mut frame: Frame, to: std.ffi.CStr) -> i32 = "bc_reframe"
     fn job(mut percent: u32) -> u32 = "bc_job"
     fn job_cancel() = "bc_job_cancel"
     fn copy_file(path: std.ffi.CStr) -> i32 = "bc_copy_file"
@@ -144,13 +145,13 @@ pub fn day_name(day: str, today: std.time.Date) -> str {
     if date.year == today.year { "$week, $number $month_name" } else { "$number $month_name $year" }
 }
 
-/// A name for the cut one that does not exist yet.
-pub fn cut_name(folder: str, name: str) -> str needs { std.sys.Fs } {
+/// A name for a new clip made from this one that does not exist yet: "… potong.mp4" or "… TikTok.mp4".
+pub fn made_name(folder: str, name: str, kind: str) -> str needs { std.sys.Fs } {
     let base = name[0..name.len() - 4].clone()
-    let at = base.find(" potong") catch { std.NotFound => base.len() }
+    let at = base.find(" $kind") catch { std.NotFound => base.len() }
     let n = 1u64
     loop {
-        let new = if n == 1 { "${base[0..at]} potong.mp4" } else { "${base[0..at]} potong $n.mp4" }
+        let new = if n == 1 { "${base[0..at]} $kind.mp4" } else { "${base[0..at]} $kind $n.mp4" }
         let there = std.sys.Fs.exists("$folder/$new") catch { _ => false }
         if !there { break new }
         n += 1

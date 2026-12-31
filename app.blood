@@ -41,11 +41,42 @@ priv enum Page { Clips, Voice, Settings }
 priv enum Choice { None, Save, Open }
 
 @derive(std.Eq)
-priv enum Job { None, Cut { name: str }, Share { path: str } }
+priv enum Job { None, Cut { name: str }, Share { path: str }, Frame { name: str } }
 
 /// What is dragged on the strip under a clip.
 @derive(Copy, std.Eq)
 priv enum Grab { Start, End, Head }
+
+/// The screen that puts a clip into another shape. Its choices stay while the window is open.
+priv struct Reframe {
+    on: bool,
+    template: u64,
+    layout: Layout,
+    main: Aim,
+    /// Of the upper part, if there are two.
+    top: Aim,
+    /// The upper part is the one being moved.
+    upper: bool,
+    /// The aim when the mouse went down.
+    start: Aim,
+    moved: bool,
+    short: u32,
+    /// Width by height of the picture, or 0 as the clip says.
+    shape: f32,
+    marks: bool,
+    /// The file made last, or empty.
+    made: str,
+    cancelled: bool,
+    pane: Scroll,
+}
+
+const MIDDLE: Aim = Aim { x: 0.5, y: 0.5, zoom: 1.0 }
+/// Where most games have their map.
+const CORNER: Aim = Aim { x: 0.0, y: 0.0, zoom: 2.0 }
+
+priv fn new_reframe() -> Reframe {
+    Reframe { on: false, template: 0, layout: .Fill, main: MIDDLE, top: CORNER, upper: false, start: MIDDLE, moved: false, short: 1080, shape: 0.0, marks: true, made: "", cancelled: false, pane: new_scroll() }
+}
 
 priv struct App {
     p: Pen,
@@ -71,6 +102,10 @@ priv struct App {
     to: u32,
     volume: f32,
     grab: Grab,
+    /// It played when the line was taken, and goes on when that is let go.
+    resume: bool,
+    /// Where the drag last went to.
+    dragged: u32,
     list: Scroll,
     gallery: Scroll,
     pane: Scroll,
@@ -85,6 +120,7 @@ priv struct App {
     phrase: str,
     writing_phrase: bool,
     job: Job,
+    re: Reframe,
     percent: u32,
     autostart: bool,
     saw_saved: u32,
@@ -219,6 +255,8 @@ priv fn App.show(mut a: App, name: str) needs { Ui, Shelf } {
     }
     a.page = .Clips
     a.open = name.clone()
+    a.re.on = false
+    a.resume = false
     if a.find(name) is .Some(i) {
         a.know(i)
         a.from = 0
@@ -235,6 +273,8 @@ priv fn App.show(mut a: App, name: str) needs { Ui, Shelf } {
 priv fn App.leave(mut a: App) needs { Ui } {
     Ui.video_close()
     a.open = ""
+    a.re.on = false
+    a.resume = false
     a.p.focus = 0
     a.p.typing = 0
     a.p.again = true
@@ -280,7 +320,7 @@ priv fn App.cut(mut a: App) needs { Shelf, std.sys.Fs } {
         a.say("Tunggu yang tadi selesai dulu.")
         return
     }
-    let name = cut_name(a.folder, a.open)
+    let name = made_name(a.folder, a.open, "potong")
     let path = a.path(a.open)
     let to = a.path(name)
     let began = provide { std.mem.Arena } {
@@ -290,6 +330,27 @@ priv fn App.cut(mut a: App) needs { Shelf, std.sys.Fs } {
         }
     }
     if began { a.job = .Cut { name: name }; a.percent = 0 } else { a.say("Potong gagal.") }
+    a.p.again = true
+}
+
+priv fn App.reframe(mut a: App, frame: Frame, kind: str) needs { Shelf, std.sys.Fs } {
+    if a.job != .None {
+        a.say("Tunggu yang tadi selesai dulu.")
+        return
+    }
+    let name = made_name(a.folder, a.open, kind)
+    let path = a.path(a.open)
+    let to = a.path(name)
+    let f = frame
+    let began = provide { std.mem.Arena } {
+        match (try std.ffi.CStr.from_str(path), try std.ffi.CStr.from_str(to)) {
+            (.Ok(c), .Ok(d)) => Shelf.reframe(c, a.from, a.to, mut f, d) != 0,
+            _ => false,
+        }
+    }
+    a.re.made = ""
+    a.re.cancelled = false
+    if began { a.job = .Frame { name: name }; a.percent = 0 } else { a.say("Reframe gagal.") }
     a.p.again = true
 }
 
@@ -313,6 +374,12 @@ priv fn App.follow_job(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock 
                 match try std.ffi.CStr.from_str(path) { .Ok(c) => Shelf.copy_file(c) != 0, .Err(_) => false }
             }
             a.say(if copied { "Sudah di-copy. Tinggal Ctrl+V di Discord." } else { "Copy gagal." })
+        }
+        .Frame { name } => {
+            if state != 2 { a.say(if a.re.cancelled { "Dibatalkan." } else { "Reframe gagal." }); return }
+            a.look()
+            a.re.made = name.clone()
+            a.say("Tersimpan. Clip aslinya tidak berubah.")
         }
         .None => {}
     }
@@ -602,7 +669,7 @@ priv fn App.window_draw(mut a: App) needs { Ui, Shelf, Recorder, Engine, std.sys
     }
     a.top_bar(w)
     if a.p.took(KEY_ESC) || a.p.took(KEY_BACK) {
-        if a.page != .Clips { a.turn(.Clips) } else if !a.open.is_empty() { a.leave() } else if !a.search.is_empty() { a.search = "" }
+        if a.page != .Clips { a.turn(.Clips) } else if a.re.on { a.re.on = false } else if !a.open.is_empty() { a.leave() } else if !a.search.is_empty() { a.search = "" }
         a.p.again = true
     }
 }
@@ -792,6 +859,7 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
         a.leave()
         return
     }
+    if a.re.on { a.reframe_draw(i, b); return }
     let shown = a.shown()
     let at = 0u64
     let k = 0u64
@@ -807,16 +875,7 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
     if a.p.icon_button(box4(b.x + b.w - 42.0, b.y + 8.0, 32.0, 32.0), I_RIGHT, at + 1 < shown.len()) { next = a.clips[shown[at + 1]].name.clone() }
     Ui.line(b.x, b.y + 48.5, b.x + b.w, b.y + 48.5, 1.0, LINE)
 
-    let v = Video { ready: 0, playing: 0, ended: 0, failed: 0, position_ms: 0, duration_ms: 0, width: 0.0, height: 0.0 }
-    Ui.video_state(mut v)
-    let long = if v.duration_ms > 0 { v.duration_ms } else { a.clips[i].facts.duration_ms }
-    // The file and the player disagree by a few milliseconds about the length.
-    if a.to == 0 || a.to + 100 > long { a.to = long }
-    // The cut plays as it will be.
-    if v.playing != 0 && a.to < long && v.position_ms >= a.to {
-        Ui.video_play(0)
-        Ui.video_seek(a.to)
-    }
+    let (v, long) = a.playing(i)
 
     let side = 264.0f32
     let foot = 116.0f32
@@ -833,23 +892,8 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
     }
     let toggle = a.p.tapped(screen)
 
-    // Controls and the strip
-    let y = b.y + b.h - foot
-    Ui.rect(b.x, y, b.w, foot, 0.0, BAR)
-    Ui.line(b.x, y + 0.5, b.x + b.w, y + 0.5, 1.0, LINE)
-    if a.p.icon_button(box4(b.x + 12.0, y + 6.0, 32.0, 32.0), if v.playing != 0 { I_PAUSE } else { I_PLAY }, true) { toggle = true }
-    put(b.x + 50.0, y + 6.0, 200.0, 32.0, "${clock(v.position_ms)} / ${clock(long)}", 13.0, 400, TEXT)
-    if a.p.icon_button(box4(b.x + b.w - 44.0, y + 6.0, 32.0, 32.0), if a.volume > 0.0 { I_VOLUME } else { I_MUTE }, true) {
-        a.volume = if a.volume > 0.0 { 0.0 } else { 1.0 }
-        Ui.video_volume(a.volume)
-    }
-    let loud = a.p.slider(b.x + b.w - 150.0, y + 10.0, 96.0, a.volume)
-    if loud != a.volume { a.volume = loud; Ui.video_volume(loud) }
-    a.trim_strip(i, box4(b.x + 22.0, y + 42.0, b.w - 44.0, 44.0), long, v)
-    put(b.x + 22.0, y + 92.0, 200.0, 16.0, "Mulai ${clock(a.from)}", 12.0, 400, TEXT_2)
-    put_right(b.x + 22.0, y + 92.0, b.w - 44.0, 16.0, "Selesai ${clock(a.to)}", 12.0, 400, TEXT_2)
+    if a.foot(i, box4(b.x, b.y + b.h - foot, b.w, foot), long, v) { toggle = true }
     let cut = a.from > 0 || a.to < long
-    put_center(b.x + 200.0, y + 92.0, b.w - 400.0, 16.0, if cut { "${clock(a.to - a.from)} dipilih" } else { "Geser ujungnya untuk memotong" }, 12.0, 400, if cut { TEXT } else { TEXT_2 })
 
     // The side
     let sx = b.x + b.w - side
@@ -861,7 +905,7 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
     let names = ["Panjang", "Ukuran", "Kualitas", "Codec", "Dibuat pakai"]
     let values = [clock(long), size_name(f.bytes), quality_name(f), codec_name(f.codec), if a.clips[i].by_voice { "Suara" } else { "Hotkey" }]
     let ry = screen.y + 50.0
-    let buttons = screen.y + sh - 16.0 - 32.0 * 3.0 - 16.0
+    let buttons = screen.y + sh - 16.0 - 32.0 * 4.0 - 24.0
     for n in 0u64..5 {
         if ry + 32.0 < buttons {
             Ui.line(sx + 16.0, ry + 0.5, sx + side - 16.0, ry + 0.5, 1.0, LINE)
@@ -871,10 +915,10 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
         }
     }
     let chosen = -1i64
-    let shape = f.shape_wide.to_f32() * f.width.to_f32() / std.f32.max(1.0, f.shape_high.to_f32() * f.height.to_f32())
+    let shape = shape_of(f)
     if shape > 1.7 && shape < 1.85 { chosen = 0 }
     if shape > 1.3 && shape < 1.36 { chosen = 1 }
-    if ry + 76.0 < buttons {
+    if ry + 76.0 < buttons && shape > 1.2 && shape < 2.0 {
         Ui.line(sx + 16.0, ry + 0.5, sx + side - 16.0, ry + 0.5, 1.0, LINE)
         put(sx + 16.0, ry + 8.0, side - 32.0, 18.0, "Bentuk gambar", 13.0, 400, TEXT_3)
         let picked = a.p.choice(box4(sx + 16.0, ry + 32.0, side - 32.0, 32.0), ["Lebar 16:9", "Asli 4:3"], chosen)
@@ -887,28 +931,258 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
     let busy = a.job != .None
     let cutting = match a.job { .Cut { .. } => true, _ => false }
     if a.p.button(box4(sx + 16.0, buttons, bw, 32.0), I_CUT, if cutting { "Memotong ${a.percent}%" } else { "Potong" }, cut && !busy) { a.cut() }
-    let sharing = busy && !cutting
-    if a.p.button(box4(sx + 16.0, buttons + 40.0, bw, 32.0), I_COPY, if sharing { "Menyiapkan ${a.percent}%" } else { "Copy untuk Discord" }, !busy) {
+    if a.p.button(box4(sx + 16.0, buttons + 40.0, bw, 32.0), I_CROP, "Reframe", v.ready != 0) {
+        a.re.on = true
+        a.re.shape = 0.0
+        a.re.made = ""
+        a.p.again = true
+        return
+    }
+    let sharing = match a.job { .Share { .. } => true, _ => false }
+    if a.p.button(box4(sx + 16.0, buttons + 80.0, bw, 32.0), I_COPY, if sharing { "Menyiapkan ${a.percent}%" } else { "Copy untuk Discord" }, !busy) {
         let name = a.open.clone()
         a.share(name, if cut { a.from } else { 0 }, if cut { a.to } else { 0 })
     }
-    if a.p.button(box4(sx + 16.0, buttons + 80.0, bw, 32.0), I_DELETE, "Hapus", !busy) || (keys && !busy && a.p.took(KEY_DELETE)) {
+    if a.p.button(box4(sx + 16.0, buttons + 120.0, bw, 32.0), I_DELETE, "Hapus", !busy) || (keys && !busy && a.p.took(KEY_DELETE)) {
         let name = a.open.clone()
         a.throw_away(name)
         return
     }
 
-    if keys && a.p.took(KEY_SPACE) { toggle = true }
+    a.play(v, long, toggle)
+    if !next.is_empty() { a.show(next) }
+}
+
+/// Playing, sound and the strip to cut with, at the bottom. Says whether to play or pause.
+priv fn App.foot(mut a: App, i: u64, b: Box4, long: u32, v: Video) -> bool needs { Ui } {
+    Ui.rect(b.x, b.y, b.w, b.h, 0.0, BAR)
+    Ui.line(b.x, b.y + 0.5, b.x + b.w, b.y + 0.5, 1.0, LINE)
+    let toggle = a.p.icon_button(box4(b.x + 12.0, b.y + 6.0, 32.0, 32.0), if v.playing != 0 { I_PAUSE } else { I_PLAY }, true)
+    put(b.x + 50.0, b.y + 6.0, 200.0, 32.0, "${clock(v.position_ms)} / ${clock(long)}", 13.0, 400, TEXT)
+    if a.p.icon_button(box4(b.x + b.w - 44.0, b.y + 6.0, 32.0, 32.0), if a.volume > 0.0 { I_VOLUME } else { I_MUTE }, true) {
+        a.volume = if a.volume > 0.0 { 0.0 } else { 1.0 }
+        Ui.video_volume(a.volume)
+    }
+    let loud = a.p.slider(b.x + b.w - 150.0, b.y + 10.0, 96.0, a.volume)
+    if loud != a.volume { a.volume = loud; Ui.video_volume(loud) }
+    a.trim_strip(i, box4(b.x + 22.0, b.y + 42.0, b.w - 44.0, 44.0), long, v)
+    put(b.x + 22.0, b.y + 92.0, 200.0, 16.0, "Mulai ${clock(a.from)}", 12.0, 400, TEXT_2)
+    put_right(b.x + 22.0, b.y + 92.0, b.w - 44.0, 16.0, "Selesai ${clock(a.to)}", 12.0, 400, TEXT_2)
+    let cut = a.from > 0 || a.to < long
+    put_center(b.x + 150.0, b.y + 92.0, b.w - 300.0, 16.0, if cut { "${clock(a.to - a.from)} dipilih" } else { "Geser ujungnya untuk memotong" }, 12.0, 400, if cut { TEXT } else { TEXT_2 })
+    toggle
+}
+
+/// The keys for playing, and what `toggle` asks for.
+priv fn App.play(mut a: App, v: Video, long: u32, toggle: bool) needs { Ui } {
+    // With the panel open the keys are for what is in there.
+    let keys = a.page == .Clips
     if keys && a.p.took(KEY_LEFT) { Ui.video_seek(if v.position_ms > 5000 { v.position_ms - 5000 } else { 0 }); a.p.again = true }
     if keys && a.p.took(KEY_RIGHT) { Ui.video_seek(std.num.min(v.position_ms + 5000, long)); a.p.again = true }
-    if toggle {
-        if v.playing != 0 { Ui.video_play(0) } else {
-            if v.ended != 0 || v.position_ms < a.from || v.position_ms + 50 >= a.to { Ui.video_seek(a.from) }
-            Ui.video_play(1)
-        }
+    if !toggle && !(keys && a.p.took(KEY_SPACE)) { return }
+    if v.playing != 0 { Ui.video_play(0) } else {
+        if v.ended != 0 || v.position_ms < a.from || v.position_ms + 50 >= a.to { Ui.video_seek(a.from) }
+        Ui.video_play(1)
+    }
+    a.p.again = true
+}
+
+/// What the player says, and the length of the clip. Stops at the end of the chosen part.
+priv fn App.playing(mut a: App, i: u64) -> (Video, u32) needs { Ui } {
+    let v = Video { ready: 0, playing: 0, ended: 0, failed: 0, position_ms: 0, duration_ms: 0, width: 0.0, height: 0.0 }
+    Ui.video_state(mut v)
+    let long = if v.duration_ms > 0 { v.duration_ms } else { a.clips[i].facts.duration_ms }
+    // The file and the player disagree by a few milliseconds about the length.
+    if a.to == 0 || a.to + 100 > long { a.to = long }
+    // The cut plays as it will be.
+    if v.playing != 0 && a.to < long && v.position_ms >= a.to {
+        Ui.video_play(0)
+        Ui.video_seek(a.to)
+    }
+    (v, long)
+}
+
+// ---- Reframe -----------------------------------------------------------------------------------------------
+
+priv fn shape_of(f: Facts) -> f32 { f.shape_wide.to_f32() * f.width.to_f32() / std.f32.max(1.0, f.shape_high.to_f32() * f.height.to_f32()) }
+
+/// One of the templates: a small picture of its shape, and its name.
+priv fn App.template_tile(mut a: App, b: Box4, t: Template, mine: bool) -> bool needs { Ui } {
+    let fill = if mine { 0xFF454343u32 } else if a.p.hot(b) { CONTROL_HOT } else { CONTROL }
+    Ui.rect(b.x, b.y, b.w, b.h, 4.0, fill)
+    Ui.border(b.x, b.y, b.w, b.h, 4.0, 1.0, if mine { TEXT_2 } else { LINE_2 })
+    let most = std.num.max(t.wide, t.high).to_f32()
+    let w = 20.0 * t.wide.to_f32() / most
+    let h = 20.0 * t.high.to_f32() / most
+    Ui.border(b.x + 20.0 - w / 2.0, b.y + (b.h - h) / 2.0, w, h, 2.0, 1.5, if mine { WHITE } else { TEXT_2 })
+    put(b.x + 38.0, b.y, b.w - 42.0, b.h, t.name, 13.0, if mine { 600 } else { 400 }, if mine { WHITE } else { TEXT })
+    a.p.click(b, 4.0)
+}
+
+priv fn App.reframe_draw(mut a: App, i: u64, b: Box4) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    Ui.rect(b.x, b.y, b.w, 48.0, 0.0, BAR)
+    if a.p.button(box4(b.x + 8.0, b.y + 7.0, 104.0, 34.0), I_BACK, "Kembali", true) { a.re.on = false; return }
+    put(b.x + 124.0, b.y + 7.0, b.w - 140.0, 17.0, "Reframe", 13.0, 600, TEXT)
+    put(b.x + 124.0, b.y + 25.0, b.w - 140.0, 17.0, "${a.clips[i].game} · ${a.when_text(i)}", 12.0, 400, TEXT_2)
+    Ui.line(b.x, b.y + 48.5, b.x + b.w, b.y + 48.5, 1.0, LINE)
+
+    let (v, long) = a.playing(i)
+    let side = 304.0f32
+    let foot = 116.0f32
+    let all = templates()
+    let t = all[a.re.template]
+    let size = frame_size(t, a.re.short)
+    let own = shape_of(a.clips[i].facts)
+    let shape = if a.re.shape > 0.0 { a.re.shape } else { own }
+
+    // The preview
+    let screen = box4(b.x, b.y + 49.0, b.w - side, b.h - 49.0 - foot)
+    Ui.rect(screen.x, screen.y, screen.w, screen.h, 0.0, 0xFF0C0B0B)
+    let out = size.0.to_f32() / size.1.to_f32()
+    let ph = std.f32.max(1.0, std.f32.min(screen.h - 32.0, (screen.w - 32.0) / out))
+    let pic = box4(screen.x + (screen.w - ph * out) / 2.0, screen.y + (screen.h - ph) / 2.0, ph * out, ph)
+    let split = a.re.layout == .Split
+    if !split { a.re.upper = false }
+    let toggle = false
+    if a.p.now.pressed != 0 && a.p.held(pic) {
+        a.re.upper = split && a.p.now.y < pic.y + pic.h * SPLIT
+        a.re.start = if a.re.upper { a.re.top } else { a.re.main }
+        a.re.moved = false
+    }
+    let aim = if a.re.upper { a.re.top } else { a.re.main }
+    if a.p.hot(pic) || a.p.held(pic) { Ui.cursor(HAND) }
+    if a.p.hot(pic) && a.p.now.wheel != 0.0 {
+        aim.zoom = std.f32.clamp(aim.zoom * (1.0 + a.p.now.wheel * 0.03), 1.0, 4.0)
         a.p.again = true
     }
-    if !next.is_empty() { a.show(next) }
+    let before = frame_of(size, shape, a.re.layout, a.re.main, a.re.top)
+    if a.p.held(pic) {
+        let l = if a.re.upper { before.second } else { before.first }
+        let dx = a.p.now.x - a.p.down_x
+        let dy = a.p.now.y - a.p.down_y
+        if dx * dx + dy * dy > 16.0 { a.re.moved = true }
+        if a.re.moved {
+            // The picture follows the mouse.
+            aim.x = a.re.start.x - dx / (pic.w * l.to_w) * l.w
+            aim.y = a.re.start.y - dy / (pic.h * l.to_h) * l.h
+            a.p.again = true
+        }
+    }
+    if a.p.tapped(pic) && !a.re.moved { toggle = true }
+    if a.re.upper { a.re.top = aim } else { a.re.main = aim }
+    let frame = frame_of(size, shape, a.re.layout, a.re.main, a.re.top)
+    a.re.main = aimed(a.re.main, frame.first)
+    if split { a.re.top = aimed(a.re.top, frame.second) }
+    Ui.video_frame(pic.x, pic.y, pic.w, pic.h, 0.0, mut frame)
+    if v.failed != 0 { put_center(screen.x, screen.y, screen.w, screen.h, "Clip ini tidak bisa diputar.", 14.0, 400, TEXT_2) }
+    let has_marks = t.bottom > 0.0
+    if a.re.marks && has_marks {
+        let y1 = pic.y + pic.h * t.top
+        let y2 = pic.y + pic.h * (1.0 - t.bottom)
+        Ui.rect(pic.x, pic.y, pic.w, y1 - pic.y, 0.0, 0x78000000)
+        Ui.rect(pic.x, y2, pic.w, pic.y + pic.h - y2, 0.0, 0x78000000)
+        if t.left > 0.0 { Ui.rect(pic.x, y1, pic.w * t.left, y2 - y1, 0.0, 0x78000000) }
+        if t.right > 0.0 { Ui.rect(pic.x + pic.w * (1.0 - t.right), y1, pic.w * t.right, y2 - y1, 0.0, 0x78000000) }
+    }
+    if split {
+        // Which of the two is being moved
+        let y = pic.y + pic.h * SPLIT
+        if a.re.upper { Ui.border(pic.x, pic.y, pic.w, y - pic.y, 0.0, 2.0, WHITE) } else { Ui.border(pic.x, y, pic.w, pic.y + pic.h - y, 0.0, 2.0, WHITE) }
+    }
+
+    if a.foot(i, box4(b.x, b.y + b.h - foot, b.w - side, foot), long, v) { toggle = true }
+
+    // The side
+    let sx = b.x + b.w - side
+    let sy = b.y + 49.0
+    let sh = b.h - 49.0
+    Ui.rect(sx, sy, side, sh, 0.0, BAR)
+    let x = sx + 16.0
+    let w = side - 32.0
+    let low = 100.0f32
+    let inside = box4(sx + 1.0, sy, side - 1.0, sh - low)
+    a.re.pane.begin(mut a.p, inside)
+    let top = sy + 14.0 - a.re.pane.at
+    let y = top
+    put(x, y, w, 18.0, "Template", 13.0, 400, TEXT_3)
+    y += 24.0
+    let each = (w - 8.0) / 2.0
+    let k = 0u64
+    while k < all.len() {
+        if a.template_tile(box4(x + (each + 8.0) * (k % 2).to_f32(), y + 40.0 * (k / 2).to_f32(), each, 34.0), all[k], k == a.re.template) { a.re.template = k }
+        k += 1
+    }
+    y += 40.0 * ((all.len() + 1) / 2).to_f32() + 8.0
+
+    put(x, y, w, 18.0, "Tata letak", 13.0, 400, TEXT_3)
+    let layouts = [Layout.Fill, Layout.Blur, Layout.Split]
+    let chosen = match a.re.layout { .Fill => 0i64, .Blur => 1, .Split => 2 }
+    let picked = a.p.choice(box4(x, y + 22.0, w, 32.0), ["Penuh", "Latar blur", "Dua bagian"], chosen)
+    if picked >= 0 {
+        a.re.layout = layouts[picked.to_u64()]
+        a.re.main = MIDDLE
+        a.re.top = CORNER
+        a.re.upper = false
+    }
+    y += 66.0
+
+    let zoom = if a.re.upper { a.re.top.zoom } else { a.re.main.zoom }
+    put(x, y, w, 18.0, if !split { "Zoom" } else if a.re.upper { "Zoom bagian atas" } else { "Zoom bagian bawah" }, 13.0, 400, TEXT_3)
+    put_right(x, y, w, 18.0, "${(zoom * 100.0 + 0.5).to_u32()}%", 13.0, 400, TEXT)
+    let now = 1.0 + 3.0 * a.p.slider(x + 8.0, y + 22.0, w - 16.0, (zoom - 1.0) / 3.0)
+    if now != zoom { if a.re.upper { a.re.top.zoom = now } else { a.re.main.zoom = now } }
+    y += 56.0
+
+    if own > 1.2 && own < 2.0 {
+        put(x, y, w, 18.0, "Bentuk gambar", 13.0, 400, TEXT_3)
+        let at = if shape > 1.7 && shape < 1.85 { 0i64 } else if shape > 1.3 && shape < 1.36 { 1 } else { -1 }
+        let new = a.p.choice(box4(x, y + 22.0, w, 32.0), ["Lebar 16:9", "Asli 4:3"], at)
+        if new == 0 { a.re.shape = 16.0 / 9.0 }
+        if new == 1 { a.re.shape = 4.0 / 3.0 }
+        y += 66.0
+    }
+
+    put(x, y, w, 18.0, "Resolusi", 13.0, 400, TEXT_3)
+    put_right(x, y, w, 18.0, "${size.0} x ${size.1}", 13.0, 400, TEXT)
+    let shorts = [720u32, 1080, 1440]
+    let sized = a.p.choice(box4(x, y + 22.0, w, 32.0), ["720p", "1080p", "1440p"], match a.re.short { 720 => 0, 1080 => 1, _ => 2 })
+    if sized >= 0 { a.re.short = shorts[sized.to_u64()] }
+    y += 66.0
+
+    if has_marks {
+        put(x, y, w - 48.0, 20.0, "Tandai area tombol ${t.name}", 13.0, 400, TEXT_2)
+        if a.p.toggle(x + w - 40.0, y, a.re.marks) { a.re.marks = !a.re.marks }
+        y += 32.0
+    }
+    a.re.pane.end(mut a.p, inside, y - top + 14.0)
+    Ui.line(sx + 0.5, sy, sx + 0.5, sy + sh, 1.0, LINE)
+
+    // Making it
+    let by = sy + sh - low
+    Ui.line(sx, by + 0.5, sx + side, by + 0.5, 1.0, LINE)
+    let busy = a.job != .None
+    let making = match a.job { .Frame { .. } => true, _ => false }
+    let save = box4(x, by + 14.0, w, 34.0)
+    if a.p.main_button(save, !busy && v.ready != 0) {
+        let kind = t.file.clone()
+        a.reframe(frame, kind)
+    }
+    put_center(save.x, save.y, save.w, save.h, if making { "Menyimpan ${a.percent}%" } else { "Simpan ${t.name}" }, 13.0, 600, if busy { FAINT } else { WHITE })
+    if making {
+        if a.p.button(box4(x, by + 56.0, w, 32.0), 0, "Batal", !a.re.cancelled) { a.re.cancelled = true; Shelf.job_cancel() }
+    } else if a.re.made.is_empty() {
+        put_center(x, by + 56.0, w, 32.0, "Clip aslinya tidak berubah", 12.0, 400, TEXT_3)
+    } else {
+        let made = a.re.made.clone()
+        if a.p.button(box4(x, by + 56.0, each, 32.0), I_PLAY, "Lihat", true) { a.show(made); return }
+        if a.p.button(box4(x + each + 8.0, by + 56.0, each, 32.0), I_FOLDER, "Buka folder", true) {
+            let path = a.path(made)
+            provide { std.mem.Arena } {
+                if (try std.ffi.CStr.from_str(path)) is .Ok(c) { let _ = Shelf.reveal(c) }
+            }
+        }
+    }
+    a.play(v, long, toggle)
 }
 
 /// Pictures of the whole clip with a grip at each end.
@@ -938,13 +1212,21 @@ priv fn App.trim_strip(mut a: App, i: u64, b: Box4, long: u32, v: Video) needs {
     Ui.rect(head - 2.0, b.y - 4.0, 4.0, b.h + 8.0, 1.0, 0x99000000)
     Ui.rect(head - 1.0, b.y - 3.0, 2.0, b.h + 6.0, 1.0, WHITE)
     let all = box4(b.x - 14.0, b.y - 4.0, b.w + 28.0, b.h + 8.0)
+    if a.resume && a.p.now.down == 0 {
+        a.resume = false
+        Ui.video_play(1)
+        a.p.again = true
+    }
     if !a.p.hot(all) && !a.p.held(all) { return }
     let near_start = a.p.now.x < left + 4.0 && a.p.now.x > left - 16.0
     let near_end = a.p.now.x > right - 4.0 && a.p.now.x < right + 16.0
     Ui.cursor(if near_start || near_end { SIZE_WE } else { HAND })
     if a.p.now.pressed != 0 && a.p.held(all) {
         a.grab = if near_start { .Start } else if near_end { .End } else { .Head }
-        if v.playing != 0 && a.grab != .Head { Ui.video_play(0) }
+        // Silent while it is held: playing the same moment again and again is a beep.
+        a.resume = v.playing != 0 && a.grab == .Head
+        a.dragged = 0xFFFFFFFF
+        if v.playing != 0 { Ui.video_play(0) }
     }
     if !a.p.held(all) { return }
     let ms = (std.f32.clamp((a.p.now.x - b.x) / b.w, 0.0, 1.0) * long.to_f32()).to_u32()
@@ -955,7 +1237,8 @@ priv fn App.trim_strip(mut a: App, i: u64, b: Box4, long: u32, v: Video) needs {
         .End => a.to = std.num.max(ms, a.from + least),
         .Head => {}
     }
-    Ui.video_seek(match a.grab { .Start => a.from, .End => a.to, .Head => ms })
+    let goal = match a.grab { .Start => a.from, .End => a.to, .Head => ms }
+    if goal != a.dragged { a.dragged = goal; Ui.video_seek(goal) }
     a.p.again = true
 }
 
@@ -1312,8 +1595,8 @@ pub fn show_app(role: Role, set: Settings) -> u8 needs { Ui, Shelf, Recorder, En
     let a = App {
         p: new_pen(), set: set.clone(), status: no_status(), running: false, starting: 0, clips: [], today: today.date, folder: clips_folder(set),
         data: data_folder(), temp: "${std.sys.Env.var("TEMP") ?? "."}/Blip", voices: "", flyout: flyout, page: .Clips, filter: "", search: "", open: "",
-        from: 0, to: 0, volume: 1.0, grab: .Head, list: new_scroll(), gallery: new_scroll(), pane: new_scroll(), take: 0, toast: "", toast_until: 0,
-        write_at: 0, choosing: .None, phrase: "", writing_phrase: false, job: .None, percent: 0, autostart: Recorder.autostart(2) != 0,
+        from: 0, to: 0, volume: 1.0, grab: .Head, resume: false, dragged: 0, list: new_scroll(), gallery: new_scroll(), pane: new_scroll(), take: 0, toast: "", toast_until: 0,
+        write_at: 0, choosing: .None, phrase: "", writing_phrase: false, job: .None, re: new_reframe(), percent: 0, autostart: Recorder.autostart(2) != 0,
         saw_saved: 0, saw_failed: 0, looked_at: 0, closing: false,
     }
     let s = no_status()

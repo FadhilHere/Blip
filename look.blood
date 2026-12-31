@@ -72,6 +72,7 @@ extern service Ui {
     fn video_volume(volume: f32) = "bu_video_volume"
     fn video_state(mut out: Video) = "bu_video_state"
     fn video_draw(x: f32, y: f32, w: f32, h: f32, radius: f32) = "bu_video_draw"
+    fn video_frame(x: f32, y: f32, w: f32, h: f32, radius: f32, mut frame: Frame) = "bu_video_frame"
 }
 
 pub const FLYOUT: u32 = 0
@@ -137,6 +138,7 @@ pub const I_MAXIMIZE: u32 = 0xE922
 pub const I_RESTORE: u32 = 0xE923
 pub const I_VIDEO: u32 = 0xE714
 pub const I_FOLDER: u32 = 0xE8B7
+pub const I_CROP: u32 = 0xE7A8
 
 @derive(Copy)
 pub struct Box4 { x: f32, y: f32, w: f32, h: f32 }

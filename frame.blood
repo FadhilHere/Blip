@@ -1,0 +1,157 @@
+/// Clips in other shapes: for stories, TikTok and the rest. What this works out is what the preview shows and what the new
+/// file gets, see `native/frame.h`.
+namespace blip
+
+@repr(C) @derive(Copy)
+pub struct Layer { x: f32, y: f32, w: f32, h: f32, to_x: f32, to_y: f32, to_w: f32, to_h: f32 }
+
+@repr(C) @derive(Copy)
+pub struct Frame {
+    width: u32,
+    height: u32,
+    blur: u32,
+    count: u32,
+    back: Layer,
+    first: Layer,
+    second: Layer,
+}
+
+pub struct Template {
+    name: str,
+    /// Of the file: short, and fine in a file name.
+    file: str,
+    wide: u32,
+    high: u32,
+    /// What the app itself covers with its buttons and texts, roughly, as parts of the picture.
+    top: f32,
+    bottom: f32,
+    left: f32,
+    right: f32,
+}
+
+priv fn template(name: str, file: str, wide: u32, high: u32) -> Template {
+    Template { name: name.clone(), file: file.clone(), wide: wide, high: high, top: 0.0, bottom: 0.0, left: 0.0, right: 0.0 }
+}
+
+priv fn covered(t: Template, top: f32, bottom: f32, left: f32, right: f32) -> Template {
+    Template { name: t.name.clone(), file: t.file.clone(), wide: t.wide, high: t.high, top: top, bottom: bottom, left: left, right: right }
+}
+
+pub fn templates() -> Vec<Template> {
+    [
+        covered(template("TikTok", "TikTok", 9, 16), 0.07, 0.19, 0.05, 0.13),
+        covered(template("Reels", "Reels", 9, 16), 0.11, 0.21, 0.05, 0.13),
+        covered(template("Story IG", "Story", 9, 16), 0.13, 0.13, 0.0, 0.0),
+        covered(template("Shorts", "Shorts", 9, 16), 0.10, 0.20, 0.04, 0.17),
+        template("Feed IG 4:5", "Feed 4x5", 4, 5),
+        template("Feed IG 3:4", "Feed 3x4", 3, 4),
+        template("Kotak", "Kotak", 1, 1),
+        template("YouTube", "YouTube", 16, 9),
+        template("Klasik", "4x3", 4, 3),
+        template("Ultrawide", "21x9", 21, 9),
+    ]
+}
+
+@derive(Copy, std.Eq)
+pub enum Layout { Fill, Blur, Split }
+
+/// What part of the picture is looked at: its middle, from 0 to 1, and how close, from 1 to 4.
+@derive(Copy)
+pub struct Aim { x: f32, y: f32, zoom: f32 }
+
+/// The upper part of two takes this much of the height.
+pub const SPLIT: f32 = 0.4
+
+/// Even sizes with the short side as asked.
+pub fn frame_size(t: Template, short: u32) -> (u32, u32) {
+    let a = std.num.max(t.wide, t.high)
+    let b = std.num.min(t.wide, t.high)
+    let long = (short * a + b) / (b * 2) * 2
+    if t.wide >= t.high { (long, short) } else { (short, long) }
+}
+
+/// Fills the place `to` with a part of the picture. `shape` is width by height of the picture, `out` of the new one.
+priv fn fill(shape: f32, out: f32, aim: Aim, to_y: f32, to_h: f32) -> Layer {
+    let place = out / to_h
+    let zoom = std.f32.clamp(aim.zoom, 1.0, 4.0)
+    let w = std.f32.min(1.0, place / shape) / zoom
+    let h = std.f32.min(1.0, shape / place) / zoom
+    Layer {
+        x: std.f32.clamp(aim.x - w / 2.0, 0.0, 1.0 - w), y: std.f32.clamp(aim.y - h / 2.0, 0.0, 1.0 - h), w: w, h: h,
+        to_x: 0.0, to_y: to_y, to_w: 1.0, to_h: to_h,
+    }
+}
+
+/// The whole picture in the middle. Closer, what gets too large for its place is cut off.
+priv fn fit(shape: f32, out: f32, aim: Aim) -> Layer {
+    let zoom = std.f32.clamp(aim.zoom, 1.0, 4.0)
+    let wide = std.f32.min(1.0, shape / out) * zoom
+    let high = std.f32.min(1.0, out / shape) * zoom
+    let w = std.f32.min(1.0, 1.0 / wide)
+    let h = std.f32.min(1.0, 1.0 / high)
+    let to_w = std.f32.min(1.0, wide)
+    let to_h = std.f32.min(1.0, high)
+    Layer {
+        x: std.f32.clamp(aim.x - w / 2.0, 0.0, 1.0 - w), y: std.f32.clamp(aim.y - h / 2.0, 0.0, 1.0 - h), w: w, h: h,
+        to_x: (1.0 - to_w) / 2.0, to_y: (1.0 - to_h) / 2.0, to_w: to_w, to_h: to_h,
+    }
+}
+
+/// `top` is only for two parts.
+pub fn frame_of(size: (u32, u32), shape: f32, layout: Layout, main: Aim, top: Aim) -> Frame {
+    let out = size.0.to_f32() / size.1.to_f32()
+    let back = fill(shape, out, Aim { x: 0.5, y: 0.5, zoom: 1.0 }, 0.0, 1.0)
+    let first = match layout {
+        .Fill => fill(shape, out, main, 0.0, 1.0),
+        .Blur => fit(shape, out, main),
+        .Split => fill(shape, out, main, SPLIT, 1.0 - SPLIT),
+    }
+    Frame {
+        width: size.0, height: size.1, blur: if layout == .Blur { 1 } else { 0 }, count: if layout == .Split { 2 } else { 1 },
+        back: back, first: first, second: fill(shape, out, top, 0.0, SPLIT),
+    }
+}
+
+/// Keeps the aim where moving it back shows at once.
+pub fn aimed(aim: Aim, l: Layer) -> Aim { Aim { x: l.x + l.w / 2.0, y: l.y + l.h / 2.0, zoom: std.f32.clamp(aim.zoom, 1.0, 4.0) } }
+
+priv fn near(a: f32, b: f32) -> bool { a - b < 0.002 && b - a < 0.002 }
+
+test "sizes are even and have the right shape" {
+    let all = templates()
+    for t in all {
+        for short in [720u32, 1080, 1440] {
+            let (w, h) = frame_size(t, short)
+            assert w % 2 == 0 && h % 2 == 0 && std.num.min(w, h) == short && std.num.max(w, h) <= 4096
+            assert near(w.to_f32() / h.to_f32(), t.wide.to_f32() / t.high.to_f32())
+        }
+    }
+    assert frame_size(all[0], 1080) == (1080, 1920) && frame_size(all[4], 1080) == (1080, 1350) && frame_size(all[7], 1080) == (1920, 1080)
+}
+
+test "nothing is stretched and all of it is inside" {
+    for shape in [1.3333f32, 1.7778, 0.5625] {
+        for t in templates() {
+            for layout in [Layout.Fill, Layout.Blur, Layout.Split] {
+                for zoom in [1.0f32, 1.7, 4.0] {
+                    let size = frame_size(t, 1080)
+                    let out = size.0.to_f32() / size.1.to_f32()
+                    let f = frame_of(size, shape, layout, Aim { x: 0.9, y: 0.1, zoom: zoom }, Aim { x: 0.0, y: 1.0, zoom: zoom })
+                    for l in [f.back, f.first, f.second] {
+                        assert l.x >= 0.0 && l.y >= 0.0 && l.x + l.w < 1.001 && l.y + l.h < 1.001
+                        assert l.to_x >= 0.0 && l.to_y >= 0.0 && l.to_x + l.to_w < 1.001 && l.to_y + l.to_h < 1.001
+                        let ratio = l.w * shape / l.h / (l.to_w * out / l.to_h)
+                        assert ratio > 0.995 && ratio < 1.005
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the aim stops at the edge" {
+    let aim = Aim { x: -3.0, y: 0.5, zoom: 1.0 }
+    let l = frame_of((1080, 1920), 1.7778, .Fill, aim, aim).first
+    let now = aimed(aim, l)
+    assert near(l.x, 0.0) && near(now.x, l.w / 2.0) && near(now.y, 0.5) && near(l.w, 0.3164)
+}

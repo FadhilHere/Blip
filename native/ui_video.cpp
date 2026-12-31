@@ -1179,25 +1179,8 @@ extern "C" void bu_video_state(BuVideo *out) {
     ReleaseSRWLockExclusive(&pl.lock);
 }
 
-extern "C" void bu_video_draw(float x, float y, float w, float h, float radius) {
-    if (!ui_target || !(w > 0) || !(h > 0)) return;
-    bu_rect(x, y, w, h, radius, 0xff000000);
-    if (!pl.video) return;
-    AcquireSRWLockExclusive(&pl.lock);
-    IMFSample *sample = pl.shown.sample;
-    if (sample) sample->AddRef();
-    uint32_t serial = pl.shown_serial;
-    Reader info = pl.info;
-    if (sample && info.gpu) info.gpu->AddRef(); // the player may be about to change it
-    ReleaseSRWLockExclusive(&pl.lock);
-    if (!sample) return;
-
-    float left = roundf(x * ui_scale), top = roundf(y * ui_scale), bw = roundf((x + w) * ui_scale) - left, bh = roundf((y + h) * ui_scale) - top;
-    float vw = (float)info.width * info.pixel, vh = (float)info.height, k = fminf(bw / vw, bh / vh);
-    float pw = fmaxf(1, roundf(vw * k)), ph = fmaxf(1, roundf(vh * k));
-    if (bw - pw < 2) pw = fmaxf(bw, 1); // no hairline of black
-    if (bh - ph < 2) ph = fmaxf(bh, 1);
-    UINT tw = pw < 8192 ? (UINT)pw : 8192, th = ph < 8192 ? (UINT)ph : 8192;
+// The frame shown now as tw * th pixels in video_bitmap. FALSE if there is none.
+static bool video_picture(IMFSample *sample, const Reader &info, uint32_t serial, UINT tw, UINT th) {
     if (!video_bitmap || tw != video_w || th != video_h || video_serial != serial) {
         if (scale(video_scaler, info, sample, tw, th)) {
             if (video_bitmap && (tw != video_w || th != video_h)) drop(video_bitmap);
@@ -1208,14 +1191,108 @@ extern "C" void bu_video_draw(float x, float y, float w, float h, float radius) 
             video_serial = serial;
         }
     }
+    return video_bitmap;
+}
+
+// The caller releases the sample and info.gpu.
+static IMFSample *shown_now(Reader &info, uint32_t &serial) {
+    AcquireSRWLockExclusive(&pl.lock);
+    IMFSample *sample = pl.shown.sample;
+    if (sample) sample->AddRef();
+    serial = pl.shown_serial;
+    info = pl.info;
+    if (sample && info.gpu) info.gpu->AddRef(); // the player may be about to change it
+    ReleaseSRWLockExclusive(&pl.lock);
+    return sample;
+}
+
+extern "C" void bu_video_draw(float x, float y, float w, float h, float radius) {
+    if (!ui_target || !(w > 0) || !(h > 0)) return;
+    bu_rect(x, y, w, h, radius, 0xff000000);
+    if (!pl.video) return;
+    Reader info;
+    uint32_t serial;
+    IMFSample *sample = shown_now(info, serial);
+    if (!sample) return;
+
+    float left = roundf(x * ui_scale), top = roundf(y * ui_scale), bw = roundf((x + w) * ui_scale) - left, bh = roundf((y + h) * ui_scale) - top;
+    float vw = (float)info.width * info.pixel, vh = (float)info.height, k = fminf(bw / vw, bh / vh);
+    float pw = fmaxf(1, roundf(vw * k)), ph = fmaxf(1, roundf(vh * k));
+    if (bw - pw < 2) pw = fmaxf(bw, 1); // no hairline of black
+    if (bh - ph < 2) ph = fmaxf(bh, 1);
+    bool good = video_picture(sample, info, serial, pw < 8192 ? (UINT)pw : 8192, ph < 8192 ? (UINT)ph : 8192);
     drop(sample);
     drop(info.gpu);
-    if (!video_bitmap) return;
+    if (!good) return;
     float px = left + floorf((bw - pw) / 2), py = top + floorf((bh - ph) / 2);
     bool all = pw == bw && ph == bh;
     if (radius > 0 && !all) bu_push_clip(x, y, w, h, radius);
     ui_picture(video_bitmap, {0, 0, (float)video_w, (float)video_h}, {px, py, px + pw, py + ph}, all ? radius : 0);
     if (radius > 0 && !all) bu_pop_clip();
+}
+
+// A part of the picture in video_scaler.pixels, so small that it is soft when it is drawn large.
+static void draw_blurred(const BcLayer &l, D2D1_RECT_F to) {
+    enum { MOST = 64 };
+    static uint32_t cells[MOST * MOST];
+    static float a[MOST * MOST][3], b[MOST * MOST][3];
+    float w = to.right - to.left, h = to.bottom - to.top, k = 36 / fminf(w, h);
+    int nx = (int)fminf(fmaxf(w * k, 2), MOST), ny = (int)fminf(fmaxf(h * k, 2), MOST);
+    constexpr int TAPS = 6;
+    for (int y = 0; y < ny; y++) for (int x = 0; x < nx; x++) {
+        float *c = a[y * nx + x];
+        c[0] = c[1] = c[2] = 0;
+        for (int j = 0; j < TAPS; j++) for (int i = 0; i < TAPS; i++) {
+            float u = l.x + l.w * ((float)x + ((float)i + 0.5f) / TAPS) / (float)nx, v = l.y + l.h * ((float)y + ((float)j + 0.5f) / TAPS) / (float)ny;
+            UINT px = (UINT)fminf(fmaxf(u, 0) * (float)video_w, (float)video_w - 1), py = (UINT)fminf(fmaxf(v, 0) * (float)video_h, (float)video_h - 1);
+            uint32_t p = video_scaler.pixels[(size_t)py * video_w + px];
+            for (int n = 0; n < 3; n++) c[n] += (float)(p >> n * 8 & 255) / (TAPS * TAPS);
+        }
+    }
+    for (int pass = 0; pass < 2; pass++) { // 1 2 1, across and down
+        for (int y = 0; y < ny; y++) for (int x = 0; x < nx; x++) for (int n = 0; n < 3; n++)
+            b[y * nx + x][n] = (a[y * nx + (x ? x - 1 : 0)][n] + 2 * a[y * nx + x][n] + a[y * nx + (x + 1 < nx ? x + 1 : x)][n]) / 4;
+        for (int y = 0; y < ny; y++) for (int x = 0; x < nx; x++) for (int n = 0; n < 3; n++)
+            a[y * nx + x][n] = (b[(y ? y - 1 : 0) * nx + x][n] + 2 * b[y * nx + x][n] + b[(y + 1 < ny ? y + 1 : y) * nx + x][n]) / 4;
+    }
+    for (int i = 0; i < nx * ny; i++) cells[i] = 0xff000000 | (uint32_t)(a[i][2] + 0.5f) << 16 | (uint32_t)(a[i][1] + 0.5f) << 8 | (uint32_t)(a[i][0] + 0.5f);
+    ID2D1Bitmap1 *soft = to_bitmap(cells, (UINT)nx, (UINT)ny);
+    if (soft) ui_picture(soft, {0, 0, (float)nx, (float)ny}, to, 0);
+    drop(soft);
+}
+
+extern "C" void bu_video_frame(float x, float y, float w, float h, float radius, const BcFrame *frame) {
+    if (!ui_target || !frame || !(w > 0) || !(h > 0)) return;
+    bu_rect(x, y, w, h, radius, 0xff000000);
+    if (!pl.video) return;
+    Reader info;
+    uint32_t serial;
+    IMFSample *sample = shown_now(info, serial);
+    if (!sample) return;
+
+    float left = roundf(x * ui_scale), top = roundf(y * ui_scale), bw = roundf((x + w) * ui_scale) - left, bh = roundf((y + h) * ui_scale) - top;
+    // As large as the sharpest layer needs, but this is only a preview.
+    float pw = 2, ph = 2;
+    for (uint32_t i = 0; i < frame->count && i < 2; i++) {
+        const BcLayer &l = frame->layers[i];
+        pw = fmaxf(pw, bw * l.to_w / fmaxf(l.w, 0.01f));
+        ph = fmaxf(ph, bh * l.to_h / fmaxf(l.h, 0.01f));
+    }
+    pw = fminf(pw, fminf((float)info.width, 1280));
+    ph = fminf(ph, fminf((float)info.height, 1280));
+    bool good = video_picture(sample, info, serial, (UINT)roundf(pw), (UINT)roundf(ph));
+    drop(sample);
+    drop(info.gpu);
+    if (!good) return;
+    bu_push_clip(x, y, w, h, radius);
+    if (frame->blur && video_scaler.pixels) draw_blurred(frame->back, {left, top, left + bw, top + bh});
+    for (uint32_t i = 0; i < frame->count && i < 2; i++) {
+        const BcLayer &l = frame->layers[i];
+        float vw = (float)video_w, vh = (float)video_h;
+        ui_picture(video_bitmap, {l.x * vw, l.y * vh, (l.x + l.w) * vw, (l.y + l.h) * vh},
+                   {left + roundf(bw * l.to_x), top + roundf(bh * l.to_y), left + roundf(bw * (l.to_x + l.to_w)), top + roundf(bh * (l.to_y + l.to_h))}, 0);
+    }
+    bu_pop_clip();
 }
 
 extern "C" void bu_forget(const uint8_t *path, size_t length) {

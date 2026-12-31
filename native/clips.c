@@ -1,5 +1,5 @@
 // What can be done with a finished clip. See clips.h. The first half knows the MP4 format: it cuts clips by copying their
-// compressed frames into a new file. The second half makes small copies with Media Foundation.
+// compressed frames into a new file. The second half encodes again with Media Foundation: small copies and other shapes.
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
@@ -801,24 +801,26 @@ done:
 typedef struct {
     wchar_t path[PATH], to[PATH];
     Cut cut;
-    uint64_t max_bytes; // 0 only cuts
+    uint64_t max_bytes; // 0 has no limit
+    BOOL framed;
+    BcFrame frame;
 } Work;
 
-static BOOL shrink(Work *w);
+static BOOL make_copy(Work *w);
 
 static DWORD WINAPI job_main(void *argument) {
     Work *w = argument;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     BOOL good = GetFileAttributesW(w->to) == INVALID_FILE_ATTRIBUTES; // never over another clip
     if (!good) logf_("There is already a file with the name of the new clip.");
-    else good = w->max_bytes ? shrink(w) : cut(w->path, w->to, &w->cut) != 0;
+    else good = w->max_bytes || w->framed ? make_copy(w) : cut(w->path, w->to, &w->cut) != 0;
     free(w);
     if (good) job_percent = 100;
     InterlockedExchange(&job_state, good ? BC_JOB_DONE : BC_JOB_FAILED);
     return 0;
 }
 
-static int32_t start_job(const char *path, uint32_t from_ms, uint32_t to_ms, uint64_t max_bytes, const char *to) {
+static int32_t start_job(const char *path, uint32_t from_ms, uint32_t to_ms, uint64_t max_bytes, const BcFrame *frame, const char *to) {
     static volatile LONG starting;
     if (InterlockedExchange(&starting, 1)) return 0;
     Work *w = NULL;
@@ -827,6 +829,8 @@ static int32_t start_job(const char *path, uint32_t from_ms, uint32_t to_ms, uin
     if (good) {
         w->cut = (Cut){.from = from_ms * MS, .to = to_ms * MS, .to_percent = 100};
         w->max_bytes = max_bytes;
+        w->framed = frame != NULL;
+        if (frame) w->frame = *frame;
         job_percent = job_cancel = 0;
         InterlockedExchange(&job_state, BC_JOB_RUNNING);
         HANDLE thread = CreateThread(NULL, 0, job_main, w, 0, NULL);
@@ -842,11 +846,24 @@ static int32_t start_job(const char *path, uint32_t from_ms, uint32_t to_ms, uin
 }
 
 int32_t bc_cut(const char *path, uint32_t from_ms, uint32_t to_ms, const char *to) {
-    return start_job(path, from_ms, to_ms, 0, to);
+    return start_job(path, from_ms, to_ms, 0, NULL, to);
 }
 
 int32_t bc_shrink(const char *path, uint32_t from_ms, uint32_t to_ms, uint64_t max_bytes, const char *to) {
-    return max_bytes ? start_job(path, from_ms, to_ms, max_bytes, to) : 0;
+    return max_bytes ? start_job(path, from_ms, to_ms, max_bytes, NULL, to) : 0;
+}
+
+static BOOL inside(float at, float size) { return at >= -0.001f && size > 0.001f && at + size <= 1.001f; } // also FALSE for NaN
+
+static BOOL layer_good(const BcLayer *l) {
+    return inside(l->x, l->w) && inside(l->y, l->h) && inside(l->to_x, l->to_w) && inside(l->to_y, l->to_h);
+}
+
+int32_t bc_reframe(const char *path, uint32_t from_ms, uint32_t to_ms, const BcFrame *frame, const char *to) {
+    if (!frame || frame->width < 64 || frame->height < 64 || frame->width > 4096 || frame->height > 4096) return 0;
+    if ((frame->width | frame->height) & 1 || !frame->count || frame->count > 2 || (frame->blur && !layer_good(&frame->back))) return 0;
+    for (uint32_t i = 0; i < frame->count; i++) if (!layer_good(&frame->layers[i])) return 0;
+    return start_job(path, from_ms, to_ms, 0, frame, to);
 }
 
 uint32_t bc_job(uint32_t *percent) {
@@ -858,7 +875,7 @@ uint32_t bc_job(uint32_t *percent) {
 
 void bc_job_cancel(void) { job_cancel = 1; }
 
-// ---- Small copies ----------------------------------------------------------------------------------------
+// ---- Copies that are encoded again ----------------------------------------------------------------------------------------
 
 #define CODEC_ID(name) static const GUID ID_##name = {STATIC_CODECAPI_##name}
 CODEC_ID(AVEncCommonRateControlMode);
@@ -890,6 +907,13 @@ static Look choose_look(const BcClip *c, double bits) {
     }
     // More than this can't be seen.
     l.video_bits = (uint32_t)min(l.video_bits, 0.15 * l.width * l.height * l.fps);
+    return l;
+}
+
+static Look frame_look(const BcClip *c, const BcFrame *f) {
+    Look l = {f->width, f->height, min(max(c->fps, 1), 60), 0, 192000};
+    // Every site encodes once more, so it gets a good one.
+    l.video_bits = (uint32_t)min(max(0.13 * l.width * l.height * l.fps, 4e6), 40e6);
     return l;
 }
 
@@ -942,7 +966,8 @@ static HRESULT sound_type(const GUID *subtype, uint32_t rate, uint32_t bytes, IM
 }
 
 // Makes the picture smaller and its pixels square. Media Foundation can scale too, but it keeps the shape of the recording
-// and puts black bars around a 4:3 clip.
+// and puts black bars around a 4:3 clip. With a frame it puts parts of the picture where that wants them.
+enum { SMALLER = 5 }; // for the blur: a quarter of the size, an eighth, and so on
 typedef struct {
     uint32_t from_width, from_height, stride, lines; // the picture, and the memory it lies in
     uint32_t width, height;
@@ -951,11 +976,30 @@ typedef struct {
     ID3D11VideoProcessorEnumerator *list;
     ID3D11VideoProcessor *processor;
     IMFVideoSampleAllocatorEx *textures;
+    const BcFrame *frame; // or NULL
+    ID3D11Texture2D *soft[SMALLER];
 } Stretcher;
+
+static LONG even(float at, uint32_t size) { return (LONG)(min(max(at, 0.0f), 1.0f) * (float)size / 2 + 0.5f) * 2; }
+
+// Color has half the size, so everything is at even places.
+static RECT part_of(float x, float y, float w, float h, uint32_t width, uint32_t height) {
+    width &= ~1u;
+    height &= ~1u;
+    RECT r = {even(x, width), even(y, height), even(x + w, width), even(y + h, height)};
+    r.left = min(r.left, (LONG)width - 2);
+    r.top = min(r.top, (LONG)height - 2);
+    r.right = max(r.right, r.left + 2);
+    r.bottom = max(r.bottom, r.top + 2);
+    return r;
+}
+
+static uint32_t smaller(uint32_t size, int step) { return max(size >> (step + 2), 16) & ~1u; }
 
 static void stretcher_close(Stretcher *s) {
     if (s->textures) IMFVideoSampleAllocatorEx_UninitializeSampleAllocator(s->textures);
     RELEASE(s->textures);
+    for (int i = 0; i < SMALLER; i++) RELEASE(s->soft[i]);
     RELEASE(s->processor);
     RELEASE(s->list);
     RELEASE(s->context);
@@ -977,14 +1021,16 @@ static HRESULT stretcher_open_gpu(Stretcher *s, ID3D11Device *device, IMFDXGIDev
     TRY(ID3D11VideoDevice_CreateVideoProcessorEnumerator(s->device, &desc, &s->list));
     TRY(ID3D11VideoDevice_CreateVideoProcessor(s->device, s->list, 0, &s->processor));
     ID3D11VideoContext_VideoProcessorSetStreamAutoProcessingMode(s->context, s->processor, 0, FALSE);
-    RECT from = {0, 0, (LONG)s->from_width, (LONG)s->from_height}, to = {0, 0, (LONG)s->width, (LONG)s->height};
-    ID3D11VideoContext_VideoProcessorSetStreamSourceRect(s->context, s->processor, 0, TRUE, &from);
-    ID3D11VideoContext_VideoProcessorSetStreamDestRect(s->context, s->processor, 0, TRUE, &to);
-    ID3D11VideoContext_VideoProcessorSetOutputTargetRect(s->context, s->processor, TRUE, &to);
     // The same on both sides, so colors are left alone.
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE color = {.YCbCr_Matrix = 1, .Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235};
     ID3D11VideoContext_VideoProcessorSetStreamColorSpace(s->context, s->processor, 0, &color);
     ID3D11VideoContext_VideoProcessorSetOutputColorSpace(s->context, s->processor, &color);
+
+    for (int i = 0; i < SMALLER && s->frame && s->frame->blur; i++) {
+        D3D11_TEXTURE2D_DESC d = {.Width = smaller(s->width, i), .Height = smaller(s->height, i), .MipLevels = 1, .ArraySize = 1,
+                                  .Format = DXGI_FORMAT_NV12, .SampleDesc = {1, 0}, .BindFlags = D3D11_BIND_RENDER_TARGET};
+        TRY(ID3D11Device_CreateTexture2D(device, &d, NULL, &s->soft[i]));
+    }
 
     TRY(MFCreateVideoSampleAllocatorEx(&IID_IMFVideoSampleAllocatorEx, (void **)&s->textures));
     TRY(IMFVideoSampleAllocatorEx_SetDirectXManager(s->textures, (IUnknown *)manager));
@@ -1019,15 +1065,66 @@ done:
     return hr;
 }
 
+// Draws a part of one texture into a part of another and leaves the rest of that alone.
+static HRESULT draw_part(Stretcher *s, ID3D11Texture2D *from, UINT from_slice, RECT a, ID3D11Texture2D *to, UINT to_slice, RECT b) {
+    HRESULT hr;
+    int where = 0;
+    ID3D11VideoProcessorInputView *in = NULL;
+    ID3D11VideoProcessorOutputView *view = NULL;
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in_desc = {.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D, .Texture2D = {.ArraySlice = from_slice}};
+    TRY(ID3D11VideoDevice_CreateVideoProcessorInputView(s->device, (ID3D11Resource *)from, s->list, &in_desc, &in));
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out_desc = {.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D};
+    if (to_slice) {
+        out_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+        out_desc.Texture2DArray.FirstArraySlice = to_slice;
+        out_desc.Texture2DArray.ArraySize = 1;
+    }
+    TRY(ID3D11VideoDevice_CreateVideoProcessorOutputView(s->device, (ID3D11Resource *)to, s->list, &out_desc, &view));
+    ID3D11VideoContext_VideoProcessorSetStreamSourceRect(s->context, s->processor, 0, TRUE, &a);
+    ID3D11VideoContext_VideoProcessorSetStreamDestRect(s->context, s->processor, 0, TRUE, &b);
+    ID3D11VideoContext_VideoProcessorSetOutputTargetRect(s->context, s->processor, TRUE, &b);
+    D3D11_VIDEO_PROCESSOR_STREAM stream = {.Enable = TRUE, .pInputSurface = in};
+    TRY(ID3D11VideoContext_VideoProcessorBlt(s->context, s->processor, view, 0, 1, &stream));
+done:
+    if (FAILED(hr)) logf_("Drawing on the GPU failed at line %d: 0x%08lx", where, hr);
+    RELEASE(view);
+    RELEASE(in);
+    return hr;
+}
+
+static HRESULT draw_frame(Stretcher *s, ID3D11Texture2D *from, UINT from_slice, ID3D11Texture2D *to, UINT to_slice) {
+    HRESULT hr;
+    int where = 0;
+    const BcFrame *f = s->frame;
+    RECT whole = {0, 0, (LONG)s->width, (LONG)s->height};
+    if (!f) return draw_part(s, from, from_slice, (RECT){0, 0, (LONG)s->from_width, (LONG)s->from_height}, to, to_slice, whole);
+    if (f->blur) {
+        // Made small and large again step by step, each of which softens it. That costs next to nothing.
+        RECT size[SMALLER];
+        for (int i = 0; i < SMALLER; i++) size[i] = (RECT){0, 0, (LONG)smaller(s->width, i), (LONG)smaller(s->height, i)};
+        TRY(draw_part(s, from, from_slice, part_of(f->back.x, f->back.y, f->back.w, f->back.h, s->from_width, s->from_height), s->soft[0], 0, size[0]));
+        for (int i = 1; i < SMALLER; i++) TRY(draw_part(s, s->soft[i - 1], 0, size[i - 1], s->soft[i], 0, size[i]));
+        for (int i = SMALLER - 1; i > 0; i--) TRY(draw_part(s, s->soft[i], 0, size[i], s->soft[i - 1], 0, size[i - 1]));
+        TRY(draw_part(s, s->soft[0], 0, size[0], to, to_slice, whole));
+    }
+    for (uint32_t i = 0; i < f->count; i++) {
+        const BcLayer *l = &f->layers[i];
+        TRY(draw_part(s, from, from_slice, part_of(l->x, l->y, l->w, l->h, s->from_width, s->from_height), to, to_slice,
+                      part_of(l->to_x, l->to_y, l->to_w, l->to_h, s->width, s->height)));
+    }
+    hr = S_OK;
+done:
+    (void)where;
+    return hr;
+}
+
 static HRESULT stretch_gpu(Stretcher *s, IMFDXGIBuffer *from, IMFSample **out) {
     HRESULT hr;
     int where = 0;
     IMFMediaBuffer *buffer = NULL;
     IMFDXGIBuffer *to = NULL;
     ID3D11Texture2D *source = NULL, *target = NULL;
-    ID3D11VideoProcessorInputView *in = NULL;
-    ID3D11VideoProcessorOutputView *view = NULL;
-    UINT slice = 0;
+    UINT slice = 0, to_slice = 0;
     // The encoder gives textures back when it is done with them.
     for (int i = 0; i < 1000; i++) {
         hr = IMFVideoSampleAllocatorEx_AllocateSample(s->textures, out);
@@ -1037,28 +1134,15 @@ static HRESULT stretch_gpu(Stretcher *s, IMFDXGIBuffer *from, IMFSample **out) {
     TRY(hr);
     TRY(IMFDXGIBuffer_GetResource(from, &IID_ID3D11Texture2D, (void **)&source));
     TRY(IMFDXGIBuffer_GetSubresourceIndex(from, &slice));
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in_desc = {.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D, .Texture2D = {.ArraySlice = slice}};
-    TRY(ID3D11VideoDevice_CreateVideoProcessorInputView(s->device, (ID3D11Resource *)source, s->list, &in_desc, &in));
-
     TRY(IMFSample_GetBufferByIndex(*out, 0, &buffer));
     TRY(IMFMediaBuffer_QueryInterface(buffer, &IID_IMFDXGIBuffer, (void **)&to));
     TRY(IMFDXGIBuffer_GetResource(to, &IID_ID3D11Texture2D, (void **)&target));
-    TRY(IMFDXGIBuffer_GetSubresourceIndex(to, &slice));
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out_desc = {.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D};
-    if (slice) {
-        out_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
-        out_desc.Texture2DArray.FirstArraySlice = slice;
-        out_desc.Texture2DArray.ArraySize = 1;
-    }
-    TRY(ID3D11VideoDevice_CreateVideoProcessorOutputView(s->device, (ID3D11Resource *)target, s->list, &out_desc, &view));
-    D3D11_VIDEO_PROCESSOR_STREAM stream = {.Enable = TRUE, .pInputSurface = in};
-    TRY(ID3D11VideoContext_VideoProcessorBlt(s->context, s->processor, view, 0, 1, &stream));
+    TRY(IMFDXGIBuffer_GetSubresourceIndex(to, &to_slice));
+    TRY(draw_frame(s, source, slice, target, to_slice));
     DWORD size = 0;
     if (SUCCEEDED(IMFMediaBuffer_GetMaxLength(buffer, &size))) IMFMediaBuffer_SetCurrentLength(buffer, size);
 done:
     (void)where;
-    RELEASE(view);
-    RELEASE(in);
     RELEASE(target);
     RELEASE(source);
     RELEASE(to);
@@ -1067,20 +1151,87 @@ done:
     return hr;
 }
 
-// Each new pixel is the average of the old ones it covers. `parts` values lie next to each other: one for brightness, two for color.
-static void stretch_plane(const uint8_t *from, uint32_t stride, uint32_t from_w, uint32_t from_h, uint8_t *to, uint32_t w, uint32_t h, uint32_t parts) {
+typedef struct { uint8_t *p; uint32_t stride; } Plane;
+
+// Draws the part `a` of one plane into the part `b` of another. Where the picture gets smaller, each new pixel is the average of
+// the old ones it covers; where it gets larger, it is mixed from its four neighbors. `parts` values lie next to each other: one
+// for brightness, two for color.
+static void stretch_plane(Plane from, RECT a, Plane to, RECT b, uint32_t parts) {
+    uint32_t from_w = (uint32_t)(a.right - a.left), from_h = (uint32_t)(a.bottom - a.top);
+    uint32_t w = (uint32_t)(b.right - b.left), h = (uint32_t)(b.bottom - b.top);
+    const uint8_t *in = from.p + (size_t)a.top * from.stride + (size_t)a.left * parts;
+    BOOL larger = w > from_w || h > from_h;
     for (uint32_t y = 0; y < h; y++) {
+        uint8_t *out = to.p + ((size_t)b.top + y) * to.stride + (size_t)b.left * parts;
         uint32_t y0 = y * from_h / h, y1 = max((y + 1) * from_h / h, y0 + 1);
+        // The middle of the new pixel in the old picture, in 256ths.
+        int64_t v = min(max(((int64_t)y * 2 + 1) * from_h * 128 / h - 128, 0), (int64_t)(from_h - 1) * 256);
+        uint32_t v0 = (uint32_t)(v >> 8), v1 = min(v0 + 1, from_h - 1), fv = (uint32_t)v & 255;
         for (uint32_t x = 0; x < w; x++) {
+            if (larger) {
+                int64_t u = min(max(((int64_t)x * 2 + 1) * from_w * 128 / w - 128, 0), (int64_t)(from_w - 1) * 256);
+                uint32_t u0 = (uint32_t)(u >> 8), u1 = min(u0 + 1, from_w - 1), fu = (uint32_t)u & 255;
+                const uint8_t *top = in + (size_t)v0 * from.stride, *low = in + (size_t)v1 * from.stride;
+                for (uint32_t part = 0; part < parts; part++) {
+                    uint32_t one = top[u0 * parts + part] * (256 - fu) + top[u1 * parts + part] * fu;
+                    uint32_t two = low[u0 * parts + part] * (256 - fu) + low[u1 * parts + part] * fu;
+                    *out++ = (uint8_t)((one * (256 - fv) + two * fv + 32768) >> 16);
+                }
+                continue;
+            }
             uint32_t x0 = x * from_w / w, x1 = max((x + 1) * from_w / w, x0 + 1);
             for (uint32_t part = 0; part < parts; part++) {
                 uint32_t sum = 0, n = (y1 - y0) * (x1 - x0);
-                for (uint32_t v = y0; v < y1; v++)
-                    for (uint32_t u = x0; u < x1; u++) sum += from[(size_t)v * stride + u * parts + part];
-                *to++ = (uint8_t)((sum + n / 2) / n);
+                for (uint32_t j = y0; j < y1; j++)
+                    for (uint32_t i = x0; i < x1; i++) sum += in[(size_t)j * from.stride + i * parts + part];
+                *out++ = (uint8_t)((sum + n / 2) / n);
             }
         }
     }
+}
+
+typedef struct { uint8_t *p; uint32_t stride, lines; } Nv12;
+
+static void stretch_nv12(Nv12 from, RECT a, Nv12 to, RECT b) {
+    stretch_plane((Plane){from.p, from.stride}, a, (Plane){to.p, to.stride}, b, 1);
+    RECT c = {a.left / 2, a.top / 2, a.right / 2, a.bottom / 2}, d = {b.left / 2, b.top / 2, b.right / 2, b.bottom / 2};
+    stretch_plane((Plane){from.p + (size_t)from.stride * from.lines, from.stride}, c,
+                  (Plane){to.p + (size_t)to.stride * to.lines, to.stride}, d, 2);
+}
+
+static BOOL draw_cpu(const Stretcher *s, uint8_t *from, uint8_t *to) {
+    const BcFrame *f = s->frame;
+    Nv12 in = {from, s->stride, s->lines}, out = {to, s->width, s->height};
+    RECT whole = {0, 0, (LONG)s->width, (LONG)s->height};
+    if (!f) {
+        stretch_nv12(in, (RECT){0, 0, (LONG)s->from_width & ~1, (LONG)s->from_height & ~1}, out, whole);
+        return TRUE;
+    }
+    if (f->blur) { // as on the GPU
+        Nv12 soft[SMALLER] = {0};
+        RECT size[SMALLER];
+        BOOL good = TRUE;
+        for (int i = 0; i < SMALLER; i++) {
+            uint32_t w = smaller(s->width, i), h = smaller(s->height, i);
+            size[i] = (RECT){0, 0, (LONG)w, (LONG)h};
+            soft[i] = (Nv12){malloc((size_t)w * h * 3 / 2), w, h};
+            good &= soft[i].p != NULL;
+        }
+        if (good) {
+            stretch_nv12(in, part_of(f->back.x, f->back.y, f->back.w, f->back.h, s->from_width, s->from_height), soft[0], size[0]);
+            for (int i = 1; i < SMALLER; i++) stretch_nv12(soft[i - 1], size[i - 1], soft[i], size[i]);
+            for (int i = SMALLER - 1; i > 0; i--) stretch_nv12(soft[i], size[i], soft[i - 1], size[i - 1]);
+            stretch_nv12(soft[0], size[0], out, whole);
+        }
+        for (int i = 0; i < SMALLER; i++) free(soft[i].p);
+        if (!good) return FALSE;
+    }
+    for (uint32_t i = 0; i < f->count; i++) {
+        const BcLayer *l = &f->layers[i];
+        stretch_nv12(in, part_of(l->x, l->y, l->w, l->h, s->from_width, s->from_height), out,
+                     part_of(l->to_x, l->to_y, l->to_w, l->to_h, s->width, s->height));
+    }
+    return TRUE;
 }
 
 static HRESULT stretch_cpu(Stretcher *s, IMFSample *from, IMFSample **out) {
@@ -1095,9 +1246,7 @@ static HRESULT stretch_cpu(Stretcher *s, IMFSample *from, IMFSample **out) {
     if (size < (uint64_t)s->stride * s->lines * 3 / 2) hr = MF_E_BUFFERTOOSMALL;
     else hr = IMFMediaBuffer_Lock(target, &b, NULL, NULL);
     if (SUCCEEDED(hr)) {
-        stretch_plane(a, s->stride, s->from_width, s->from_height, b, s->width, s->height, 1);
-        stretch_plane(a + (size_t)s->stride * s->lines, s->stride, s->from_width / 2, s->from_height / 2,
-                      b + (size_t)s->width * s->height, s->width / 2, s->height / 2, 2);
+        if (!draw_cpu(s, a, b)) hr = E_OUTOFMEMORY;
         IMFMediaBuffer_Unlock(target);
         IMFMediaBuffer_SetCurrentLength(target, need);
     }
@@ -1129,7 +1278,7 @@ static HRESULT stretch(Stretcher *s, IMFSample *from, IMFSample **out) {
 // What the source reader gives is on the time line of the samples; the edit list has to be added.
 typedef struct { int64_t from, to, video_start, sound_start; BOOL sound; } Range; // 100 ns
 
-static HRESULT encode(const wchar_t *path, const wchar_t *to, const BcClip *clip, const Range *range, const Look *look, BOOL gpu, int percent_from, int percent_to) {
+static HRESULT encode(const wchar_t *path, const wchar_t *to, const BcClip *clip, const Range *range, const Look *look, const BcFrame *frame, BOOL gpu, int percent_from, int percent_to) {
     enum { V = 0, A = 1 };
     static const DWORD stream_of[] = {MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_FIRST_AUDIO_STREAM};
     HRESULT hr;
@@ -1169,6 +1318,7 @@ static HRESULT encode(const wchar_t *path, const wchar_t *to, const BcClip *clip
     set_look(input, look, &MFVideoFormat_NV12);
     stretcher.width = look->width;
     stretcher.height = look->height;
+    stretcher.frame = frame;
     TRY(stretcher_open(&stretcher, clip, reader, stream_of[V], device, manager, input)); // device is NULL without the GPU
     TRY(MFCreateMediaType(&type));
     set_look(type, look, &MFVideoFormat_H264);
@@ -1247,7 +1397,7 @@ static HRESULT encode(const wchar_t *path, const wchar_t *to, const BcClip *clip
             }
             if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) { // a new size in the middle: the old scaler is of no use
                 Stretcher old = stretcher;
-                stretcher = (Stretcher){.width = look->width, .height = look->height};
+                stretcher = (Stretcher){.width = look->width, .height = look->height, .frame = frame};
                 stretcher_close(&old);
                 TRY(stretcher_open(&stretcher, clip, reader, stream_of[V], device, manager, scaled));
             }
@@ -1297,7 +1447,7 @@ static HRESULT encode(const wchar_t *path, const wchar_t *to, const BcClip *clip
     if (last_slot < 0) TRY(MF_E_INVALID_FILE_FORMAT);
     TRY(IMFSinkWriter_Finalize(writer));
 done:
-    if (FAILED(hr) && !job_cancel) logf_("Encoding a small copy failed at line %d: 0x%08lx", where, hr);
+    if (FAILED(hr) && !job_cancel) logf_("Encoding a copy failed at line %d: 0x%08lx", where, hr);
     RELEASE(buffer);
     RELEASE(cut_buffer);
     RELEASE(sample);
@@ -1315,7 +1465,8 @@ done:
     return hr;
 }
 
-static BOOL shrink(Work *w) {
+static BOOL make_copy(Work *w) {
+    const BcFrame *frame = w->framed ? &w->frame : NULL;
     BcClip clip = {0};
     Range range = {0};
     HANDLE f = open_clip(w->path);
@@ -1357,21 +1508,21 @@ static BOOL shrink(Work *w) {
         BOOL gpu = TRUE;
         for (int tries = 0; tries < 3 && !job_cancel; tries++) {
             // About 14 bytes in the tables for each frame, and 5 for each of the 47 pieces of sound a second
-            Look look = choose_look(&clip, bits - 5 * 47 * 8 - 14 * 8 * 60 - 40000 / seconds);
+            Look look = frame ? frame_look(&clip, frame) : choose_look(&clip, bits - 5 * 47 * 8 - 14 * 8 * 60 - 40000 / seconds);
             int percent = tries ? 90 + tries * 3 : 0;
-            HRESULT hr = encode(w->path, encoded, &clip, &range, &look, gpu, percent, tries ? percent + 3 : 90);
+            HRESULT hr = encode(w->path, encoded, &clip, &range, &look, frame, gpu, percent, tries ? percent + 3 : 90);
             if (FAILED(hr) && gpu && !job_cancel) {
                 logf_("Trying without the GPU.");
                 gpu = FALSE;
-                hr = encode(w->path, encoded, &clip, &range, &look, gpu, percent, tries ? percent + 3 : 90);
+                hr = encode(w->path, encoded, &clip, &range, &look, frame, gpu, percent, tries ? percent + 3 : 90);
             }
             if (FAILED(hr)) break;
             // Moves the movie box to the front.
             Cut last = {.most = w->max_bytes, .from_percent = job_percent, .to_percent = 100};
             uint64_t bytes = cut(encoded, w->to, &last);
             if (!bytes) break;
-            good = bytes <= w->max_bytes;
-            logf_("Small copy: %ux%u at %u FPS, %.2f Mbps, %.2f MB%s", look.width, look.height, look.fps, look.video_bits / 1e6,
+            good = !w->max_bytes || bytes <= w->max_bytes;
+            logf_("Copy: %ux%u at %u FPS, %.2f Mbps, %.2f MB%s", look.width, look.height, look.fps, look.video_bits / 1e6,
                   bytes / 1e6, good ? "" : " is too large");
             if (good) break;
             bits *= 0.97 * (double)w->max_bytes / (double)bytes;
