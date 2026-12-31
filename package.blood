@@ -1,7 +1,7 @@
 /// A very light instant replay recorder for games.
 Package {
     name: "blip"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "blip.main"
     ffi: Ffi {
         symbols: ["bc_*", "bu_*"]

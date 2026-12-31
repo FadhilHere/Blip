@@ -10,14 +10,13 @@ Butuh Windows 11 64-bit dan kartu grafis yang bisa merekam video (hampir semua N
 
 ## Mulai pakai
 
-1. Download `Blip-0.1.0.zip` dari halaman [Releases](https://github.com/FadhilHere/Blip/releases).
-2. Klik kanan zip-nya, pilih **Extract All**, dan taruh di folder yang tidak akan dipindah, misalnya `Documents`. Jangan jalankan dari dalam zip, dan jangan pisahkan `blip.exe` dari folder `voice`.
-3. Buka `blip.exe`. Windows mungkin menampilkan **"Windows protected your PC"** karena Blip belum punya tanda tangan digital. Klik **More info**, lalu **Run anyway**.
-4. Jendela Blip terbuka dan perekamnya langsung jalan. Ikonnya ada di dekat jam.
-5. Main seperti biasa. Begitu ada momen bagus, tekan **F10** atau bilang **"clip that"**.
-6. Tekan **Alt+B** untuk melihat clip-nya.
+1. Download **[Blip-Setup.exe](https://github.com/FadhilHere/Blip/releases/latest/download/Blip-Setup.exe)**.
+2. Buka file-nya. Windows mungkin menampilkan **"Windows protected your PC"** karena Blip belum punya tanda tangan digital. Klik **More info**, lalu **Run anyway**.
+3. Klik **Pasang**, lalu **Buka Blip**. Perekamnya langsung jalan, dan ikonnya ada di dekat jam.
+4. Main seperti biasa. Begitu ada momen bagus, tekan **F10** atau bilang **"clip that"**.
+5. Tekan **Alt+B** untuk melihat clip-nya.
 
-Supaya tidak perlu dibuka manual, nyalakan **Nyala bareng Windows** di Setting. Untuk mematikan Blip, klik kanan ikonnya di dekat jam, lalu pilih **Keluar**.
+Supaya tidak perlu dibuka manual, centang **Nyalakan Blip bareng Windows** saat memasang, atau nyalakan nanti di Setting. Untuk mematikan Blip, klik kanan ikonnya di dekat jam, lalu pilih **Keluar**. Untuk update, jalankan installer yang baru.
 
 ### Dari clip sampai terkirim
 
@@ -35,7 +34,7 @@ Supaya tidak perlu dibuka manual, nyalakan **Nyala bareng Windows** di Setting. 
 | Logo tidak muncul di game | Itu normal di mode Fullscreen, lihat [arti logo](#arti-logo-di-dalam-game). |
 | Masalah lain | Kirim file `%APPDATA%\Blip\blip.log`. Isinya bisa memuat nama jendela atau file, jadi cek dulu sebelum dikirim. |
 
-Untuk menghapus Blip: matikan **Nyala bareng Windows**, pilih **Keluar**, lalu hapus foldernya. Setting ada di `%APPDATA%\Blip`, dan clip kamu tetap ada di `Videos\Blip`.
+Untuk menghapus Blip, buka Settings Windows, **Apps**, **Installed apps**, lalu uninstall **Blip**. Clip di `Videos\Blip` dan setting di `%APPDATA%\Blip` tidak ikut dihapus.
 
 ## Cara menyimpan clip
 
@@ -138,9 +137,13 @@ Butuh Windows 11, [Blood](https://github.com/anomalyco/blood) 0.0.28, LLVM, dan 
 ./build/blip.exe
 ```
 
-`voice/bloodvoice.lib` sudah disertakan. Untuk membuatnya ulang, taruh sumber [TinyASR](https://github.com/dkaraush/tinyasr) di folder `tinyasr`, lalu jalankan `cargo build --release` di folder `voice`.
+`./release.sh` membuat installernya, `build/Blip-Setup.exe`. `voice/bloodvoice.lib` sudah disertakan. Untuk membuatnya ulang, taruh sumber [TinyASR](https://github.com/dkaraush/tinyasr) di folder `tinyasr`, lalu jalankan `cargo build --release` di folder `voice`.
 
 ## Terima kasih
 
 - [Crust](https://github.com/kleo6647/Crust), inspirasi aplikasi ini
 - [TinyASR](https://github.com/dkaraush/tinyasr) dan Silero VAD untuk pengenalan suara. Lisensinya ada di [voice/LICENSES.txt](voice/LICENSES.txt).
+
+## Lisensi
+
+[MIT](LICENSE). Bagian dari pihak lain punya lisensinya sendiri, lihat [voice/LICENSES.txt](voice/LICENSES.txt).
