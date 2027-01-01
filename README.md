@@ -8,7 +8,7 @@ Press a key or say <b>"clip that"</b>, and the last minute is saved.
 </p>
 
 <p align="center">
-<a href="https://github.com/FadhilHere/Blip/releases/latest/download/Blip-Setup.exe"><b>Download Blip-Setup.exe</b></a><br>
+<a href="https://github.com/FadhilHere/Blip/releases/latest/download/Blip-Setup.exe"><img src="icon/download.svg" alt="Download Blip for Windows" height="64"></a><br>
 Windows 11, 64-bit. NVIDIA, AMD or Intel graphics. 42 MB.
 </p>
 
