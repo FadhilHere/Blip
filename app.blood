@@ -38,6 +38,7 @@ extern service Recorder {
     fn loud(mut out: [u8]) -> i32 = "bc_loud"
     fn flyout_closed() = "bc_flyout_closed"
     fn pick_folder(mut out: [u8]) -> i32 = "bc_pick_folder"
+    fn devices(source: u32, mut out: [u8]) -> u64 = "bc_sound_devices"
     fn autostart(set: u32) -> i32 = "bc_autostart"
     fn disk_free(folder: std.ffi.CStr) -> u64 = "bc_disk_free"
     fn auto_mbps(width: u32, height: u32, fps: u32, codec: u32) -> u32 = "bc_auto_mbps"
@@ -129,6 +130,11 @@ priv struct App {
     flyout: bool,
     page: Page,
     tab: Tab,
+    /// Outputs and microphones, when they were asked for, and the list that is open: 0, 1 or -1.
+    devices: Vec<(str, str)>,
+    mics: Vec<(str, str)>,
+    devices_at: u64,
+    device_list: i64,
     /// The game whose clips are shown, RECORDINGS, or empty for all.
     filter: str,
     search: str,
@@ -1575,6 +1581,7 @@ priv fn App.trim_strip(mut a: App, i: u64, b: Box4, long: u32, v: Video) needs {
 // ---- Pages -------------------------------------------------------------------------------------------------
 
 const ROW: f32 = 52.0
+const DEVICE_ROW: f32 = 38.0
 const WARN: u32 = 0xFFFF7A7E
 
 /// The rows of a card, drawn one after the other. Each has its name on the left and what it changes on the right.
@@ -1846,7 +1853,7 @@ priv fn App.settings_page(mut a: App, b: Box4) needs { Ui, Recorder, Release, En
         put_center(t.x, t.y, t.w, t.h, names[i], 13.0, if mine { 600 } else { 400 }, if mine || a.p.hot(t) { WHITE } else { TEXT_2 })
         if mine { Ui.rect(t.x + 12.0, t.y + 34.0, t.w - 24.0, 3.0, 1.5, RED) }
         if tabs[i] == .General && a.outdated() { Ui.circle(t.x + t.w - 6.0, t.y + 11.0, 3.5, RED) }
-        if a.p.click(t, 4.0) { a.tab = tabs[i]; a.pane = new_scroll() }
+        if a.p.click(t, 4.0) { a.tab = tabs[i]; a.device_list = -1; a.pane = new_scroll() }
         x += t.w + 4.0
     }
     if a.tab == .Video && a.status.rec != 0 { put_right(p.x, y, p.w, 36.0, "Applies after the recording.", 12.0, 400, WARN) }
@@ -1909,18 +1916,82 @@ priv fn App.video_tab(mut a: App, x: f32, mut y: f32, w: f32) needs { Ui, Record
     y += 24.0
 }
 
-priv fn App.audio_tab(mut a: App, x: f32, mut y: f32, w: f32) needs { Ui } {
-    let r = card(x, mut y, w, ROW * (if a.set.mic { 5.0 } else { 3.0 }))
+/// The devices Windows has now, as an id and a name.
+priv fn devices_of(source: u32) -> Vec<(str, str)> needs { Recorder } {
+    let buffer: Vec<u8> = std.Vec.filled(16384, 0u8)
+    let n = Recorder.devices(source, mut buffer)
+    let all: Vec<(str, str)> = []
+    for line in std.text.from_utf8_lossy(buffer[0..n]).lines() {
+        let gap = line.find("\t") catch { std.NotFound => continue }
+        all.push((line[0..gap].clone(), line[gap + 1..line.len()].clone()))
+    }
+    all
+}
+
+/// Shows the device that is used, and all of them while it is open. Returns the one just chosen.
+priv fn App.device_rows(mut a: App, mut r: Rows, source: u32, title: str, devices: Vec<(str, str)>, chosen: str) -> Option<str> needs { Ui } {
+    let now = if chosen.is_empty() { "Windows default" } else { "Not connected. Using the Windows default." }
+    for d in devices { if d.0 == chosen { now = d.1.clone() } }
+    let open = a.device_list == source.to_i64()
+    if a.button_row(mut r, title, now, if open { "Close" } else { "Change" }, true) { a.device_list = if open { -1 } else { source.to_i64() }; a.p.again = true }
+    if !open { return .None }
+    let result: Option<str> = .None
+    let all: Vec<(str, str)> = [("", "Windows default")]
+    for d in devices { all.push((d.0.clone(), d.1.clone())) }
+    for d in all {
+        let b = r.row("", "", TEXT_3, r.w - 28.0, DEVICE_ROW)
+        let mine = d.0 == chosen
+        let c = box4(b.x, b.y + 3.0, b.w, b.h - 6.0)
+        if a.p.hot(c) { Ui.rect(c.x, c.y, c.w, c.h, 4.0, CONTROL) }
+        Ui.border(c.x + 10.0, c.y + c.h / 2.0 - 7.0, 14.0, 14.0, 7.0, 1.0, if mine { RED } else { TEXT_3 })
+        if mine { Ui.rect(c.x + 14.0, c.y + c.h / 2.0 - 3.0, 6.0, 6.0, 3.0, RED) }
+        put(c.x + 36.0, c.y, c.w - 46.0, c.h, d.1, 13.0, if mine { 600 } else { 400 }, if mine { TEXT } else { TEXT_2 })
+        if a.p.click(c, 4.0) { a.device_list = -1; a.p.again = true; if !mine { result = .Some(d.0.clone()) } }
+    }
+    result
+}
+
+priv fn App.audio_tab(mut a: App, x: f32, mut y: f32, w: f32) needs { Ui, Recorder } {
+    // Which of them are there can change at any time, but asking Windows takes a moment.
+    if a.devices_at == 0 || a.p.now.time_ms > a.devices_at + 3000 {
+        a.devices = devices_of(0)
+        a.mics = devices_of(1)
+        a.devices_at = a.p.now.time_ms
+    }
+    let listed = match a.device_list { 0 => a.devices.len() + 1, 1 => a.mics.len() + 1, _ => 0 }
     let mic = a.set.mic
+    let hears = mic || a.set.voice
+    let all = a.set.pc_sound == .All
+    if (a.device_list == 1 && !hears) || (a.device_list == 0 && !all) { a.device_list = -1; listed = 0 }
+
+    let high = ROW * (1.0 + (if hears { 1.0 } else { 0.0 }) + (if mic { 2.0 } else { 0.0 })) + (if a.device_list == 1 { listed.to_f32() * DEVICE_ROW } else { 0.0 })
+    let r = card(x, mut y, w, high)
     if a.switch_row(mut r, "Record mic", "", mic) { a.set.mic = !mic; a.changed() }
+    if hears {
+        if a.device_rows(mut r, 1, "Microphone", a.mics.clone(), a.set.mic_device) is .Some(id) { a.set.mic_device = id; a.changed() }
+    }
     if mic {
         if a.switch_row(mut r, "Reduce noise", "", a.set.clean_mic) { a.set.clean_mic = !a.set.clean_mic; a.changed() }
         let (v, _) = a.volume_row(mut r, "Mic volume", a.set.mic_volume, 0.0)
         if v != a.set.mic_volume { a.set.mic_volume = v; a.changed() }
     }
-    let (v, _) = a.volume_row(mut r, "Game volume", a.set.pc_volume, 0.0)
+
+    y += 12.0
+    let high = ROW * (if all { 4.0 } else { 3.0 }) + (if a.device_list == 0 { listed.to_f32() * DEVICE_ROW } else { 0.0 })
+    let r = card(x, mut y, w, high)
+    let about = match a.set.pc_sound { .All => "Everything you hear, like music and alerts", .GameAndChat => "No music, browser or alerts", .Game => "No voice chat, music or alerts" }
+    let n = a.choice_row(mut r, "PC sound", about, ["Everything", "Game + chat", "Game only"], match a.set.pc_sound { .All => 0, .GameAndChat => 1, .Game => 2 })
+    if n >= 0 { a.set.pc_sound = match n { 0 => .All, 1 => .GameAndChat, _ => .Game }; a.changed() }
+    if all {
+        if a.device_rows(mut r, 0, "Output device", a.devices.clone(), a.set.pc_device) is .Some(id) { a.set.pc_device = id; a.changed() }
+    }
+    let (v, _) = a.volume_row(mut r, if all { "PC volume" } else { "Game volume" }, a.set.pc_volume, 0.0)
     if v != a.set.pc_volume { a.set.pc_volume = v; a.changed() }
-    if a.switch_row(mut r, "Separate game, chat and mic", "Change each volume later, in the clip", a.set.tracks) { a.set.tracks = !a.set.tracks; a.changed() }
+    let about = if all && !a.set.pc_device.is_empty() { "Chat stays in the game sound with a chosen device" } else { "Change each volume later, in the clip" }
+    if a.switch_row(mut r, "Separate game, chat and mic", about, a.set.tracks) { a.set.tracks = !a.set.tracks; a.changed() }
+    let note = if all { "Changing the sound source restarts the replay." } else { "Without a game, Blip records everything. Changing the sound source restarts the replay." }
+    put(x, y + 8.0, w, 16.0, note, 12.0, 400, TEXT_3)
+    y += 24.0
 }
 
 priv fn App.game_tab(mut a: App, x: f32, mut y: f32, w: f32) needs { Ui, Engine } {
@@ -2107,7 +2178,7 @@ pub fn show_app(role: Role, set: Settings) -> u8 needs { Ui, Shelf, Recorder, Re
     let today = std.time.local(std.sys.Clock.wall()) catch { _ => std.time.DateTime { date: std.time.Date { year: 2000, month: 1, day: 1 }, time: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 } } }
     let a = App {
         p: new_pen(), set: set.clone(), status: no_status(), running: false, starting: 0, clips: [], today: today.date, folder: clips_folder(set),
-        data: data_folder(), temp: "${std.sys.Env.var("TEMP") ?? "."}/Blip", voices: "", flyout: flyout, page: .Clips, tab: .Video, filter: "", search: "", open: "",
+        data: data_folder(), temp: "${std.sys.Env.var("TEMP") ?? "."}/Blip", voices: "", flyout: flyout, page: .Clips, tab: .Video, devices: [], mics: [], devices_at: 0, device_list: -1, filter: "", search: "", open: "",
         from: 0, to: 0, volume: 1.0, grab: .Head, resume: false, dragged: 0, full: false, mouse: (0.0, 0.0), still_at: 0, tapped_at: 0, list: new_scroll(), gallery: new_scroll(), pane: new_scroll(), take: 0, toast: "", toast_until: 0,
         write_at: 0, choosing: .None, phrase: set.phrase.clone(), job: .None, next: .None, game: 100, chat: 100, mic: 100, try_chime: false, re: new_reframe(), percent: 0, autostart: Recorder.autostart(2) != 0,
         saw_saved: 0, saw_failed: 0, saw_recorded: 0, saw_rec_failed: 0, free: 0, free_at: 0, looked_at: 0, release: 0, release_percent: 0, fresh: "", version: "", closing: false,

@@ -141,6 +141,11 @@ static BOOL runs(DWORD process) {
     return found;
 }
 
+DWORD control_game(void) {
+    DWORD game = last_game_process;
+    return game && runs(game) ? game : 0;
+}
+
 static void rec_look(void) {
     static uint64_t last;
     if (bc_record_state() != BC_REC_ON || !rec_process || !cfg.rec_stop || GetTickCount64() - last < 900) return;

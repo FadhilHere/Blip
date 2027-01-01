@@ -66,6 +66,8 @@ Friend too loud? Mic too quiet? Open the clip and move the **Game**, **Chat** an
 
 - **Chat** works with the Discord desktop app, TeamSpeak, Mumble and Vesktop.
 - You can turn this off in Settings. New clips then have one mixed sound.
+- **Only want the game?** In **Settings > Audio**, choose **Everything**, **Game + chat** or **Game only**.
+- **More than one mic or headset?** Pick the one Blip records in the same place.
 
 ## In-game logo
 
@@ -105,7 +107,7 @@ Blip keeps it light: it saves the moment that just happened, or the whole match.
 
 | Problem | Try this |
 | --- | --- |
-| No mic, or "clip that" does nothing | In Windows Settings, open **Privacy & security > Microphone** and allow desktop apps. Then check **Voice** in Blip. |
+| No mic, or "clip that" does nothing | In Windows Settings, open **Privacy & security > Microphone** and allow desktop apps. Then check **Voice** in Blip. More than one mic? Pick yours in **Settings > Audio**. |
 | F9 or F10 does nothing | Another app may use it. Pick another key under **Hotkeys**. |
 | A recording is in two files | The game changed its resolution while recording. Both files are complete. |
 | Clips won't play | Switch the codec to **H.264** in Settings. It applies to new clips. |

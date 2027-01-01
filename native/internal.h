@@ -15,6 +15,7 @@ void logf_(const char *format, ...);
 HMONITOR game_monitor(void);
 HMONITOR primary_monitor(void);
 void control_rec(void);
+DWORD control_game(void); // the process of the game that runs, or 0
 BOOL ring_there(void); // something is captured, for the replay or for a recording
 BOOL recording(void); // video of the last moments is there to be saved
 uint32_t bc_record_state(void);

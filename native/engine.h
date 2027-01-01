@@ -26,6 +26,9 @@ enum { BC_SHOW_NEVER = 0, BC_SHOW_ON_SAVE = 1, BC_SHOW_ALWAYS = 2 };
 // Sounds. AUTO is only in a game that hides the sign.
 enum { BC_SOUND_NEVER = 0, BC_SOUND_AUTO = 1, BC_SOUND_ALWAYS = 2 };
 
+// What is recorded of the PC. Without a game it is always everything.
+enum { BC_PC_ALL = 0, BC_PC_GAME_CHAT = 1, BC_PC_GAME = 2 };
+
 typedef struct BcConfig {
     uint32_t fps;
     uint32_t mbps;           // 0 chooses, see bc_auto_mbps
@@ -59,6 +62,7 @@ typedef struct BcConfig {
     uint32_t panel_key;      // opens the flyout
     uint32_t panel_mods;
     uint32_t rec_stop;       // ends a recording when its game closes
+    uint32_t pc_sound;       // BC_PC_...
 } BcConfig;
 
 typedef struct BcStats {
@@ -118,6 +122,10 @@ uint32_t bc_auto_mbps(uint32_t width, uint32_t height, uint32_t fps, uint32_t co
 int32_t bc_start(const BcConfig *config);
 int32_t bc_update(const BcConfig *config); // 0 if this needs a new start
 void bc_phrase(const char *phrase);     // before bc_start: what the voice recognition expects
+// Before bc_start: the device to record, 0 for what the PC plays and 1 for the microphone. Else, and while it is not there, it is
+// the one Windows uses.
+void bc_sound_device(uint32_t source, const char *id);
+size_t bc_sound_devices(uint32_t source, uint8_t *out, size_t size); // a line for each: its id, a tab and its name
 int32_t bc_game(uint8_t *out, size_t size); // title of the game being played, or 0
 void bc_reload_soon(void);              // gives the app time to see the status first
 void bc_heard_was(uint32_t verdict, const char *text);

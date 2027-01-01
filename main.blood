@@ -34,6 +34,7 @@ priv struct EngineConfig {
     panel_key: u32,
     panel_mods: u32,
     rec_stop: u32,
+    pc_sound: u32,
 }
 
 @repr(C) @derive(Copy)
@@ -57,6 +58,7 @@ extern service Engine {
     fn start(config: EngineConfig) -> i32 = "bc_start"
     fn update(config: EngineConfig) -> i32 = "bc_update"
     fn phrase(text: std.ffi.CStr) = "bc_phrase"
+    fn sound_device(source: u32, id: std.ffi.CStr) = "bc_sound_device"
     fn game(mut out: [u8]) -> i32 = "bc_game"
     fn heard_was(verdict: u32, text: std.ffi.CStr) = "bc_heard_was"
     fn run(arguments: std.ffi.CStr) -> i32 = "bc_run"
@@ -356,6 +358,7 @@ priv fn config_of(o: Options) -> EngineConfig {
         panel_key: s.panel_key,
         panel_mods: s.panel_mods,
         rec_stop: if s.rec_stop { 1 } else { 0 },
+        pc_sound: match s.pc_sound { .All => 0, .GameAndChat => 1, .Game => 2 },
     }
 }
 
@@ -367,6 +370,8 @@ priv fn record(o: Options) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.
     provide { std.mem.Arena } {
         if (try std.ffi.CStr.from_str("${data_folder()}/blip.log")) is .Ok(c) { Engine.log_open(c) }
         if (try std.ffi.CStr.from_str(set.phrase)) is .Ok(c) { Engine.phrase(c) }
+        if (try std.ffi.CStr.from_str(set.pc_device)) is .Ok(c) { Engine.sound_device(0, c) }
+        if (try std.ffi.CStr.from_str(set.mic_device)) is .Ok(c) { Engine.sound_device(1, c) }
         if !o.test_pc.is_empty() { if (try std.ffi.CStr.from_str(o.test_pc)) is .Ok(c) { Engine.test_sound(0, c) } }
         if !o.test_mic.is_empty() { if (try std.ffi.CStr.from_str(o.test_mic)) is .Ok(c) { Engine.test_sound(1, c) } }
     }
@@ -452,7 +457,7 @@ priv fn record(o: Options) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.
         } else if event == EVENT_RELOAD {
             let new = load_settings()
             let changed = Options { set: new.clone(), ..defaults(new) }
-            if new.phrase == set.phrase && Engine.update(config_of(changed)) != 0 {
+            if new.phrase == set.phrase && new.mic_device == set.mic_device && new.pc_device == set.pc_device && Engine.update(config_of(changed)) != 0 {
                 set = new
                 folder = clips_folder(set)
                 waiting = false
