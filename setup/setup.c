@@ -6,6 +6,7 @@
 #define COBJMACROS
 #include <windows.h>
 #include <commctrl.h>
+#include <compressapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <stdio.h>
@@ -15,9 +16,9 @@
 #define UNINSTALL L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Blip"
 #define RUN L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 
-static const struct { int id; const wchar_t *name; } files[] = {
+static const struct { int id; const wchar_t *name; BOOL packed; } files[] = {
     {101, L"blip.exe"}, {102, L"vcruntime140.dll"}, {103, L"uninstall.exe"}, {104, L"LICENSE.txt"},
-    {105, L"voice\\en.tzf"}, {106, L"voice\\silero_vad.onnx"}, {107, L"voice\\LICENSES.txt"},
+    {105, L"voice\\en.tzf", TRUE}, {106, L"voice\\silero_vad.onnx", TRUE}, {107, L"voice\\LICENSES.txt"},
 };
 enum { FILES = sizeof files / sizeof *files };
 
@@ -73,20 +74,41 @@ static BOOL stop_blip(void) {
     }
 }
 
-static BOOL unpack(int id, const wchar_t *name) {
+// What tools/pack.c made small. The caller frees it.
+static void *grow(const void *data, DWORD *size) {
+    DECOMPRESSOR_HANDLE d;
+    SIZE_T all = 0;
+    void *out = NULL;
+    if (!CreateDecompressor(COMPRESS_ALGORITHM_LZMS, NULL, &d)) return NULL;
+    Decompress(d, data, *size, NULL, 0, &all);
+    if (all && all < 1 << 30) out = HeapAlloc(GetProcessHeap(), 0, all);
+    if (out && !Decompress(d, data, *size, out, all, &all)) {
+        HeapFree(GetProcessHeap(), 0, out);
+        out = NULL;
+    }
+    CloseDecompressor(d);
+    *size = (DWORD)all;
+    return out;
+}
+
+// Returns the size of the file, or 0.
+static DWORD unpack(int id, const wchar_t *name, BOOL packed) {
     HRSRC found = FindResourceW(NULL, MAKEINTRESOURCEW(id), (LPCWSTR)RT_RCDATA);
     const void *data = found ? LockResource(LoadResource(NULL, found)) : NULL;
-    if (!data) return FALSE;
+    DWORD size = found ? SizeofResource(NULL, found) : 0, done = 0;
+    void *grown = NULL;
+    if (data && packed) data = grown = grow(data, &size);
+    if (!data) return 0;
     wchar_t to[PLACE], fresh[PLACE];
     join(to, folder, name);
     _snwprintf_s(fresh, PLACE, _TRUNCATE, L"%s.new", to);
     HANDLE f = CreateFileW(fresh, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    DWORD size = SizeofResource(NULL, found), done = 0;
     BOOL good = f != INVALID_HANDLE_VALUE && WriteFile(f, data, size, &done, NULL) && done == size;
     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
     good = good && MoveFileExW(fresh, to, MOVEFILE_REPLACE_EXISTING);
     if (!good) DeleteFileW(fresh);
-    return good;
+    if (grown) HeapFree(GetProcessHeap(), 0, grown);
+    return good ? size : 0;
 }
 
 static BOOL shortcut_path(const KNOWNFOLDERID *where, wchar_t *out) {
@@ -176,8 +198,9 @@ static int install(void) {
     BOOL good = made == ERROR_SUCCESS || made == ERROR_ALREADY_EXISTS || made == ERROR_FILE_EXISTS;
     DWORD bytes = 0;
     for (int i = 0; good && i < FILES; i++) {
-        good = unpack(files[i].id, files[i].name);
-        bytes += SizeofResource(NULL, FindResourceW(NULL, MAKEINTRESOURCEW(files[i].id), (LPCWSTR)RT_RCDATA));
+        DWORD size = unpack(files[i].id, files[i].name, files[i].packed);
+        good = size != 0;
+        bytes += size;
     }
     if (!good) {
         ask(L"Couldn't install Blip", L"Check your free disk space and antivirus, then try again.", TD_ERROR_ICON, L"Close", NULL, NULL, NULL);
