@@ -77,7 +77,7 @@ static BOOL film(const char *path, Film *f, int show) {
     HRESULT hr = MFCreateSourceReaderFromURL(name, NULL, &r);
     if (FAILED(hr)) return printf("can't open: 0x%08lx\n", hr), FALSE;
     *f = (Film){.sound_from = INT64_MIN};
-    DWORD of[2] = {MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_FIRST_AUDIO_STREAM};
+    DWORD of[2] = {MF_SOURCE_READER_FIRST_VIDEO_STREAM, bc_sound_stream(r, -1)};
     for (int k = 0; k < 2; k++) {
         IMFMediaType *type;
         MFCreateMediaType(&type);

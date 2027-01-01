@@ -1600,10 +1600,6 @@ static BOOL make_copy(Work *w) {
 
 // ---- Mixing again -----------------------------------------------------------------------------------------
 
-// What the encoder and the decoder of Windows add in front of a sound, in samples. Left out again, or the sound would come
-// later with each new mix.
-#define LATE 0
-
 // Mixes the tracks of a clip into a sound file.
 static HRESULT mix_tracks(const wchar_t *path, const int *stems, const uint32_t *levels, int count, double seconds, const wchar_t *to) {
     HRESULT hr;
@@ -1630,7 +1626,7 @@ static HRESULT mix_tracks(const wchar_t *path, const int *stems, const uint32_t 
 
     int64_t written = 0;
     BOOL over = FALSE;
-    for (int64_t skip = LATE; !over;) {
+    while (!over) {
         if (job_cancel) TRY(E_ABORT);
         // All were written side by side, so a piece of one has the time and the length of that of the others.
         int *sum = NULL;
@@ -1658,30 +1654,23 @@ static HRESULT mix_tracks(const wchar_t *path, const int *stems, const uint32_t 
             RELEASE(sample);
             if (FAILED(hr)) break;
         }
-        // The end gets back what the start loses.
-        if (SUCCEEDED(hr) && !samples) {
-            over = TRUE;
-            samples = LATE * 2;
-            sum = calloc(samples + 1, sizeof *sum);
-        }
-        DWORD from = (DWORD)min(skip * 2, samples), n = samples - from;
-        skip -= from / 2;
-        if (SUCCEEDED(hr) && n && sum) {
+        over = !samples;
+        if (SUCCEEDED(hr) && sum) {
             BYTE *into;
-            hr = MFCreateMemoryBuffer(n * 2, &mixed);
+            hr = MFCreateMemoryBuffer(samples * 2, &mixed);
             if (SUCCEEDED(hr)) hr = IMFMediaBuffer_Lock(mixed, &into, NULL, NULL);
             if (SUCCEEDED(hr)) {
-                for (DWORD k = 0; k < n; k++) ((int16_t *)into)[k] = (int16_t)min(max(sum[from + k] / 100, -32768), 32767);
+                for (DWORD k = 0; k < samples; k++) ((int16_t *)into)[k] = (int16_t)min(max(sum[k] / 100, -32768), 32767);
                 IMFMediaBuffer_Unlock(mixed);
-                IMFMediaBuffer_SetCurrentLength(mixed, n * 2);
+                IMFMediaBuffer_SetCurrentLength(mixed, samples * 2);
                 hr = MFCreateSample(&out);
             }
             if (SUCCEEDED(hr)) {
                 IMFSample_AddBuffer(out, mixed);
                 IMFSample_SetSampleTime(out, written * SECOND / RATE);
-                IMFSample_SetSampleDuration(out, (int64_t)(n / 2) * SECOND / RATE);
+                IMFSample_SetSampleDuration(out, (int64_t)(samples / 2) * SECOND / RATE);
                 hr = IMFSinkWriter_WriteSample(writer, stream, out);
-                written += n / 2;
+                written += samples / 2;
             }
             RELEASE(out);
             RELEASE(mixed);
