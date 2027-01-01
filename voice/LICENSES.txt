@@ -1,6 +1,6 @@
 bloodvoice.lib and the models beside it contain the following third-party work.
 
-==== TinyASR (engine, and the model en.tzf = en-es-it-pt.tzf, unmodified) ====
+==== TinyASR (engine, changed as in voice/tinyasr.patch, and the model en.tzf = en-es-it-pt.tzf, weights only reordered) ====
 https://github.com/dkaraush/tinyasr - Apache License 2.0
 
 

@@ -114,6 +114,7 @@ static DWORD WINAPI voice_main(void *unused) {
             if (!start) continue;
             if (after - voiced > RATE * 3 / 10) {
                 piece(start, voiced + RATE / 10);
+                heap_rest();
                 start = 0;
             } else if (after - start > RATE * 32 / 10) {
                 // Someone who never pauses: look at 3.2 seconds, and keep enough that no phrase falls between two pieces.

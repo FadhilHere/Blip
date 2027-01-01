@@ -157,25 +157,35 @@ static BOOL temp_folder(wchar_t *out, int size) {
     return CreateDirectoryW(out, NULL) || GetLastError() == ERROR_ALREADY_EXISTS;
 }
 
-// The installers of earlier updates.
-static void tidy(void) {
-    wchar_t folder[MAX_PATH + 8], path[MAX_PATH * 2 + 16];
-    if (!temp_folder(folder, MAX_PATH + 8)) return;
-    _snwprintf_s(path, MAX_PATH * 2 + 16, _TRUNCATE, L"%s\\Blip-Setup-*.exe", folder);
+BOOL day_old(FILETIME t) {
+    FILETIME today;
+    GetSystemTimeAsFileTime(&today);
+    return ((int64_t)today.dwHighDateTime << 32 | today.dwLowDateTime) - ((int64_t)t.dwHighDateTime << 32 | t.dwLowDateTime) > 86400 * SECOND;
+}
+
+static void tidy(const wchar_t *folder, const wchar_t *names) {
+    wchar_t path[MAX_PATH * 2 + 16];
+    _snwprintf_s(path, MAX_PATH * 2 + 16, _TRUNCATE, L"%s\\%s", folder, names);
     WIN32_FIND_DATAW d;
     HANDLE find = FindFirstFileW(path, &d);
     if (find == INVALID_HANDLE_VALUE) return;
     do {
         _snwprintf_s(path, MAX_PATH * 2 + 16, _TRUNCATE, L"%s\\%s", folder, d.cFileName);
-        DeleteFileW(path);
+        if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) { if (day_old(d.ftLastWriteTime)) DeleteFileW(path); }
+        else if (!wcscmp(names, L"*") && d.cFileName[0] != '.') tidy(path, L"*.mp4"); // each game has its own
     } while (FindNextFileW(find, &d));
     FindClose(find);
+}
+
+// The installers of earlier updates, and the small copies for Discord. Someone may still want to send those of today.
+void bc_tidy(void) {
+    wchar_t folder[MAX_PATH + 8];
+    if (temp_folder(folder, MAX_PATH + 8)) tidy(folder, L"*");
 }
 
 static DWORD WINAPI check(void *asked) {
     Version v;
     uint8_t hash[32];
-    tidy();
     if (!asked && remembered(&v)) {
         is_found(v);
     } else if (latest(&v, hash)) {

@@ -12,3 +12,5 @@ voice/target/
 /build/
 /design/
 /docs/
+/leakrun/
+/leaksrc/

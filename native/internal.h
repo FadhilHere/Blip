@@ -11,6 +11,7 @@ extern BcConfig cfg;
 extern HANDLE stop_event;
 
 int64_t now(void);
+void heap_rest(void);
 void logf_(const char *format, ...);
 HMONITOR game_monitor(void);
 HMONITOR primary_monitor(void);
@@ -24,6 +25,16 @@ uint32_t bc_record_state(void);
 enum { FROM_PC = 0, FROM_MIC = 1 };
 int64_t sound_next(int source);
 void sound_get(int source, int64_t at, int frames, float *out); // mono; silence where nothing was recorded
+
+BOOL day_old(FILETIME t);
+// Sound of a while ago, packed without loss, in blocks that are numbered by time.
+#define PAST_BLOCK 960 // frames
+typedef struct Past Past;
+Past *past_open(uint32_t channels, int64_t frames);
+void past_add(Past *p, int64_t block, const int16_t *samples);
+void past_get(const Past *p, int64_t block, int16_t *out); // silence if there was none
+void past_clear(Past *p);
+void past_close(Past *p);
 
 BOOL set_shape(const wchar_t *path, uint32_t wide, uint32_t high);
 

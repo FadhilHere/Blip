@@ -5,12 +5,12 @@
 <p align="center">
 A very light instant-replay clipper for Windows 11.<br>
 Press a key or say <b>"clip that"</b>, and the last minute is saved.<br>
-Or record the whole match.
+Or record the whole match, then turn the best moments into a video.
 </p>
 
 <p align="center">
 <a href="https://github.com/FadhilHere/Blip/releases/latest/download/Blip-Setup.exe"><img src="icon/download.svg" alt="Download Blip for Windows" height="64"></a><br>
-Windows 11, 64-bit. NVIDIA, AMD or Intel graphics. 37 MB.
+Windows 11, 64-bit. NVIDIA, AMD or Intel graphics. 39 MB.
 </p>
 
 <p align="center">Free and open source. No account, no ads, no watermark.</p>
@@ -23,7 +23,7 @@ Windows 11, 64-bit. NVIDIA, AMD or Intel graphics. 37 MB.
 
 Blip keeps running near the clock. Right-click its icon to quit. You can change every key under **Hotkeys**.
 
-Your clips and recordings are in `Videos\Blip`, with one folder per game.
+Your clips and recordings are in `Videos\Blip`, with one folder per game. Everything you edit goes to `Videos\Blip\Edited`, and the originals stay as they are. You can choose another place in Settings.
 
 **Older versions** are on the [releases page](https://github.com/FadhilHere/Blip/releases). To go back, run the older installer over the current one.
 
@@ -31,6 +31,7 @@ Your clips and recordings are in `Videos\Blip`, with one folder per game.
 
 - **Save what just happened**, from the last 15 seconds to the last 20 minutes
 - **Record whole matches** with one key, and still save clips while it runs
+- **Make a video** from several clips, with slow motion, zoom and your own music
 - **Clip with your voice.** It works offline, with a phrase you choose
 - **Fix the sound later.** Game, voice chat and mic each have their own volume
 - **Watch in full screen**, and **trim** without losing quality
@@ -59,6 +60,17 @@ Press **F9** to start and **F9** to stop. A red dot on the logo shows that Blip 
 - It stops by itself when you close the game.
 - **F10** and "clip that" keep working, so you get your highlights and the full match.
 - If your PC crashes or loses power, the recording is still there when Blip starts again.
+
+## Turn clips into a video
+
+1. In **Clips**, click **Select**, pick your best ones and click **Make a video**.
+2. Drag clips to change the order. Drag their ends to trim.
+3. Add **slow motion**, **zoom** or **music** where you want it.
+4. Click **Save video** and choose Wide, TikTok or Square. It can also fit the Discord limit.
+
+Only joining clips? That takes seconds and loses no quality.
+
+**Long recording?** Press **F10** or say "clip that" when something good happens. Blip marks the moment, so later you can jump to it or make a video from all your moments in one click.
 
 ## Game, chat and mic, each with its own volume
 
@@ -110,6 +122,7 @@ Blip keeps it light: it saves the moment that just happened, or the whole match.
 | No mic, or "clip that" does nothing | In Windows Settings, open **Privacy & security > Microphone** and allow desktop apps. Then check **Voice** in Blip. More than one mic? Pick yours in **Settings > Audio**. |
 | F9 or F10 does nothing | Another app may use it. Pick another key under **Hotkeys**. |
 | A recording is in two files | The game changed its resolution while recording. Both files are complete. |
+| No **Moments** in a recording | They are marked from version 0.5 on, when you press F10 or say "clip that" while recording. |
 | Clips won't play | Switch the codec to **H.264** in Settings. It applies to new clips. |
 | No **Chat** slider | Use the Discord desktop app. Discord in a browser, a game's own voice chat, and chat through VoiceMeeter or Sonar are in the **Game** sound. |
 | Anything else | In Settings, click **Copy log** and paste it in an [issue](https://github.com/FadhilHere/Blip/issues). Your user name is removed, but have a look before you share it. |
@@ -136,6 +149,6 @@ You need [Blood](https://github.com/anomalyco/blood) 0.0.28, LLVM and Visual Stu
 ./release.sh    # build/Blip-Setup.exe
 ```
 
-`voice/bloodvoice.lib` is included. To rebuild it, put [TinyASR](https://github.com/dkaraush/tinyasr) in `tinyasr` and run `cargo build --release` in `voice`.
+`voice/bloodvoice.lib` is included. To rebuild it, put [TinyASR](https://github.com/dkaraush/tinyasr) (commit c2e03f2) in `tinyasr`, apply `voice/tinyasr.patch` there and run `cargo build --release` in `voice`.
 
 </details>

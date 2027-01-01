@@ -10,7 +10,9 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <mftransform.h>
 #include <codecapi.h>
+#include <icodecapi.h>
 #include <shlobj.h>
 #include <shellapi.h>
 #include <stdio.h>
@@ -18,14 +20,20 @@
 #include <string.h>
 #include "clips.h"
 #include "internal.h"
+#include "cutting.h"
 
 #define RELEASE(p) do { if (p) { IUnknown_Release((IUnknown *)(p)); (p) = NULL; } } while (0)
 #define TRY(x) do { hr = (x); if (FAILED(hr)) { where = __LINE__; goto done; } } while (0)
 
-enum { PATH = 1024 };
+#ifndef CLIPS_GPU // for tests
+#define CLIPS_GPU TRUE
+#endif
+
+enum { PATH = PROJECT_PATH };
 #define MS 1000000LL // the MP4 half counts in nanoseconds
 
-static volatile LONG job_state, job_percent, job_cancel;
+static volatile LONG job_state;
+volatile LONG job_percent, job_cancel;
 
 static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static uint64_t get64(const uint8_t *p) { return (uint64_t)get32(p) << 32 | get32(p + 4); }
@@ -40,7 +48,7 @@ static int64_t rescale(int64_t v, uint32_t from, uint32_t to) {
 }
 #define NS 1000000000u
 
-static BOOL widen(const char *text, wchar_t *out) {
+BOOL widen(const char *text, wchar_t *out) {
     if (!text || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, out, PATH)) return FALSE;
     for (; *out; out++) if (*out == '/') *out = '\\';
     return TRUE;
@@ -212,6 +220,18 @@ static uint32_t stems_of(const Movie *m) {
     return mixes && m->count == m->all ? stems : 0;
 }
 
+// The sound to play: the mix, or the first track of a clip from elsewhere.
+static const Track *mix_of(const Movie *m) {
+    const Track *first = NULL;
+    for (uint32_t i = 0; i < m->count; i++) {
+        const Track *t = &m->tracks[i];
+        if (t->video) continue;
+        if (t->mix) return t;
+        if (!first) first = t;
+    }
+    return first;
+}
+
 // Frames a second as most of them come, whatever gaps there are.
 static uint32_t usual_rate(const Track *t) {
     Span b = child(t->stbl, "stts");
@@ -302,7 +322,8 @@ typedef struct {
     uint32_t size;
     int32_t shift;   // from decoding to showing
     uint16_t entry;  // its codec configuration
-    uint16_t key;
+    uint8_t key;
+    uint8_t file;    // of those of its part
 } Sample;
 
 #define MOST_SAMPLES (4u << 20)
@@ -408,7 +429,7 @@ static void copy_box(Out *o, Span body) { if (body.p) add(o, body.p - 8, body.n 
 // One track of the new file.
 typedef struct {
     const Track *from;
-    HANDLE in;            // where its samples are
+    const HANDLE *in;     // the files with its samples
     int volume;           // a new one, or -1
     Sample *all, *s; // s is the first one that is copied
     uint32_t count;
@@ -732,10 +753,11 @@ static BOOL copy_samples(HANDLE out, const Plan *plan, int from_percent, int to_
         const Sample *s = p->s + plan->chunks[c].first;
         for (uint32_t i = 0; good && i < plan->chunks[c].count;) {
             uint64_t at = s[i].at, size = s[i].size; // as much as lies in one piece
-            for (i++; i < plan->chunks[c].count && s[i].at == at + size; i++) size += s[i].size;
+            HANDLE in = p->in[s[i].file];
+            for (i++; i < plan->chunks[c].count && s[i].at == at + size && p->in[s[i].file] == in; i++) size += s[i].size;
             while (good && size) {
                 uint32_t n = (uint32_t)min(size, BLOCK);
-                good = !job_cancel && read_at(p->in, at, block, n) && write_all(out, block, n);
+                good = !job_cancel && read_at(in, at, block, n) && write_all(out, block, n);
                 at += n;
                 size -= n;
                 copied += n;
@@ -746,12 +768,6 @@ static BOOL copy_samples(HANDLE out, const Plan *plan, int from_percent, int to_
     free(block);
     return good;
 }
-
-typedef struct {
-    int64_t from, to; // nanoseconds, to 0 is the end
-    uint64_t most;    // bytes, or 0
-    int from_percent, to_percent;
-} Cut;
 
 // Writes the file that was planned. The answer is its size, or 0.
 static uint64_t write_plan(Plan *plan, Span ftyp, const wchar_t *to, const Cut *c, const char **problem) {
@@ -905,7 +921,7 @@ BOOL mend(const wchar_t *path, uint32_t drop) {
     for (uint32_t i = 0; i < plan->m.count; i++) {
         const Track *t = &plan->m.tracks[i];
         if (!t->video && drop >> sounds++ & 1) continue;
-        plan->parts[plan->count] = (Part){.from = t, .in = f, .volume = -1};
+        plan->parts[plan->count] = (Part){.from = t, .in = &f, .volume = -1};
         all[plan->count++].id = get32(t->tkhd.p + (t->tkhd.p[0] ? 20 : 12));
     }
     uint8_t type[4], head[16];
@@ -1203,7 +1219,7 @@ BOOL tape_close(Tape *t) {
 }
 
 // Writes a part of a clip into a new file. The answer is its size, or 0.
-static uint64_t cut(const wchar_t *path, const wchar_t *to, const Cut *c) {
+uint64_t cut_clip(const wchar_t *path, const wchar_t *to, const Cut *c) {
     wchar_t temporary[PATH + 32];
     _snwprintf_s(temporary, PATH + 32, _TRUNCATE, L"%s.unfinished.mp4", to);
     uint64_t size = 0;
@@ -1224,14 +1240,14 @@ static uint64_t cut(const wchar_t *path, const wchar_t *to, const Cut *c) {
     if (from >= stop || v->edits > 1) goto done;
     Part *p = &plan->parts[plan->count++];
     uint32_t n;
-    *p = (Part){.from = v, .in = in, .volume = -1};
+    *p = (Part){.from = v, .in = &in, .volume = -1};
     p->all = load_samples(v, (uint64_t)file.QuadPart, &n);
     if (!p->all || !plan_video(p, n, &from, &stop)) goto done;
     for (uint32_t i = 0; i < plan->m.count; i++) {
         const Track *t = &plan->m.tracks[i];
         if (t->video) continue;
         p = &plan->parts[plan->count];
-        *p = (Part){.from = t, .in = in, .volume = -1};
+        *p = (Part){.from = t, .in = &in, .volume = -1};
         if (t->edits > 1) goto done;
         p->all = load_samples(t, (uint64_t)file.QuadPart, &n);
         if (p->all && plan_sound(p, n, from, stop)) plan->count++;
@@ -1255,6 +1271,257 @@ done:
     return size;
 }
 
+// ---- Joining ---------------------------------------------------------------------------------------------
+
+typedef struct { // a clip that pieces come from
+    const wchar_t *path;
+    uint64_t size;
+    uint8_t *b;
+    Span ftyp;
+    Movie m;
+    Sample *all; // of the track that is being made
+    uint32_t n;
+} Source;
+
+typedef struct {
+    Source *of;
+    int64_t from, to, at; // nanoseconds: in its clip, and where it begins in the new video
+} Link;
+
+typedef struct {
+    Source *sources;
+    HANDLE *files; // of the sources
+    Link *links;
+    uint32_t count, source_count;
+} Chain;
+
+static BOOL same_format(const Track *a, const Track *b) {
+    return a && b && a->stsd.n == b->stsd.n && !memcmp(a->stsd.p, b->stsd.p, a->stsd.n);
+}
+
+// The track of a clip that continues a track of the first clip.
+static const Track *partner(const Movie *m, const Track *t) {
+    if (t->video) return m->video;
+    if (t->stem < 0) return mix_of(m);
+    for (uint32_t i = 0; i < m->count; i++) if (m->tracks[i].stem == t->stem) return &m->tracks[i];
+    return NULL;
+}
+
+static BOOL chain_open(Chain *c, const BcProject *p) {
+    c->count = p->count;
+    c->sources = calloc(p->count, sizeof *c->sources);
+    c->files = calloc(p->count, sizeof *c->files);
+    c->links = calloc(p->count, sizeof *c->links);
+    if (!c->sources || !c->files || !c->links) return FALSE;
+    for (uint32_t i = 0; i < p->count; i++) {
+        const BcPiece *piece = &p->pieces[i];
+        uint32_t k = 0;
+        while (k < c->source_count && lstrcmpiW(c->sources[k].path, piece->path)) k++;
+        Source *s = &c->sources[k];
+        c->links[i] = (Link){.of = s, .from = piece->from_ms * MS, .to = piece->to_ms * MS};
+        if (k < c->source_count) continue;
+        LARGE_INTEGER size;
+        Span movie;
+        s->path = piece->path;
+        c->files[k] = open_clip(piece->path);
+        c->source_count++;
+        if (c->files[k] == INVALID_HANDLE_VALUE || !GetFileSizeEx(c->files[k], &size)) return FALSE;
+        s->size = (uint64_t)size.QuadPart;
+        s->b = load_movie(c->files[k], s->size, 256 << 20, &movie, &s->ftyp);
+        if (!s->b || !read_movie(movie, &s->m) || s->m.video->edits > 1) return FALSE;
+        if (!same_format(s->m.video, c->sources[0].m.video)) return FALSE;
+        const Track *a = mix_of(&c->sources[0].m), *b = mix_of(&s->m);
+        if ((a || b) && (!same_format(a, b) || a->scale != b->scale || b->edits > 1)) return FALSE;
+    }
+    return TRUE;
+}
+
+static void chain_forget_samples(Chain *c) {
+    for (uint32_t i = 0; i < c->source_count; i++) {
+        free(c->sources[i].all);
+        c->sources[i].all = NULL;
+    }
+}
+
+static void chain_close(Chain *c) {
+    for (uint32_t i = 0; i < c->source_count; i++) {
+        if (c->files[i] != INVALID_HANDLE_VALUE) CloseHandle(c->files[i]);
+        free(c->sources[i].b);
+    }
+    if (c->sources) chain_forget_samples(c);
+    free(c->sources);
+    free(c->files);
+    free(c->links);
+}
+
+static Sample *more_samples(Part *p, uint32_t *room, uint32_t n) {
+    if (n > MOST_SAMPLES - p->count) return NULL;
+    if (p->count + n > *room) {
+        *room = min((p->count + n) * 2, MOST_SAMPLES);
+        Sample *bigger = realloc(p->all, *room * sizeof *bigger);
+        if (!bigger) return NULL;
+        p->all = bigger;
+    }
+    return p->all + p->count;
+}
+
+static BOOL chain_video(Chain *c, Part *p) {
+    uint32_t room = 0;
+    int64_t at = 0;
+    const Track *first = c->sources[0].m.video;
+    for (uint32_t i = 0; i < c->count; i++) {
+        Link *link = &c->links[i];
+        Source *s = link->of;
+        const Track *t = s->m.video;
+        if (!s->all) s->all = load_samples(t, s->size, &s->n);
+        if (!s->all) return FALSE;
+        // Planning changes the times, and the next piece may be from the same clip.
+        Part one = {.from = t, .all = malloc(s->n * sizeof(Sample))};
+        if (!one.all) return FALSE;
+        memcpy(one.all, s->all, s->n * sizeof(Sample));
+        int64_t wanted = link->from;
+        link->to = min(link->to, t->empty + t->shown);
+        link->at = at;
+        Sample *to = NULL;
+        BOOL good = link->from < link->to && plan_video(&one, s->n, &link->from, &link->to);
+        // Only the first may have hidden frames: every player would show them in the middle.
+        if (good && i) good = one.begin == one.s[0].shift && llabs(link->from - wanted) <= 2 * MS;
+        int64_t begin = one.begin, end = begin + rescale(link->to - link->from, NS, t->scale);
+        uint64_t bytes = 0;
+        for (uint32_t k = 0; good && k < one.count; k++) {
+            int64_t shown = one.s[k].time - one.s[0].time + one.s[k].shift;
+            good = (!i || shown >= begin) && (i + 1 == c->count || shown < end) && (bytes += one.s[k].size) <= s->size;
+        }
+        good = good && (to = more_samples(p, &room, one.count));
+        if (good) {
+            if (!i) p->begin = rescale(one.begin, t->scale, first->scale);
+            int64_t base = p->begin + rescale(at, NS, first->scale) - rescale(one.begin, t->scale, first->scale);
+            good = !i || base > to[-1].time;
+            for (uint32_t k = 0; k < one.count; k++) {
+                to[k] = one.s[k];
+                to[k].time = base + rescale(one.s[k].time - one.s[0].time, t->scale, first->scale);
+                to[k].shift = (int32_t)rescale(one.s[k].shift, t->scale, first->scale);
+                to[k].file = (uint8_t)(s - c->sources);
+            }
+            p->count += one.count;
+            p->last = max(rescale(one.last, t->scale, first->scale), 1);
+            at += link->to - link->from;
+        }
+        free(one.all);
+        if (!good) return FALSE;
+    }
+    p->s = p->all;
+    p->shown = at;
+    return TRUE;
+}
+
+// A frame of AAC lasts 21 ms and can't be divided. So each piece of sound follows the one before it without a gap, and starts
+// with the frame that is nearest to the place where it belongs. It is never off by more than half a frame, also after many.
+static BOOL chain_sound(Chain *c, Part *p, int64_t total) {
+    uint32_t room = 0, scale = p->from->scale;
+    int64_t end = 0, origin = 0; // in the scale of the track; what comes first in the new one
+    for (uint32_t i = 0; i < c->count; i++) {
+        const Link *link = &c->links[i];
+        Source *s = link->of;
+        const Track *t = partner(&s->m, p->from);
+        if (!s->all) s->all = load_samples(t, s->size, &s->n);
+        if (!s->all) return FALSE;
+        int64_t at = rescale(link->at, NS, scale), from = to_media(t, link->from);
+        int64_t stop = min(min(to_media(t, link->to), t->length), to_media(t, t->empty + t->shown));
+        BOOL last = i + 1 == c->count;
+        for (uint32_t k = 0; k < s->n; k++) {
+            const Sample *x = &s->all[k];
+            int64_t length = max(k + 1 < s->n ? x[1].time - x->time : t->length - x->time, 1);
+            if (length > UINT32_MAX) return FALSE;
+            if (x->time >= stop) break;
+            int64_t time = at + x->time - from; // where it belongs in the new video
+            if (i && p->count ? time + length / 2 < max(end, at - length) : time + length <= at) continue;
+            if (!last && time + length / 2 > at + stop - from) break;
+            if (!p->count) origin = end = time;
+            if (time - end > length / 2) end = time; // the sound of this clip has a hole
+            Sample *to = more_samples(p, &room, 1);
+            if (!to) return FALSE;
+            *to = *x;
+            to->time = end - origin;
+            to->file = (uint8_t)(s - c->sources);
+            p->count++;
+            end += length;
+            p->last = length;
+        }
+    }
+    p->s = p->all;
+    p->begin = max(-origin, 0);
+    p->empty = rescale(max(origin, 0), scale, NS);
+    p->shown = min(rescale(end - max(origin, 0), scale, NS), total - p->empty);
+    return TRUE;
+}
+
+// Can the tracks the mix was made of be kept? Only if all clips have the same ones with the same volumes.
+static BOOL same_stems(const Chain *c) {
+    const Movie *first = &c->sources[0].m;
+    uint32_t stems = stems_of(first);
+    if (!stems) return FALSE;
+    for (uint32_t i = 1; i < c->source_count; i++) {
+        const Movie *m = &c->sources[i].m;
+        if (stems_of(m) != stems) return FALSE;
+        for (uint32_t k = 0; k < first->count; k++) {
+            const Track *a = &first->tracks[k], *b = partner(m, a);
+            if (!a->video && (!same_format(a, b) || a->scale != b->scale || a->volume != b->volume || b->edits > 1)) return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static BOOL plain(const BcProject *p) {
+    if (!p->count || p->music[0]) return FALSE;
+    for (uint32_t i = 0; i < p->count; i++) if (p->pieces[i].volume * p->clip_volume != 10000) return FALSE;
+    for (uint32_t i = 0; i < p->effects_count; i++) if (p->effects[i].speed != 100 || p->effects[i].zoom > 1) return FALSE;
+    return TRUE;
+}
+
+BOOL join_clips(const BcProject *p, const wchar_t *to) {
+    if (!plain(p)) return FALSE;
+    if (to && p->count == 1) {
+        Cut c = {.from = p->pieces[0].from_ms * MS, .to = p->pieces[0].to_ms * MS, .to_percent = 100};
+        return cut_clip(p->pieces[0].path, to, &c) != 0;
+    }
+    Chain c = {0};
+    wchar_t temporary[PATH + 32] = L"";
+    Plan *plan = calloc(1, sizeof *plan);
+    BOOL good = FALSE;
+    const char *problem = NULL; // none: it has to be encoded, which is no fault
+    if (!plan || !chain_open(&c, p)) goto done;
+    plan->m = c.sources[0].m;
+    Part *video = &plan->parts[plan->count++];
+    *video = (Part){.from = c.sources[0].m.video, .in = c.files, .volume = -1};
+    if (!chain_video(&c, video)) goto done;
+    good = !to;
+    if (good) goto done;
+    BOOL stems = same_stems(&c);
+    const Movie *first = &c.sources[0].m;
+    for (uint32_t i = 0; i < first->count; i++) {
+        const Track *t = &first->tracks[i];
+        if (t->video || (!stems && t != mix_of(first))) continue;
+        Part *sound = &plan->parts[plan->count++];
+        *sound = (Part){.from = t, .in = c.files, .volume = -1};
+        chain_forget_samples(&c);
+        if (!chain_sound(&c, sound, video->shown)) goto done;
+        if (!sound->count) free(sound->all), plan->count--;
+    }
+    chain_forget_samples(&c);
+    if (!plan_chunks(plan)) goto done;
+    _snwprintf_s(temporary, PATH + 32, _TRUNCATE, L"%s.unfinished.mp4", to);
+    Cut all = {.to_percent = 100};
+    good = write_plan(plan, c.sources[0].ftyp, temporary, &all, &problem) && !job_cancel && MoveFileExW(temporary, to, 0);
+    if (!good) problem = job_cancel ? "Cancelled" : "The new video can't be written";
+done:
+    if (!good && problem) logf_("%s (error %lu).", problem, GetLastError());
+    chain_close(&c);
+    if (!good && temporary[0]) DeleteFileW(temporary);
+    free_plan(plan);
+    return good;
+}
+
 // ---- Jobs ------------------------------------------------------------------------------------------------
 
 typedef struct {
@@ -1269,22 +1536,53 @@ typedef struct {
 static BOOL make_copy(Work *w);
 static BOOL remix(Work *w);
 
-static DWORD WINAPI job_main(void *argument) {
-    Work *w = argument;
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+static BOOL do_work(void *data) {
+    Work *w = data;
     BOOL good = w->mixed || GetFileAttributesW(w->to) == INVALID_FILE_ATTRIBUTES; // never over another clip
     if (!good) logf_("There is already a file with the name of the new clip.");
     else if (w->mixed) good = remix(w);
-    else good = w->max_bytes || w->framed ? make_copy(w) : cut(w->path, w->to, &w->cut) != 0;
-    free(w);
+    else good = w->max_bytes || w->framed ? make_copy(w) : cut_clip(w->path, w->to, &w->cut) != 0;
+    return good;
+}
+
+typedef struct { BOOL (*run)(void *data); void *data; } Job;
+
+static DWORD WINAPI job_main(void *argument) {
+    Job job = *(Job *)argument;
+    free(argument);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    BOOL good = job.run(job.data);
+    free(job.data);
     if (good) job_percent = 100;
     InterlockedExchange(&job_state, good ? BC_JOB_DONE : BC_JOB_FAILED);
     return 0;
 }
 
-static int32_t start_job(const char *path, uint32_t from_ms, uint32_t to_ms, uint64_t max_bytes, const BcFrame *frame, const uint32_t *levels, const char *to) {
+BOOL run_job(BOOL (*run)(void *data), void *data) {
     static volatile LONG starting;
-    if (InterlockedExchange(&starting, 1)) return 0;
+    if (InterlockedExchange(&starting, 1)) return free(data), FALSE;
+    Job *job = NULL;
+    BOOL good = job_state != BC_JOB_RUNNING && (job = malloc(sizeof *job));
+    if (good) {
+        *job = (Job){run, data};
+        job_percent = job_cancel = 0;
+        InterlockedExchange(&job_state, BC_JOB_RUNNING);
+        HANDLE thread = CreateThread(NULL, 0, job_main, job, 0, NULL);
+        if (thread) CloseHandle(thread);
+        else {
+            job_state = BC_JOB_NONE;
+            good = FALSE;
+        }
+    }
+    if (!good) {
+        free(job);
+        free(data);
+    }
+    InterlockedExchange(&starting, 0);
+    return good;
+}
+
+static int32_t start_job(const char *path, uint32_t from_ms, uint32_t to_ms, uint64_t max_bytes, const BcFrame *frame, const uint32_t *levels, const char *to) {
     Work *w = NULL;
     BOOL good = job_state != BC_JOB_RUNNING && (!to_ms || to_ms > from_ms) && (w = calloc(1, sizeof *w));
     good = good && widen(path, w->path) && widen(to, w->to) && (levels || lstrcmpiW(w->path, w->to));
@@ -1295,18 +1593,10 @@ static int32_t start_job(const char *path, uint32_t from_ms, uint32_t to_ms, uin
         if (frame) w->frame = *frame;
         w->mixed = levels != NULL;
         if (levels) memcpy(w->levels, levels, sizeof w->levels);
-        job_percent = job_cancel = 0;
-        InterlockedExchange(&job_state, BC_JOB_RUNNING);
-        HANDLE thread = CreateThread(NULL, 0, job_main, w, 0, NULL);
-        if (thread) CloseHandle(thread);
-        else {
-            job_state = BC_JOB_NONE;
-            good = FALSE;
-        }
+        return run_job(do_work, w);
     }
-    if (!good) free(w);
-    InterlockedExchange(&starting, 0);
-    return good;
+    free(w);
+    return 0;
 }
 
 int32_t bc_cut(const char *path, uint32_t from_ms, uint32_t to_ms, const char *to) {
@@ -1352,11 +1642,10 @@ CODEC_ID(AVEncCommonMeanBitRate);
 CODEC_ID(AVEncCommonMaxBitRate);
 CODEC_ID(AVEncMPVGOPSize);
 CODEC_ID(AVEncMPVDefaultBPictureCount);
-
-typedef struct { uint32_t width, height, fps, video_bits, sound_bits; } Look;
+static const GUID ID_ICodecAPI = {0x901db4c7, 0x31ce, 0x41a2, {0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda}};
 
 // The largest picture that still looks good at this bitrate.
-static Look choose_look(const BcClip *c, double bits) {
+Look choose_look(const BcClip *c, double bits) {
     static const uint32_t steps[][2] = {{1080, 60}, {900, 60}, {720, 60}, {720, 30}, {540, 30}, {480, 30}, {360, 30}, {240, 30}};
     Look l = {.sound_bits = bits < 900000 ? 96000 : 128000};
     l.video_bits = (uint32_t)min(max(bits - l.sound_bits, 100000), 16e6);
@@ -1386,7 +1675,7 @@ static Look frame_look(const BcClip *c, const BcFrame *f) {
     return l;
 }
 
-static HRESULT open_gpu(ID3D11Device **out_device, IMFDXGIDeviceManager **out) {
+HRESULT open_gpu(ID3D11Device **out_device, IMFDXGIDeviceManager **out) {
     HRESULT hr;
     int where = 0;
     UINT token;
@@ -1409,7 +1698,7 @@ done:
     return hr;
 }
 
-static void set_look(IMFMediaType *type, const Look *l, const GUID *subtype) {
+void set_look(IMFMediaType *type, const Look *l, const GUID *subtype) {
     IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
     IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, subtype);
     IMFMediaType_SetUINT64(type, &MF_MT_FRAME_SIZE, (uint64_t)l->width << 32 | l->height);
@@ -1422,7 +1711,7 @@ static void set_look(IMFMediaType *type, const Look *l, const GUID *subtype) {
     IMFMediaType_SetUINT32(type, &MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
 }
 
-static HRESULT sound_type(const GUID *subtype, uint32_t rate, uint32_t bytes, IMFMediaType **out) {
+HRESULT sound_type(const GUID *subtype, uint32_t rate, uint32_t bytes, IMFMediaType **out) {
     HRESULT hr = MFCreateMediaType(out);
     if (FAILED(hr)) return hr;
     IMFMediaType_SetGUID(*out, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
@@ -1432,6 +1721,310 @@ static HRESULT sound_type(const GUID *subtype, uint32_t rate, uint32_t bytes, IM
     IMFMediaType_SetUINT32(*out, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
     IMFMediaType_SetUINT32(*out, &MF_MT_AUDIO_BLOCK_ALIGNMENT, IsEqualGUID(subtype, &MFAudioFormat_PCM) ? 4 : 1);
     return IMFMediaType_SetUINT32(*out, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes);
+}
+
+// The sink writer can run the encoder itself, but with one on the graphics card it loses four events each time (seen with
+// NVIDIA; the card's encoder alone loses nothing). So this one is run here, and the writer gets finished H.264. The driver of
+// Intel still loses three handles for each encoder, and one for each shader of montage.c.
+
+HRESULT media_on(void) {
+    // Stays on until the app ends: work queues are lost if it is switched off while anything is still at work.
+    static volatile LONG on;
+    if (on) return S_OK;
+    HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    if (SUCCEEDED(hr) && InterlockedExchange(&on, 1)) MFShutdown(); // another job was faster
+    return hr;
+}
+
+static void wish(ICodecAPI *codec, const GUID *key, ULONG value) {
+    VARIANT v = {.vt = VT_UI4, .ulVal = value};
+    ICodecAPI_SetValue(codec, key, &v); // brands support different settings, so a refused one is skipped
+}
+
+static HRESULT coder_take(Coder *c) {
+    MFT_OUTPUT_DATA_BUFFER out = {0};
+    DWORD status = 0;
+    HRESULT hr = IMFTransform_ProcessOutput(c->transform, 0, 1, &out, &status);
+    RELEASE(out.pEvents);
+    if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_OK;
+    if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+        IMFMediaType *type = NULL;
+        hr = IMFTransform_GetOutputAvailableType(c->transform, 0, 0, &type);
+        if (SUCCEEDED(hr)) hr = IMFTransform_SetOutputType(c->transform, 0, type, 0);
+        RELEASE(type);
+        return hr;
+    }
+    if (SUCCEEDED(hr) && out.pSample && !c->closing) hr = IMFSinkWriter_WriteSample(c->writer, c->stream, out.pSample);
+    RELEASE(out.pSample);
+    return hr;
+}
+
+// Tells when the encoder has an event. Asking it again and again is too slow, and GetEvent would wait forever for a broken
+// driver. It can ring after the coder is closed, so it lives on its own.
+typedef struct Bell { IMFAsyncCallback callback; volatile LONG count; HANDLE rings; IMFAsyncResult *result; } Bell;
+
+static HRESULT STDMETHODCALLTYPE bell_query(IMFAsyncCallback *s, REFIID id, void **out) {
+    BOOL known = IsEqualGUID(id, &IID_IUnknown) || IsEqualGUID(id, &IID_IMFAsyncCallback);
+    *out = known ? s : NULL;
+    if (known) IMFAsyncCallback_AddRef(s);
+    return known ? S_OK : E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE bell_add(IMFAsyncCallback *s) { return (ULONG)InterlockedIncrement(&((Bell *)s)->count); }
+static ULONG STDMETHODCALLTYPE bell_release(IMFAsyncCallback *s) {
+    Bell *b = (Bell *)s;
+    LONG left = InterlockedDecrement(&b->count);
+    if (left) return (ULONG)left;
+    RELEASE(b->result);
+    CloseHandle(b->rings);
+    free(b);
+    return 0;
+}
+static HRESULT STDMETHODCALLTYPE bell_where(IMFAsyncCallback *s, DWORD *flags, DWORD *queue) { (void)s; (void)flags; (void)queue; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE bell_ring(IMFAsyncCallback *s, IMFAsyncResult *result) {
+    Bell *b = (Bell *)s;
+    IMFAsyncResult_AddRef(result);
+    b->result = result; // the last one was taken before the next was asked for
+    SetEvent(b->rings);
+    return S_OK;
+}
+
+static Bell *bell_new(void) {
+    static IMFAsyncCallbackVtbl table = {bell_query, bell_add, bell_release, bell_where, bell_ring};
+    Bell *b = calloc(1, sizeof *b);
+    if (!b) return NULL;
+    *b = (Bell){.callback = {&table}, .count = 1, .rings = CreateEventW(NULL, FALSE, FALSE, NULL)};
+    if (b->rings) return b;
+    free(b);
+    return NULL;
+}
+
+// Writes what is finished. Waits until the encoder wants another picture, or until it has given everything back.
+static HRESULT coder_wait(Coder *c, BOOL all) {
+    for (int64_t deadline = now() + (c->closing ? 2 : 10) * SECOND;;) {
+        IMFMediaEvent *event = NULL;
+        MediaEventType type = MEUnknown;
+        HRESULT hr = S_OK, status = S_OK;
+        if (!c->asked) hr = IMFMediaEventGenerator_BeginGetEvent(c->events, &c->bell->callback, NULL);
+        if (FAILED(hr)) return hr;
+        c->asked = TRUE;
+        BOOL enough = all ? c->drained : c->wanted > 0;
+        if (WaitForSingleObject(c->bell->rings, enough ? 0 : 20) != WAIT_OBJECT_0) {
+            if (enough) return S_OK;
+            if ((job_cancel || c->quit) && !c->closing) return E_ABORT;
+            if (now() > deadline) return MF_E_HW_MFT_FAILED_START_STREAMING; // a broken driver may never answer
+            continue;
+        }
+        c->asked = FALSE;
+        hr = IMFMediaEventGenerator_EndGetEvent(c->events, c->bell->result, &event);
+        RELEASE(c->bell->result);
+        if (FAILED(hr)) return hr;
+        IMFMediaEvent_GetType(event, &type);
+        IMFMediaEvent_GetStatus(event, &status);
+        RELEASE(event);
+        if (FAILED(status)) return status;
+        if (type == METransformNeedInput) c->wanted++;
+        if (type == METransformDrainComplete) c->drained = TRUE;
+        if (type == METransformHaveOutput) hr = coder_take(c);
+        if (FAILED(hr)) return hr;
+    }
+}
+
+static DWORD WINAPI coder_main(void *p) {
+    Coder *c = p;
+    HRESULT hr = S_OK, com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    for (;;) {
+        IMFSample *sample = NULL;
+        AcquireSRWLockExclusive(&c->lock);
+        while (!c->queued && !c->over && !c->quit) SleepConditionVariableSRW(&c->changed, &c->lock, INFINITE, 0);
+        if (c->queued && !c->quit) {
+            sample = c->queue[0];
+            memmove(c->queue, c->queue + 1, (size_t)--c->queued * sizeof *c->queue);
+        }
+        ReleaseSRWLockExclusive(&c->lock);
+        WakeAllConditionVariable(&c->changed);
+        if (!sample) break;
+        hr = coder_wait(c, FALSE);
+        if (SUCCEEDED(hr)) hr = IMFTransform_ProcessInput(c->transform, 0, sample, 0);
+        c->wanted--;
+        RELEASE(sample);
+        if (FAILED(hr)) break;
+    }
+    if (c->quit) hr = E_ABORT;
+    if (SUCCEEDED(hr)) hr = IMFTransform_ProcessMessage(c->transform, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+    if (SUCCEEDED(hr)) hr = IMFTransform_ProcessMessage(c->transform, MFT_MESSAGE_COMMAND_DRAIN, 0);
+    if (SUCCEEDED(hr)) hr = coder_wait(c, TRUE);
+    AcquireSRWLockExclusive(&c->lock);
+    c->state = hr;
+    ReleaseSRWLockExclusive(&c->lock);
+    WakeAllConditionVariable(&c->changed);
+    if (SUCCEEDED(com)) CoUninitialize();
+    return 0;
+}
+
+static void coder_join(Coder *c, BOOL quit) {
+    if (!c->thread) return;
+    AcquireSRWLockExclusive(&c->lock);
+    c->over = TRUE;
+    c->quit = quit;
+    ReleaseSRWLockExclusive(&c->lock);
+    WakeAllConditionVariable(&c->changed);
+    WaitForSingleObject(c->thread, INFINITE);
+    CloseHandle(c->thread);
+    c->thread = NULL;
+}
+
+void coder_close(Coder *c) {
+    coder_join(c, TRUE);
+    for (int i = 0; i < c->queued; i++) RELEASE(c->queue[i]);
+    if (c->running) {
+        // An encoder that is closed while it still works on its own threads can crash the app.
+        c->closing = TRUE;
+        if (!c->drained) {
+            IMFTransform_ProcessMessage(c->transform, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            IMFTransform_ProcessMessage(c->transform, MFT_MESSAGE_COMMAND_DRAIN, 0);
+            coder_wait(c, TRUE);
+        }
+        IMFTransform_ProcessMessage(c->transform, MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        Sleep(50); // the driver says it is done a moment before its thread has left the encoder
+    }
+    if (c->activate) IMFActivate_ShutdownObject(c->activate);
+    RELEASE(c->events);
+    RELEASE(c->transform);
+    RELEASE(c->activate);
+    if (c->bell) IMFAsyncCallback_Release(&c->bell->callback);
+    *c = (Coder){0};
+}
+
+// The encoder of the graphics card that owns the device.
+static HRESULT coder_open_gpu(Coder *c, ID3D11Device *device, IMFDXGIDeviceManager *manager, const Look *l, IMFMediaType *input, IMFMediaType *output) {
+    HRESULT hr;
+    int where = 0;
+    IDXGIDevice *dxgi = NULL;
+    IDXGIAdapter *adapter = NULL;
+    IMFAttributes *attributes = NULL;
+    IMFActivate **found = NULL;
+    UINT32 count = 0;
+    ICodecAPI *codec = NULL;
+    IMFMediaType *finished = NULL;
+    DXGI_ADAPTER_DESC d;
+    TRY(ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi));
+    TRY(IDXGIDevice_GetAdapter(dxgi, &adapter));
+    TRY(IDXGIAdapter_GetDesc(adapter, &d));
+    TRY(MFCreateAttributes(&attributes, 1));
+    IMFAttributes_SetBlob(attributes, &MFT_ENUM_ADAPTER_LUID, (const UINT8 *)&d.AdapterLuid, sizeof d.AdapterLuid);
+    MFT_REGISTER_TYPE_INFO in = {MFMediaType_Video, MFVideoFormat_NV12}, out = {MFMediaType_Video, MFVideoFormat_H264};
+    TRY(MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, &in, &out, attributes, &found, &count));
+    if (!count) TRY(MF_E_TOPO_CODEC_NOT_FOUND);
+    c->activate = found[0];
+    found[0] = NULL;
+    TRY(IMFActivate_ActivateObject(c->activate, &IID_IMFTransform, (void **)&c->transform));
+    RELEASE(attributes);
+    TRY(IMFTransform_GetAttributes(c->transform, &attributes));
+    TRY(IMFAttributes_SetUINT32(attributes, &MF_TRANSFORM_ASYNC_UNLOCK, 1));
+    TRY(IMFTransform_ProcessMessage(c->transform, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)manager));
+    if (SUCCEEDED(IMFTransform_QueryInterface(c->transform, &ID_ICodecAPI, (void **)&codec))) {
+        wish(codec, &ID_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR);
+        wish(codec, &ID_AVEncCommonMeanBitRate, l->video_bits);
+        wish(codec, &ID_AVEncCommonMaxBitRate, l->video_bits * 2);
+        wish(codec, &ID_AVEncMPVGOPSize, l->fps * 4);
+        wish(codec, &ID_AVEncMPVDefaultBPictureCount, 0);
+    }
+    TRY(IMFTransform_SetOutputType(c->transform, 0, output, 0));
+    TRY(IMFTransform_SetInputType(c->transform, 0, input, 0));
+    TRY(IMFTransform_QueryInterface(c->transform, &IID_IMFMediaEventGenerator, (void **)&c->events));
+    c->bell = bell_new();
+    if (!c->bell) TRY(E_OUTOFMEMORY);
+    TRY(IMFTransform_ProcessMessage(c->transform, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
+    TRY(IMFTransform_ProcessMessage(c->transform, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+    c->running = TRUE;
+    TRY(IMFTransform_GetOutputCurrentType(c->transform, 0, &finished)); // with the description of the stream in it
+    TRY(IMFSinkWriter_AddStream(c->writer, finished, &c->stream));
+    TRY(IMFSinkWriter_SetInputMediaType(c->writer, c->stream, finished, NULL));
+    c->thread = CreateThread(NULL, 0, coder_main, c, 0, NULL);
+    if (!c->thread) TRY(E_OUTOFMEMORY);
+done:
+    if (FAILED(hr)) logf_("The encoder of the graphics card can't be used, line %d: 0x%08lx", where, hr);
+    for (UINT32 i = 0; i < count; i++) RELEASE(found[i]);
+    CoTaskMemFree(found);
+    RELEASE(finished);
+    RELEASE(codec);
+    RELEASE(attributes);
+    RELEASE(adapter);
+    RELEASE(dxgi);
+    return hr;
+}
+
+HRESULT coder_open(Coder *c, IMFSinkWriter *writer, ID3D11Device *device, IMFDXGIDeviceManager *manager, const Look *l, IMFMediaType *input) {
+    HRESULT hr;
+    int where = 0;
+    IMFMediaType *output = NULL;
+    IMFAttributes *options = NULL;
+    *c = (Coder){.writer = writer};
+    TRY(MFCreateMediaType(&output));
+    set_look(output, l, &MFVideoFormat_H264);
+    IMFMediaType_SetUINT32(output, &MF_MT_AVG_BITRATE, l->video_bits);
+    IMFMediaType_SetUINT32(output, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+    if (device) TRY(coder_open_gpu(c, device, manager, l, input, output));
+    else {
+        TRY(IMFSinkWriter_AddStream(writer, output, &c->stream));
+        TRY(MFCreateAttributes(&options, 5));
+        IMFAttributes_SetUINT32(options, &ID_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR);
+        IMFAttributes_SetUINT32(options, &ID_AVEncCommonMeanBitRate, l->video_bits);
+        IMFAttributes_SetUINT32(options, &ID_AVEncCommonMaxBitRate, l->video_bits * 2);
+        IMFAttributes_SetUINT32(options, &ID_AVEncMPVGOPSize, l->fps * 4);
+        IMFAttributes_SetUINT32(options, &ID_AVEncMPVDefaultBPictureCount, 0); // with them the picture came behind the sound
+        TRY(IMFSinkWriter_SetInputMediaType(writer, c->stream, input, options));
+    }
+done:
+    if (FAILED(hr)) logf_("No encoder, line %d: 0x%08lx", where, hr);
+    RELEASE(options);
+    RELEASE(output);
+    return hr;
+}
+
+HRESULT coder_give(Coder *c, IMFSample *sample) {
+    if (!c->transform) return IMFSinkWriter_WriteSample(c->writer, c->stream, sample);
+    AcquireSRWLockExclusive(&c->lock);
+    while (c->queued == ARRAYSIZE(c->queue) && SUCCEEDED(c->state)) SleepConditionVariableSRW(&c->changed, &c->lock, INFINITE, 0);
+    HRESULT hr = c->state;
+    if (SUCCEEDED(hr)) {
+        IMFSample_AddRef(sample);
+        c->queue[c->queued++] = sample;
+    }
+    ReleaseSRWLockExclusive(&c->lock);
+    WakeAllConditionVariable(&c->changed);
+    return hr;
+}
+
+// After the last picture: waits for what is still in the encoder.
+HRESULT coder_end(Coder *c) {
+    if (!c->transform) return S_OK;
+    coder_join(c, FALSE);
+    return c->state;
+}
+
+// Windows loses two handles each time MFCreateSourceReaderFromURL refuses a file, because that looks past a wrong ending of
+// its name. Without that nothing is lost, so here the usual endings are tried one after another instead.
+HRESULT open_reader(const wchar_t *path, IMFAttributes *options, IMFSourceReader **reader) {
+    static const wchar_t *const names[] = {NULL, L"a.mp4", L"a.mp3", L"a.wav", L"a.wma", L"a.flac", L"a.aac"};
+    IMFSourceResolver *resolver = NULL;
+    IUnknown *source = NULL;
+    HRESULT hr = MFCreateSourceResolver(&resolver);
+    for (size_t i = 0; SUCCEEDED(hr) && !source && i < ARRAYSIZE(names); i++) {
+        IMFByteStream *bytes = NULL;
+        MF_OBJECT_TYPE type;
+        hr = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, path, &bytes);
+        if (FAILED(hr)) break;
+        HRESULT opened = IMFSourceResolver_CreateObjectFromByteStream(resolver, bytes, names[i] ? names[i] : path, MF_RESOLUTION_MEDIASOURCE, NULL, &type, &source);
+        if (FAILED(opened)) IMFByteStream_Close(bytes);
+        RELEASE(bytes);
+    }
+    if (SUCCEEDED(hr) && !source) hr = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    if (SUCCEEDED(hr)) hr = MFCreateSourceReaderFromMediaSource((IMFMediaSource *)source, options, reader);
+    if (FAILED(hr) && source) IMFMediaSource_Shutdown((IMFMediaSource *)source);
+    RELEASE(source);
+    RELEASE(resolver);
+    return hr;
 }
 
 // Makes the picture smaller and its pixels square. Media Foundation can scale too, but it keeps the shape of the recording
@@ -1771,6 +2364,7 @@ static HRESULT encode(const wchar_t *path, const wchar_t *to, const BcClip *clip
     ID3D11Device *device = NULL;
     IMFDXGIDeviceManager *manager = NULL;
     Stretcher stretcher = {0};
+    Coder coder = {0};
     IMFAttributes *options = NULL;
     IMFSourceReader *reader = NULL;
     IMFSinkWriter *writer = NULL;
@@ -1783,14 +2377,14 @@ static HRESULT encode(const wchar_t *path, const wchar_t *to, const BcClip *clip
     TRY(MFCreateAttributes(&options, 4));
     IMFAttributes_SetUINT32(options, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, gpu);
     if (gpu) IMFAttributes_SetUnknown(options, &MF_SOURCE_READER_D3D_MANAGER, (IUnknown *)manager);
-    TRY(MFCreateSourceReaderFromURL(path, options, &reader));
+    TRY(open_reader(path, options, &reader));
     RELEASE(options);
     TRY(IMFSourceReader_SetStreamSelection(reader, MF_SOURCE_READER_ALL_STREAMS, FALSE));
     stream_of[A] = bc_sound_stream(reader, -1);
 
     TRY(MFCreateAttributes(&options, 4));
     IMFAttributes_SetUINT32(options, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, gpu);
-    if (gpu) IMFAttributes_SetUnknown(options, &MF_SINK_WRITER_D3D_MANAGER, (IUnknown *)manager);
+    if (gpu) IMFAttributes_SetUINT32(options, &MF_SINK_WRITER_DISABLE_THROTTLING, TRUE); // see coder_open
     TRY(MFCreateSinkWriterFromURL(to, NULL, options, &writer));
     RELEASE(options);
 
@@ -1806,23 +2400,10 @@ static HRESULT encode(const wchar_t *path, const wchar_t *to, const BcClip *clip
     stretcher.height = look->height;
     stretcher.frame = frame;
     TRY(stretcher_open(&stretcher, clip, reader, stream_of[V], device, manager, input)); // device is NULL without the GPU
-    TRY(MFCreateMediaType(&type));
-    set_look(type, look, &MFVideoFormat_H264);
-    IMFMediaType_SetUINT32(type, &MF_MT_AVG_BITRATE, look->video_bits);
-    IMFMediaType_SetUINT32(type, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
-    TRY(IMFSinkWriter_AddStream(writer, type, &out[V]));
-    TRY(MFCreateAttributes(&options, 5));
-    IMFAttributes_SetUINT32(options, &ID_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR);
-    IMFAttributes_SetUINT32(options, &ID_AVEncCommonMeanBitRate, look->video_bits);
-    IMFAttributes_SetUINT32(options, &ID_AVEncCommonMaxBitRate, look->video_bits * 2);
-    IMFAttributes_SetUINT32(options, &ID_AVEncMPVGOPSize, look->fps * 4);
-    IMFAttributes_SetUINT32(options, &ID_AVEncMPVDefaultBPictureCount, 2);
-    hr = IMFSinkWriter_SetInputMediaType(writer, out[V], input, options);
-    // Not every encoder likes these wishes; the bitrate is in the type too.
-    if (FAILED(hr)) TRY(IMFSinkWriter_SetInputMediaType(writer, out[V], input, NULL));
+    TRY(coder_open(&coder, writer, device, manager, look, input));
+    out[V] = coder.stream;
     scaled = input;
     input = NULL;
-    RELEASE(type);
 
     uint32_t rate = RATE;
     if (range->sound) {
@@ -1870,7 +2451,7 @@ static HRESULT encode(const wchar_t *path, const wchar_t *to, const BcClip *clip
                 TRY(stretch(&stretcher, waiting, &stretched));
                 IMFSample_SetSampleTime(stretched, waiting_slot * SECOND / look->fps);
                 IMFSample_SetSampleDuration(stretched, ((last ? waiting_slot + 1 : slot) - waiting_slot) * SECOND / look->fps);
-                TRY(IMFSinkWriter_WriteSample(writer, out[V], stretched));
+                TRY(coder_give(&coder, stretched));
                 last_slot = waiting_slot;
                 RELEASE(stretched);
                 RELEASE(waiting);
@@ -1927,6 +2508,7 @@ static HRESULT encode(const wchar_t *path, const wchar_t *to, const BcClip *clip
         RELEASE(sample);
         if (last) {
             over[kind] = TRUE;
+            if (kind == V) TRY(coder_end(&coder));
             TRY(IMFSinkWriter_NotifyEndOfSegment(writer, out[kind]));
         }
     }
@@ -1943,6 +2525,7 @@ done:
     RELEASE(input);
     RELEASE(type);
     RELEASE(options);
+    coder_close(&coder);
     RELEASE(writer);
     RELEASE(reader);
     stretcher_close(&stretcher);
@@ -1951,34 +2534,83 @@ done:
     return hr;
 }
 
-static BOOL make_copy(Work *w) {
-    const BcFrame *frame = w->framed ? &w->frame : NULL;
-    BcClip clip = {0};
-    Range range = {0};
-    HANDLE f = open_clip(w->path);
+// Is every sample of a track in the file, and can it be one? The decoder for AAC never comes back from one that is far too large.
+static BOOL all_there(const Track *t, uint64_t file) {
+    uint32_t n = 0;
+    Sample *all = load_samples(t, file, &n);
+    BOOL good = all != NULL;
+    for (uint32_t i = 0; good && !t->video && i < n; i++) good = all[i].size <= 65536 && (all[i].size <= 8192 || memcmp(t->stsd.p + 12, "mp4a", 4));
+    free(all);
+    return good;
+}
+
+// No sound track has a damaged table of AAC pieces. Other kinds can't hang, and an empty one has nothing to play.
+static BOOL sounds_there(const Movie *m, uint64_t file) {
+    for (uint32_t i = 0; i < m->count; i++) {
+        const Track *t = &m->tracks[i];
+        Span sizes = child(t->stbl, "stsz");
+        if (t->video || memcmp(t->stsd.p + 12, "mp4a", 4) || (sizes.n >= 12 && !get32(sizes.p + 8))) continue;
+        if (!all_there(t, file)) return FALSE;
+    }
+    return TRUE;
+}
+
+int32_t bc_sound_good(const char *path) {
+    wchar_t name[PATH];
+    if (!widen(path, name)) return 0;
+    HANDLE f = open_clip(name);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER size;
+    uint8_t head[12];
+    Span movie;
+    Movie *m = malloc(sizeof *m);
+    BOOL good = FALSE;
+    if (m && GetFileSizeEx(f, &size) && read_at(f, 0, head, sizeof head)) {
+        uint8_t *b = load_movie(f, (uint64_t)size.QuadPart, 256 << 20, &movie, NULL);
+        if (b) {
+            read_movie(movie, m); // FALSE for music, because there is no video in it
+            good = m->all && sounds_there(m, (uint64_t)size.QuadPart);
+        } else {
+            good = memcmp(head + 4, "ftyp", 4) != 0; // such as an MP3, which has no table
+        }
+        free(b);
+    }
+    CloseHandle(f);
+    free(m);
+    return good;
+}
+
+BOOL clip_info(const wchar_t *path, ClipInfo *out) {
+    *out = (ClipInfo){0};
+    HANDLE f = open_clip(path);
     if (f == INVALID_HANDLE_VALUE) return FALSE;
     LARGE_INTEGER size;
     Span movie;
     Movie *m = malloc(sizeof *m);
     uint8_t *b = m && GetFileSizeEx(f, &size) ? load_movie(f, (uint64_t)size.QuadPart, 256 << 20, &movie, NULL) : NULL;
-    BOOL good = b && facts_of(f, &clip) && read_movie(movie, m) && m->video->edits <= 1;
+    BOOL good = b && facts_of(f, &out->facts) && read_movie(movie, m) && m->video->edits <= 1;
     if (good) {
-        range.video_start = (rescale(m->video->begin, m->video->scale, NS) - m->video->empty) / 100;
-        for (uint32_t i = 0; i < m->count && !range.sound; i++) {
-            const Track *t = &m->tracks[i];
-            if (t->video) continue;
-            range.sound = TRUE;
-            range.sound_start = (rescale(t->begin, t->scale, NS) - t->empty) / 100;
-        }
-        int64_t all = (m->video->empty + m->video->shown) / 100;
-        range.from = w->cut.from / 100;
-        range.to = w->cut.to ? min(w->cut.to / 100, all) : all;
-        good = range.to > range.from;
+        out->video_start = (rescale(m->video->begin, m->video->scale, NS) - m->video->empty) / 100;
+        out->length = (m->video->empty + m->video->shown) / 100;
+        const Track *t = mix_of(m);
+        out->sound = t != NULL;
+        if (t) out->sound_start = (rescale(t->begin, t->scale, NS) - t->empty) / 100;
+        out->whole = all_there(m->video, (uint64_t)size.QuadPart) && (!t || all_there(t, (uint64_t)size.QuadPart));
     }
     CloseHandle(f);
     free(b);
     free(m);
-    if (!good) {
+    return good;
+}
+
+static BOOL make_copy(Work *w) {
+    const BcFrame *frame = w->framed ? &w->frame : NULL;
+    ClipInfo info;
+    BOOL good = clip_info(w->path, &info);
+    BcClip clip = info.facts;
+    Range range = {.video_start = info.video_start, .sound_start = info.sound_start, .sound = info.sound, .from = w->cut.from / 100};
+    range.to = w->cut.to ? min(w->cut.to / 100, info.length) : info.length;
+    if (!good || !info.whole || range.to <= range.from) {
         logf_("The clip can't be understood.");
         return FALSE;
     }
@@ -1987,11 +2619,11 @@ static BOOL make_copy(Work *w) {
     _snwprintf_s(encoded, PATH + 32, _TRUNCATE, L"%s.encoding.unfinished.mp4", w->to);
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     good = FALSE;
-    if (SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
+    if (SUCCEEDED(media_on())) {
         double seconds = (double)(range.to - range.from) / SECOND;
         double bits = 0.91 * // encoders came out up to 6% above what was asked
                        (double)w->max_bytes * 8 / seconds;
-        BOOL gpu = TRUE;
+        BOOL gpu = CLIPS_GPU;
         for (int tries = 0; tries < 3 && !job_cancel; tries++) {
             // About 14 bytes in the tables for each frame, and 5 for each of the 47 pieces of sound a second
             Look look = frame ? frame_look(&clip, frame) : choose_look(&clip, bits - 5 * 47 * 8 - 14 * 8 * 60 - 40000 / seconds);
@@ -2005,7 +2637,7 @@ static BOOL make_copy(Work *w) {
             if (FAILED(hr)) break;
             // Moves the movie box to the front.
             Cut last = {.most = w->max_bytes, .from_percent = job_percent, .to_percent = 100};
-            uint64_t bytes = cut(encoded, w->to, &last);
+            uint64_t bytes = cut_clip(encoded, w->to, &last);
             if (!bytes) break;
             good = !w->max_bytes || bytes <= w->max_bytes;
             logf_("Copy: %ux%u at %u FPS, %.2f Mbps, %.2f MB%s", look.width, look.height, look.fps, look.video_bits / 1e6,
@@ -2014,7 +2646,6 @@ static BOOL make_copy(Work *w) {
             bits *= 0.97 * (double)w->max_bytes / (double)bytes;
         }
         DeleteFileW(encoded);
-        MFShutdown();
     }
     CoUninitialize();
     return good;
@@ -2032,7 +2663,7 @@ static HRESULT mix_tracks(const wchar_t *path, const int *stems, const uint32_t 
     IMFSample *sample = NULL, *out = NULL;
     IMFMediaBuffer *buffer = NULL, *mixed = NULL;
     DWORD stream, streams[3];
-    TRY(MFCreateSourceReaderFromURL(path, NULL, &reader));
+    TRY(open_reader(path, NULL, &reader));
     TRY(IMFSourceReader_SetStreamSelection(reader, MF_SOURCE_READER_ALL_STREAMS, FALSE));
     TRY(sound_type(&MFAudioFormat_PCM, RATE, RATE * 4, &pcm));
     for (int i = 0; i < count; i++) {
@@ -2130,10 +2761,10 @@ static BOOL remix(Work *w) {
     int stems[3], count = 0;
     const Track *mix = NULL;
     HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    BOOL media = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
+    BOOL media = SUCCEEDED(media_on());
     if (in == INVALID_HANDLE_VALUE || !plan || !fresh || !media || !GetFileSizeEx(in, &file) || !GetFileTime(in, &made, NULL, &written)) goto done;
     b = load_movie(in, (uint64_t)file.QuadPart, 256 << 20, &movie, &ftyp);
-    if (!b || !read_movie(movie, &plan->m) || !stems_of(&plan->m)) goto done;
+    if (!b || !read_movie(movie, &plan->m) || !stems_of(&plan->m) || !sounds_there(&plan->m, (uint64_t)file.QuadPart)) goto done;
     for (uint32_t i = 0; i < plan->m.count; i++) {
         const Track *t = &plan->m.tracks[i];
         if (t->video) continue;
@@ -2158,7 +2789,7 @@ static BOOL remix(Work *w) {
         BOOL is_mix = t == mix;
         if (is_mix) t = &plan->mix;
         Part *p = &plan->parts[plan->count++];
-        *p = (Part){.from = t, .in = is_mix ? from : in, .volume = t->stem < 0 ? -1 : (int)(w->levels[t->stem] * 256 / 100),
+        *p = (Part){.from = t, .in = is_mix ? &from : &in, .volume = t->stem < 0 ? -1 : (int)(w->levels[t->stem] * 256 / 100),
                     .empty = t->empty, .shown = t->shown, .begin = t->begin};
         p->all = p->s = load_samples(t, (uint64_t)(is_mix ? file2 : file).QuadPart, &n);
         if (!p->all || t->edits > 1) goto done;
@@ -2192,7 +2823,6 @@ done:
     free(fresh);
     free(b);
     free(b2);
-    if (media) MFShutdown();
     if (SUCCEEDED(com)) CoUninitialize();
     return good;
 }

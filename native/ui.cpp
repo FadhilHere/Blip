@@ -11,6 +11,7 @@
 #include <dwrite_3.h>
 #include <dwmapi.h>
 #include <dxgi1_2.h>
+#include <psapi.h>
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
@@ -28,6 +29,7 @@ int64_t media_due(void); // when the next video frame has to be seen, or INT64_M
 void media_frame(void);  // once per frame
 void media_lost(void);   // before the device goes
 void media_stop(void);
+extern "C" void logf_(const char *format, ...);
 
 #define WM_POKE (WM_APP + 1)
 #define WM_MESSAGE (WM_APP + 2)
@@ -667,6 +669,17 @@ static void arrange(uint32_t mode, float width, float height) {
     if (h > room_h) h = room_h;
     int x = to_flyout ? work.right - gap - w : work.left + (room_w - w) / 2;
     int y = to_flyout ? work.bottom - gap - h : work.top + (room_h - h) / 2;
+    // A test window stays out of sight, also minimized: without a place in the taskbar Windows leaves a small bar on the desktop.
+    if (QUIET && !GetEnvironmentVariableW(L"BLIP_ON_SCREEN", nullptr, 0)) {
+        WINDOWPLACEMENT place = {};
+        place.length = sizeof place;
+        GetWindowPlacement(window, &place);
+        place.flags = WPF_SETMINPOSITION;
+        place.showCmd = IsWindowVisible(window) ? SW_SHOWNA : SW_HIDE;
+        place.ptMinPosition = {10000, 10000};
+        SetWindowPlacement(window, &place);
+        x += 10000;
+    }
     SetWindowPos(window, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     dirty = true;
 }
@@ -726,6 +739,20 @@ extern "C" void bu_close(void) {
     timer = nullptr;
 }
 
+// Nothing here needs this much. A line in the log tells what the window was doing when it began, and again each time it has doubled.
+static void watch_memory(void) {
+    static uint64_t next, most = 600;
+    PROCESS_MEMORY_COUNTERS_EX m = {};
+    if (GetTickCount64() < next) return;
+    next = GetTickCount64() + 10000;
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m) || m.PrivateUsage >> 20 < most) return;
+    DWORD handles = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handles);
+    logf_("The app uses too much memory: %llu MB, %lu handles, picture %llu, %s.", m.PrivateUsage >> 20, handles, ui_frame,
+          iconic ? "minimized" : !IsWindowVisible(window) ? "hidden" : active ? "in front" : "behind");
+    most = (m.PrivateUsage >> 20) * 2;
+}
+
 extern "C" int32_t bu_begin(BuInput *in) {
     if (!in) return 0;
     memset(in, 0, sizeof *in);
@@ -749,6 +776,7 @@ extern "C" int32_t bu_begin(BuInput *in) {
     due = NEVER;
     ui_frame++;
     last_frame = ui_now();
+    watch_memory();
     media_frame();
 
     in->mods = mods();

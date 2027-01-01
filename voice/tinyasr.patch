@@ -1,0 +1,649 @@
+diff --git a/src/kernels.rs b/src/kernels.rs
+index 3d3684f..7f8772b 100644
+--- a/src/kernels.rs
++++ b/src/kernels.rs
+@@ -4,6 +4,8 @@
+ use alloc::vec;
+ use alloc::vec::Vec;
+ 
++use crate::store::Buf;
++
+ #[cfg(not(feature = "std"))]
+ use crate::compat::F32Ext;
+ 
+@@ -28,7 +30,7 @@ const SMALL: usize = 16;
+ pub struct Packed {
+     pub n: usize,
+     pub k: usize,
+-    data: Vec<f32>, // ceil(n / NR) panels x k x NR, zero-padded
++    data: Buf<f32>, // ceil(n / NR) panels x k x NR, zero-padded
+ }
+ 
+ impl Packed {
+@@ -41,6 +43,12 @@ impl Packed {
+                 data[(panel * k + p) * NR + l] = *v;
+             }
+         }
++        Packed { n, k, data: Buf::Own(data) }
++    }
++
++    /// `from_rows` for the weights of a model, which are only made if they are not in the file (`store`).
++    pub fn kept(n: usize, k: usize, rows: impl FnOnce() -> Vec<f32>) -> Packed {
++        let data = crate::store::keep(n.div_ceil(NR) * k * NR, || Packed::from_rows(&rows(), n, k).data.into_vec());
+         Packed { n, k, data }
+     }
+ 
+@@ -54,7 +62,7 @@ impl Packed {
+                 data[(panel * k + p) * NR + l] = v;
+             }
+         }
+-        Packed { n, k, data }
++        Packed { n, k, data: Buf::Own(data) }
+     }
+ 
+     /// From b (k x n), row-major (avoids transposing before packing).
+@@ -78,7 +86,7 @@ impl Packed {
+                 data[dst..dst + (n - j0)].copy_from_slice(&row[j0..n]);
+             }
+         }
+-        Packed { n, k, data }
++        Packed { n, k, data: Buf::Own(data) }
+     }
+ 
+     fn panel(&self, i: usize) -> &[f32] {
+@@ -1542,8 +1550,8 @@ pub struct Quant {
+     group: usize,
+     int4: bool,
+     lay: Lay,
+-    w: Vec<u8>,   // ceil(n / 8) panels of k * 8 (int8) or k * 4 (int4) bytes
+-    s: Vec<f32>, // ceil(n / 8) panels x k / group groups x 8 scales
++    w: Buf<u8>,  // ceil(n / 8) panels of k * 8 (int8) or k * 4 (int4) bytes
++    s: Buf<f32>, // ceil(n / 8) panels x k / group groups x 8 scales
+ }
+ 
+ /// The weight layout, chosen at load for the path that multiplies it.
+@@ -1594,25 +1602,34 @@ impl Quant {
+         let pb = k * wd / if int4 { 2 } else { 1 };
+         let ng = k / group;
+         let np = n.div_ceil(wd);
+-        let mut w = vec![0u8; np * pb];
+-        let mut s = crate::pool::zeros(np * ng * wd);
+-        for j in 0..n {
+-            let (jp, o) = (j / wd, j % wd);
+-            for kk in 0..k {
+-                let v = code(j, kk);
+-                let (b, hi) = place(lay, int4, o, kk);
+-                if int4 {
+-                    debug_assert!((-8..=7).contains(&v));
+-                    let nib = v as u8 & 15;
+-                    w[jp * pb + b] |= if hi { nib << 4 } else { nib };
+-                } else {
+-                    w[jp * pb + b] = v as u8;
++        let w = crate::store::keep(np * pb, || {
++            let mut w = vec![0u8; np * pb];
++            for j in 0..n {
++                let (jp, o) = (j / wd, j % wd);
++                for kk in 0..k {
++                    let v = code(j, kk);
++                    let (b, hi) = place(lay, int4, o, kk);
++                    if int4 {
++                        debug_assert!((-8..=7).contains(&v));
++                        let nib = v as u8 & 15;
++                        w[jp * pb + b] |= if hi { nib << 4 } else { nib };
++                    } else {
++                        w[jp * pb + b] = v as u8;
++                    }
+                 }
+             }
+-            for c in 0..ng {
+-                s[(jp * ng + c) * wd + o] = scale(j, c) / if int4 { 16.0 } else { 1.0 };
++            w
++        });
++        let s = crate::store::keep(np * ng * wd, || {
++            let mut s = vec![0f32; np * ng * wd];
++            for j in 0..n {
++                let (jp, o) = (j / wd, j % wd);
++                for c in 0..ng {
++                    s[(jp * ng + c) * wd + o] = scale(j, c) / if int4 { 16.0 } else { 1.0 };
++                }
+             }
+-        }
++            s
++        });
+         Quant { n, k, group, int4, lay, w, s }
+     }
+ 
+@@ -3957,8 +3974,8 @@ fn widen8_plain(int4: bool, w: &[u8], s: &[f32], k: usize, g: usize, out: &mut [
+ pub struct QuantF {
+     pub n: usize,
+     pub k: usize,
+-    q: Vec<i8>,  // ceil(n / NR) panels x k x NR (k-major, as `Packed`)
+-    s: Vec<f32>, // ceil(n / NR) * NR
++    q: Buf<i8>,  // ceil(n / NR) panels x k x NR (k-major, as `Packed`)
++    s: Buf<f32>, // ceil(n / NR) * NR
+     /// The weights for the integer kernels instead (then `q`, `s` are empty): see `QuantF::new`.
+     wide: Option<Quant>,
+ }
+@@ -3977,17 +3994,19 @@ impl QuantF {
+     /// `wide`: for the integer kernels (see `new`); else multiplied in f32.
+     fn new_as(n: usize, k: usize, wide: bool, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize) -> f32) -> QuantF {
+         if wide {
+-            return QuantF { n, k, q: Vec::new(), s: Vec::new(), wide: Some(Quant::new(n, k, k, false, code, |j, _| scale(j))) };
++            return QuantF { n, k, q: Buf::Own(Vec::new()), s: Buf::Own(Vec::new()), wide: Some(Quant::new(n, k, k, false, code, |j, _| scale(j))) };
+         }
+-        let mut q = vec![0i8; n.div_ceil(NR) * k * NR];
+-        let mut s = vec![0f32; n.div_ceil(NR) * NR];
+-        for j in 0..n {
+-            let (panel, l) = (j / NR, j % NR);
+-            for p in 0..k {
+-                q[(panel * k + p) * NR + l] = code(j, p);
++        let q = crate::store::keep(n.div_ceil(NR) * k * NR, || {
++            let mut q = vec![0i8; n.div_ceil(NR) * k * NR];
++            for j in 0..n {
++                let (panel, l) = (j / NR, j % NR);
++                for p in 0..k {
++                    q[(panel * k + p) * NR + l] = code(j, p);
++                }
+             }
+-            s[j] = scale(j);
+-        }
++            q
++        });
++        let s = crate::store::keep(n.div_ceil(NR) * NR, || (0..n.div_ceil(NR) * NR).map(|j| if j < n { scale(j) } else { 0.0 }).collect());
+         QuantF { n, k, q, s, wide: None }
+     }
+ 
+@@ -4253,9 +4272,9 @@ pub fn gemm_attn_qk(q: &[f32], rows: usize, k: &[f32], tk: usize, dh: usize, k_s
+                 }
+             }
+         }
+-        let qk = Quant { n: tk, k: dh, group, int4: false, lay, w, s };
++        let qk = Quant { n: tk, k: dh, group, int4: false, lay, w: Buf::Own(w), s: Buf::Own(s) };
+         let out = qk.gemm(q, rows, None);
+-        crate::pool::give(qk.s);
++        crate::pool::give(qk.s.into_vec());
+         return out;
+     }
+     let kp = Packed::from_strided_rows(k, tk, dh, k_stride, col0);
+@@ -4327,7 +4346,7 @@ pub fn gemm_attn_wv(att: &[f32], rows: usize, tk: usize, v: &[f32], dh: usize, v
+                 }
+             }
+         }
+-        let vm = Quant { n: dh, k: k_pad, group: G, int4: false, lay, w, s };
++        let vm = Quant { n: dh, k: k_pad, group: G, int4: false, lay, w: Buf::Own(w), s: Buf::Own(s) };
+         let out = if k_pad == tk {
+             vm.gemm(att, rows, None)
+         } else {
+@@ -4339,7 +4358,7 @@ pub fn gemm_attn_wv(att: &[f32], rows: usize, tk: usize, v: &[f32], dh: usize, v
+             crate::pool::give(att_pad);
+             o
+         };
+-        crate::pool::give(vm.s);
++        crate::pool::give(vm.s.into_vec());
+         return out;
+     }
+     let vp = Packed::from_strided_cols(v, tk, dh, v_stride, col0);
+diff --git a/src/lib.rs b/src/lib.rs
+index 1928d30..f9a2ef8 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -58,6 +58,7 @@ mod onnx;
+ mod par;
+ mod pool;
+ mod session;
++pub mod store;
+ mod text;
+ mod tinypar;
+ mod vad;
+@@ -151,6 +152,8 @@ pub struct Models {
+     pub(crate) para: Option<tinypar::TinyPar>,
+     #[cfg(feature = "std")]
+     exec: Option<alloc::sync::Arc<par::Exec>>,
++    #[cfg(all(windows, target_arch = "x86_64"))]
++    _map: Option<store::Mapping>, // what `asr` may point into, so it goes last
+ }
+ 
+ impl Models {
+@@ -161,22 +164,36 @@ impl Models {
+             para: None,
+             #[cfg(feature = "std")]
+             exec: None,
++            #[cfg(all(windows, target_arch = "x86_64"))]
++            _map: None,
+         })
+     }
+ 
+     /// Load models directly from disk paths. The `.tzf` recognizer is streamed one tensor at a time so the full raw
+-    /// file is never held in RAM alongside the packed model.
++    /// file is never held in RAM alongside the packed model. One that `store::bake` made is mapped.
+     #[cfg(feature = "std")]
+     pub fn load_file(asr: impl AsRef<std::path::Path>, vad: impl AsRef<std::path::Path>) -> Result<Models, &'static str> {
+         let vad_bytes = std::fs::read(vad).map_err(|_| "vad file: cannot read")?;
++        let vad = Vad::from_onnx(&vad_bytes)?;
++        #[cfg(all(windows, target_arch = "x86_64"))]
++        if let Some((asr, map)) = store::open(asr.as_ref())? {
++            return Ok(Models { asr, vad, para: None, exec: None, _map: Some(map) });
++        }
+         Ok(Models {
+             asr: crate::model::Model::from_file(asr.as_ref())?,
+-            vad: Vad::from_onnx(&vad_bytes)?,
++            vad,
+             para: None,
+             exec: None,
++            #[cfg(all(windows, target_arch = "x86_64"))]
++            _map: None,
+         })
+     }
+ 
++    /// For a host that runs its own stream through the VAD.
++    pub fn vad(&self) -> &Vad {
++        &self.vad
++    }
++
+     /// Bind an optional `tinypar` paragraph / line-break model (`.tpar`, uncompressed). `None` disables paragraphing.
+     pub fn set_para(&mut self, para: Option<&[u8]>) -> Result<(), &'static str> {
+         self.para = match para {
+diff --git a/src/model.rs b/src/model.rs
+index d9b2588..299e877 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -17,6 +17,7 @@ use alloc::vec::Vec;
+ use crate::compat::F32Ext;
+ use crate::fbank::{BINS, Fbank};
+ use crate::pool::{copy, give, zeros};
++use crate::store::Buf;
+ use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm_attn_qk, gemm_attn_wv, ln, sigmoid, tanh};
+ 
+ // ---------------------------------------------------------------------------------------------- weights
+@@ -53,6 +54,7 @@ enum TensorMeta {
+         len: usize,
+     },
+     Int {
++        head: u64, // where the width is in the file
+         bits: u8,
+         group: usize,
+         row: usize,
+@@ -163,6 +165,9 @@ fn f16(h: u16) -> f32 {
+ 
+ pub(crate) type R<T> = Result<T, &'static str>;
+ 
++/// Set in the width of a tensor whose weights are not in the file (see `without`).
++const KEPT: u8 = 0x80;
++
+ const TRUNCATED: &str = "model file: truncated";
+ const BAD: &str = "model file: corrupted tensor header";
+ const MISSING: &str = "model file: a tensor is missing (corrupted or wrong version?)";
+@@ -327,7 +332,16 @@ impl<'a> Tensors<'a> {
+                 t.insert(k, (dims, TensorMeta::F32 { off, len }));
+                 continue;
+             }
++            let head = r.pos();
+             let (bits, group, st) = (r.u8()?, r.u32()?, r.u8()?);
++            if bits & KEPT != 0 {
++                // the weights are behind the model file, as the kernels want them (`store`)
++                let fill = r.u8()? as usize;
++                let off = r.skip(fill)?;
++                let row = dims.first().filter(|&&rows| rows > 0 && group > 0).and_then(|rows| (n / rows).div_ceil(group).checked_mul(group)).ok_or(BAD)?;
++                t.insert(k, (dims, TensorMeta::Int { head, bits: bits & !KEPT, group, row, raw_off: off, raw_len: 0, scale_off: off, scale_len: 0, st }));
++                continue;
++            }
+             if dims.is_empty() || n == 0 || group == 0 {
+                 return Err(BAD);
+             }
+@@ -345,7 +359,7 @@ impl<'a> Tensors<'a> {
+             let ns = total / group;
+             let scale_len = ns.checked_mul(if st == 1 { 2 } else { 4 }).ok_or(BAD)?;
+             let scale_off = r.skip(scale_len)?;
+-            t.insert(k, (dims, TensorMeta::Int { bits, group, row, raw_off, raw_len, scale_off, scale_len, st }));
++            t.insert(k, (dims, TensorMeta::Int { head, bits, group, row, raw_off, raw_len, scale_off, scale_len, st }));
+         }
+         let pieces = (0..r.u32()?).map(|_| r.str()).collect::<R<Vec<_>>>()?;
+         Ok(Tensors { cfg, text, t, src: r.into_source(), pieces })
+@@ -388,7 +402,7 @@ impl<'a> Tensors<'a> {
+                 let v = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                 Data::F32(v)
+             }
+-            TensorMeta::Int { bits, group, row, raw_off, raw_len, scale_off, scale_len, st } => {
++            TensorMeta::Int { bits, group, row, raw_off, raw_len, scale_off, scale_len, st, .. } => {
+                 let raw = self.src.read_slice(raw_off, raw_len)?;
+                 let sraw = self.src.read_slice(scale_off, scale_len)?;
+                 let scale = if st == 1 {
+@@ -424,14 +438,18 @@ impl<'a> Tensors<'a> {
+         }
+         let b = Some(self.vec(&crate::compat::cat2(k, ".bias"), cout)?);
+         let perm = |p: usize| (p % cin) * 9 + p / cin;
++        if matches!(data, Data::Int(_)) {
++            crate::store::only_kept(&crate::compat::cat2(k, ".weight"));
++        }
+         let w = match data {
+             Data::Int(q) if q.row == kk && q.group == kk && kk % 16 == 0 => {
+                 Weight::Int(Quant::new(cout, kk, kk, q.bits == 4, |j, p| q.code(j, perm(p)), |j, _| q.scale(j, 0)))
+             }
+             data => {
+-                let v = data.f32(&d);
+-                let pv: Vec<f32> = (0..cout * kk).map(|i| v[(i / kk) * kk + perm(i % kk)]).collect();
+-                Weight::F32(Packed::from_rows(&pv, cout, kk))
++                Weight::F32(Packed::kept(cout, kk, || {
++                    let v = data.f32(&d);
++                    (0..cout * kk).map(|i| v[(i / kk) * kk + perm(i % kk)]).collect()
++                }))
+             }
+         };
+         Ok(Linear { w, b })
+@@ -450,12 +468,15 @@ impl<'a> Tensors<'a> {
+             Some(k) => Some(self.vec(k, rows)?),
+             None => None,
+         };
++        if matches!(data, Data::Int(_)) {
++            crate::store::only_kept(name);
++        }
+         let w = match data {
+             // integer weights stay integer (int4 packed two per byte) when the groups tile the row in steps of 16
+             Data::Int(q) if q.row == kk && q.group % 16 == 0 => {
+                 Weight::Int(Quant::new(rows, kk, q.group, q.bits == 4, |j, p| q.code(j, p), |j, c| q.scale(j, c * q.group)))
+             }
+-            data => Weight::F32(Packed::from_rows(&data.f32(&d), rows, kk)),
++            data => Weight::F32(Packed::kept(rows, kk, || data.f32(&d))),
+         };
+         Ok(Linear { w, b })
+     }
+@@ -463,6 +484,29 @@ impl<'a> Tensors<'a> {
+ 
+ // ---------------------------------------------------------------------------------------------- pieces
+ 
++/// The model file `b` without the weights of these tensors, for `store::bake`. Everything else keeps its alignment.
++pub(crate) fn without(b: &[u8], names: &BTreeSet<String>) -> R<Vec<u8>> {
++    let w = Tensors::parse(b)?;
++    let mut cuts = Vec::new();
++    for name in names {
++        let Some((_, TensorMeta::Int { head, scale_off, scale_len, .. })) = w.t.get(name) else { return Err(MISSING) };
++        cuts.push((*head as usize, *scale_off as usize + *scale_len));
++    }
++    cuts.sort_unstable();
++    let (mut out, mut from) = (Vec::new(), 0);
++    for (head, end) in cuts {
++        out.extend_from_slice(&b[from..head]);
++        out.push(b[head] | KEPT);
++        out.extend_from_slice(&b[head + 1..head + 6]);
++        let fill = (end - (head + 6) + 3) % 4; // with the byte that says so, whole words went
++        out.push(fill as u8);
++        out.resize(out.len() + fill, 0);
++        from = end;
++    }
++    out.extend_from_slice(&b[from..]);
++    Ok(out)
++}
++
+ /// log(1 + e^x), stable.
+ #[inline(always)]
+ fn softplus(x: f32) -> f32 {
+@@ -1242,7 +1286,7 @@ impl Lstm {
+ /// The decoder's token embeddings (vocabulary x d): f32, or int8 rows with one scale each (as in the file).
+ enum Emb {
+     F32(Vec<f32>, usize),
+-    I8 { q: Vec<i8>, s: Vec<f32>, d: usize },
++    I8 { q: Buf<i8>, s: Buf<f32>, d: usize },
+ }
+ 
+ impl Emb {
+@@ -1597,7 +1641,10 @@ impl Model {
+         // column f * C3 + c reads PyTorch's c * FW + f
+         let perm = |p: usize| (p % C3) * FW + p / C3;
+         let out_w = match odata {
+-            Data::Int(q) if q.per_row(ok) => Weight::I8(QuantF::new(d0, ok, |j, p| q.code(j, perm(p)), |j| q.scale(j, 0))),
++            Data::Int(q) if q.per_row(ok) => {
++                crate::store::only_kept("encoder_embed.out.weight");
++                Weight::I8(QuantF::new(d0, ok, |j, p| q.code(j, perm(p)), |j| q.scale(j, 0)))
++            }
+             data => {
+                 let ow = data.f32(&od);
+                 let ow2: Vec<f32> = (0..d0 * ok).map(|i| ow[(i / ok) * ok + perm(i % ok)]).collect();
+@@ -1633,11 +1680,14 @@ impl Model {
+             return Err(SHAPE);
+         }
+         let dec_emb = match demb {
+-            Data::Int(q) if q.per_row(dec_dim) => Emb::I8 {
+-                q: (0..dd[0] * dec_dim).map(|i| q.code(i / dec_dim, i % dec_dim)).collect(),
+-                s: (0..dd[0]).map(|r| q.scale(r, 0)).collect(),
+-                d: dec_dim,
+-            },
++            Data::Int(q) if q.per_row(dec_dim) => {
++                crate::store::only_kept("decoder.embedding.weight");
++                Emb::I8 {
++                    q: crate::store::keep(dd[0] * dec_dim, || (0..dd[0] * dec_dim).map(|i| q.code(i / dec_dim, i % dec_dim)).collect()),
++                    s: crate::store::keep(dd[0], || (0..dd[0]).map(|r| q.scale(r, 0)).collect()),
++                    d: dec_dim,
++                }
++            }
+             data => Emb::F32(data.f32(&dd), dec_dim),
+         };
+         let dec_conv2_k = if w.cfg.contains_key("dec_conv2_k") { w.c("dec_conv2_k", 0, 16)? } else { 0 };
+@@ -1703,7 +1753,10 @@ impl Model {
+         }
+         // int8 rows stay int8 (multiplied in f32: `QuantF`)
+         let jw = match jdata {
+-            Data::Int(q) if q.per_row(jdim) => Ok(q),
++            Data::Int(q) if q.per_row(jdim) => {
++                crate::store::only_kept("joiner.output_linear.weight");
++                Ok(q)
++            }
+             data => Err(data.f32(&jd)),
+         };
+         let jb = w.vec("joiner.output_linear.bias", vocab)?;
+diff --git a/src/store.rs b/src/store.rs
+new file mode 100644
+index 0000000..94de29b
+--- /dev/null
++++ b/src/store.rs
+@@ -0,0 +1,211 @@
++//! Finished weights from a file. Loading reorders the weights for the kernels (and widens a few), which costs memory of
++//! its own. `bake` writes what a load makes, in the order it is made, behind what is left of the model file; loading such
++//! a file maps it and takes each buffer from there. Windows then only reads what is used, and can drop it at any time.
++
++use std::cell::RefCell;
++use std::collections::BTreeSet;
++use std::ops::Deref;
++use std::path::Path;
++
++const MAGIC: &[u8; 8] = b"TZMAP1\0\0"; // the layout is that of x86-64 (`Lay::Pair`, NR = 16)
++const HEAD: usize = 24; // magic, length of the model file, where the buffers begin
++const ALIGN: usize = 64;
++
++/// Weights of a loaded model: in memory, or in the mapped file.
++pub enum Buf<T: 'static> {
++    Own(Vec<T>),
++    Map(&'static [T]),
++}
++
++impl<T> Deref for Buf<T> {
++    type Target = [T];
++    #[inline(always)]
++    fn deref(&self) -> &[T] {
++        match self {
++            Buf::Own(v) => v,
++            Buf::Map(s) => s,
++        }
++    }
++}
++
++impl<T: Clone> Buf<T> {
++    pub fn into_vec(self) -> Vec<T> {
++        match self {
++            Buf::Own(v) => v,
++            Buf::Map(s) => s.to_vec(),
++        }
++    }
++}
++
++/// Types for which any bytes are a value.
++pub trait Plain: Copy + Default + 'static {}
++impl Plain for u8 {}
++impl Plain for i8 {}
++impl Plain for f32 {}
++
++#[derive(Default)]
++enum Store {
++    #[default]
++    Off,
++    Write { out: Vec<u8>, taken: BTreeSet<String> },
++    Read { from: &'static [u8], at: usize, bad: bool },
++}
++
++thread_local! {
++    static STORE: RefCell<Store> = RefCell::new(Store::Off);
++}
++
++/// n finished values: from the mapped file, else made now.
++#[allow(unsafe_code)]
++pub fn keep<T: Plain>(n: usize, make: impl FnOnce() -> Vec<T>) -> Buf<T> {
++    let size = n * size_of::<T>();
++    let found = STORE.with_borrow_mut(|s| {
++        let Store::Read { from, at, bad } = s else { return None };
++        let begin = at.next_multiple_of(ALIGN);
++        *at = begin.saturating_add(size);
++        let Some(b) = from.get(begin..*at) else {
++            *bad = true;
++            return Some(Buf::Own(vec![T::default(); n])); // `read` says so at the end
++        };
++        debug_assert!((b.as_ptr() as usize) % align_of::<T>() == 0);
++        // SAFETY: in bounds, aligned (the file is mapped at a page, buffers lie at multiples of 64), and any bytes are a T.
++        Some(Buf::Map(unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<T>(), n) }))
++    });
++    if let Some(b) = found {
++        return b;
++    }
++    let v = make();
++    STORE.with_borrow_mut(|s| {
++        if let Store::Write { out, .. } = s {
++            assert!(v.len() == n);
++            out.resize(out.len().next_multiple_of(ALIGN), 0);
++            // SAFETY: the bytes of n plain values.
++            out.extend_from_slice(unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), size) });
++        }
++    });
++    Buf::Own(v)
++}
++
++/// All that is made of this tensor goes through `keep`, so a baked file can do without its weights.
++pub fn only_kept(name: &str) {
++    STORE.with_borrow_mut(|s| {
++        if let Store::Write { taken, .. } = s {
++            taken.insert(name.to_string());
++        }
++    });
++}
++
++/// Puts the store back to off, also when unwinding.
++struct Off;
++impl Drop for Off {
++    fn drop(&mut self) {
++        STORE.set(Store::Off);
++    }
++}
++
++/// Writes the model `from` as a file that can be mapped.
++pub fn bake(from: &Path, to: &Path) -> Result<(), String> {
++    let b = std::fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
++    STORE.set(Store::Write { out: Vec::new(), taken: BTreeSet::new() });
++    let off = Off;
++    crate::model::Model::from_bytes(&b)?;
++    let Store::Write { out, taken } = STORE.take() else { return Err("nothing was stored".into()) };
++    drop(off);
++    let left = crate::model::without(&b, &taken)?;
++    let start = (HEAD + left.len()).next_multiple_of(4096);
++    let mut file = Vec::with_capacity(start + out.len());
++    file.extend_from_slice(MAGIC);
++    file.extend_from_slice(&(left.len() as u64).to_le_bytes());
++    file.extend_from_slice(&(start as u64).to_le_bytes());
++    file.extend_from_slice(&left);
++    file.resize(start, 0);
++    file.extend_from_slice(&out);
++    std::fs::write(to, file).map_err(|e| format!("{}: {e}", to.display()))
++}
++
++/// The model in a baked file; None if it is an ordinary one.
++#[cfg(all(windows, target_arch = "x86_64"))]
++pub fn open(path: &Path) -> Result<Option<(crate::model::Model, Mapping)>, &'static str> {
++    use std::io::Read;
++    const BROKEN: &str = "model file: truncated";
++    let mut file = std::fs::File::open(path).map_err(|_| "model file: cannot open")?;
++    let mut head = [0u8; HEAD];
++    if file.read_exact(&mut head).is_err() || &head[..8] != MAGIC {
++        return Ok(None);
++    }
++    let number = |i: usize| u64::from_le_bytes(std::array::from_fn(|k| head[i + k])) as usize;
++    let (left, start) = (number(8), number(16));
++    let map = Mapping::new(&file)?;
++    let all = map.bytes();
++    let tzf = HEAD.checked_add(left).and_then(|end| all.get(HEAD..end)).ok_or(BROKEN)?;
++    if start % 4096 != 0 {
++        return Err(BROKEN);
++    }
++    STORE.set(Store::Read { from: all.get(start..).ok_or(BROKEN)?, at: 0, bad: false });
++    let _off = Off;
++    let model = crate::model::Model::from_bytes(tzf)?;
++    match STORE.take() {
++        Store::Read { from, at, bad: false } if at == from.len() => Ok(Some((model, map))),
++        _ => Err(BROKEN),
++    }
++}
++
++#[cfg(all(windows, target_arch = "x86_64"))]
++mod map {
++    use std::ffi::c_void;
++    use std::os::windows::io::AsRawHandle;
++
++    #[allow(unsafe_code)]
++    unsafe extern "system" {
++        fn CreateFileMappingW(file: *mut c_void, security: *const c_void, protect: u32, high: u32, low: u32, name: *const u16) -> *mut c_void;
++        fn MapViewOfFile(mapping: *mut c_void, access: u32, high: u32, low: u32, size: usize) -> *mut c_void;
++        fn UnmapViewOfFile(at: *const c_void) -> i32;
++        fn CloseHandle(handle: *mut c_void) -> i32;
++    }
++
++    /// A file in the address space, for reading. Keep it longer than what was taken out of it.
++    pub struct Mapping {
++        at: *const u8,
++        size: usize,
++    }
++
++    // SAFETY: nobody writes to it.
++    #[allow(unsafe_code)]
++    unsafe impl Send for Mapping {}
++    #[allow(unsafe_code)]
++    unsafe impl Sync for Mapping {}
++
++    #[allow(unsafe_code)]
++    impl Mapping {
++        pub(super) fn new(file: &std::fs::File) -> Result<Mapping, &'static str> {
++            const NO: &str = "model file: cannot map";
++            let size = usize::try_from(file.metadata().map_err(|_| NO)?.len()).map_err(|_| NO)?;
++            // SAFETY: a valid handle; the view keeps the mapping alive.
++            unsafe {
++                let m = CreateFileMappingW(file.as_raw_handle(), std::ptr::null(), 2, 0, 0, std::ptr::null()); // PAGE_READONLY
++                if m.is_null() {
++                    return Err(NO);
++                }
++                let at = MapViewOfFile(m, 4, 0, 0, 0); // FILE_MAP_READ
++                CloseHandle(m);
++                if at.is_null() { Err(NO) } else { Ok(Mapping { at: at.cast(), size }) }
++            }
++        }
++
++        /// Only valid while the mapping lives: `Models` keeps both.
++        pub(super) fn bytes(&self) -> &'static [u8] {
++            // SAFETY: the view is as long as the file, which Windows does not let anyone shorten meanwhile.
++            unsafe { std::slice::from_raw_parts(self.at, self.size) }
++        }
++    }
++
++    impl Drop for Mapping {
++        #[allow(unsafe_code)]
++        fn drop(&mut self) {
++            // SAFETY: mapped in `new`.
++            unsafe { UnmapViewOfFile(self.at.cast()) };
++        }
++    }
++}
++#[cfg(all(windows, target_arch = "x86_64"))]
++pub use map::Mapping;

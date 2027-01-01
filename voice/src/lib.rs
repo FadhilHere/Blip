@@ -3,7 +3,7 @@
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use tinyasr::{DEFAULT_BEAM, Models, Transcription, Vad, VadState};
+use tinyasr::{DEFAULT_BEAM, Models, Transcription, VadState};
 
 const CHUNK: usize = 512;
 const PAD: usize = 4800; // 0.3 s
@@ -11,9 +11,7 @@ const MAX_SAMPLES: usize = 16_000 * 600;
 
 pub struct BvEngine {
     models: Models,
-    // tinyasr keeps the VAD inside Models private, so the live stream has its own copy of the (2 MB) weights
-    vad: Vad,
-    state: VadState,
+    state: VadState, // of the live stream
     phrases: Vec<String>,
 }
 
@@ -51,7 +49,7 @@ unsafe fn text<'a>(s: *const c_char, what: &str) -> Result<&'a str, String> {
 }
 
 fn open(asr: &str, vad: &str, phrase: &str) -> Result<BvEngine, String> {
-    let vad_bytes = std::fs::read(vad).map_err(|e| format!("{vad}: {e}"))?;
+    std::fs::File::open(vad).map_err(|e| format!("{vad}: {e}"))?;
     std::fs::File::open(asr).map_err(|e| format!("{asr}: {e}"))?;
     let models = Models::load_file(asr, vad).map_err(String::from)?;
     // fails here, not at the first segment, if the model has no English
@@ -66,7 +64,7 @@ fn open(asr: &str, vad: &str, phrase: &str) -> Result<BvEngine, String> {
             phrases.push(sentence);
         }
     }
-    Ok(BvEngine { models, vad: Vad::from_onnx(&vad_bytes)?, state: VadState::new(), phrases })
+    Ok(BvEngine { models, state: VadState::new(), phrases })
 }
 
 fn transcribe(e: &BvEngine, pcm: &[f32]) -> Result<String, String> {
@@ -121,7 +119,7 @@ pub unsafe extern "C" fn bv_vad(e: *mut BvEngine, pcm: *const f32) -> f32 {
     if pcm.is_null() {
         return 0.0;
     }
-    let p = guard(f32::NAN, || e.vad.chunk(&mut e.state, unsafe { std::slice::from_raw_parts(pcm, CHUNK) }));
+    let p = guard(f32::NAN, || e.models.vad().chunk(&mut e.state, unsafe { std::slice::from_raw_parts(pcm, CHUNK) }));
     if p.is_finite() {
         return p;
     }
@@ -161,4 +159,22 @@ pub unsafe extern "C" fn bv_transcribe(e: *mut BvEngine, pcm: *const f32, sample
             Err(_) => -1,
         }
     })
+}
+
+/// # Safety
+/// Strings are null or NUL-terminated; `err` is null or has `err_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bv_bake(from: *const c_char, to: *const c_char, err: *mut c_char, err_len: usize) -> i32 {
+    unsafe { put("", err, err_len) };
+    let r = guard(Err("internal error (panic)".to_string()), || {
+        let (from, to) = unsafe { (text(from, "from")?, text(to, "to")?) };
+        tinyasr::store::bake(from.as_ref(), to.as_ref())
+    });
+    match r {
+        Ok(()) => 1,
+        Err(e) => {
+            unsafe { put(&e, err, err_len) };
+            0
+        }
+    }
 }

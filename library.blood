@@ -27,6 +27,12 @@ extern service Shelf {
     fn shrink(path: std.ffi.CStr, start_ms: u32, end_ms: u32, max_bytes: u64, to: std.ffi.CStr) -> i32 = "bc_shrink"
     fn reframe(path: std.ffi.CStr, start_ms: u32, end_ms: u32, mut frame: Frame, to: std.ffi.CStr) -> i32 = "bc_reframe"
     fn remix(path: std.ffi.CStr, game: u32, chat: u32, mic: u32) -> i32 = "bc_remix"
+    fn project() = "bc_project_new"
+    fn project_piece(path: std.ffi.CStr, start_ms: u32, end_ms: u32, volume: u32) -> i32 = "bc_project_piece"
+    fn project_effect(start_ms: u32, end_ms: u32, speed: u32, zoom: f32, x: f32, y: f32) -> i32 = "bc_project_effect"
+    fn project_music(path: std.ffi.CStr, volume: u32, clip_volume: u32, fade: u32) -> i32 = "bc_project_music"
+    fn project_instant() -> i32 = "bc_project_instant"
+    fn project_save(width: u32, height: u32, max_bytes: u64, to: std.ffi.CStr) -> i32 = "bc_project_save"
     fn job(mut percent: u32) -> u32 = "bc_job"
     fn job_cancel() = "bc_job_cancel"
     fn copy_file(path: std.ffi.CStr) -> i32 = "bc_copy_file"
@@ -47,10 +53,17 @@ pub struct Clip {
     by_voice: bool,
     /// Started and stopped by the user, not saved from the replay.
     recording: bool,
+    /// Made with Blip out of others.
+    edited: bool,
     facts: Facts,
     /// The facts were read. This waits until the clip is on the screen.
     looked: bool,
 }
+
+/// The folder in the clips folder for everything that was made out of clips.
+pub const EDITED_FOLDER: str = "Edited"
+
+priv fn is_edited(folder: str) -> bool { std.text.lower(folder) == std.text.lower(EDITED_FOLDER) }
 
 pub fn no_facts() -> Facts {
     Facts { bytes: 0, made_ms: 0, duration_ms: 0, width: 0, height: 0, fps: 0, shape_wide: 1, shape_high: 1, codec: 9, stems: 0, game: 100, chat: 100, mic: 100 }
@@ -69,7 +82,8 @@ pub fn clip_of(path: str, voices: str) -> Clip {
     // A copy made from one has another ending, and is a clip.
     let recording = when.ends_with(" recording")
     let by_voice = !whole.is_empty() && !recording && voices.contains(whole)
-    Clip { name: path.clone(), game: game, day: day, time: time, when: when, by_voice: by_voice, recording: recording, facts: no_facts(), looked: false }
+    let edited = last_slash(path) > 0 && is_edited(path[0..last_slash(path) - 1])
+    Clip { name: path.clone(), game: game, day: day, time: time, when: when, by_voice: by_voice, recording: recording, edited: edited, facts: no_facts(), looked: false }
 }
 
 /// The names of the clips in the folder and in the folders in it. Those may have videos of other apps, which stay out.
@@ -82,7 +96,8 @@ pub fn clip_names(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.
         }
         let inside = std.sys.Fs.list("$folder/${e.name}") catch { _ => continue }
         for c in inside {
-            if c.kind != .Dir && is_clip(c.name) && !when_made(c.name).is_empty() { names.push("${e.name}/${c.name}") }
+            // What was made from a video without a time has none either.
+            if c.kind != .Dir && is_clip(c.name) && (is_edited(e.name) || !when_made(c.name).is_empty()) { names.push("${e.name}/${c.name}") }
         }
     }
     names
@@ -127,7 +142,8 @@ pub fn free_name(bytes: u64, kbps: u32) -> str {
 
 pub fn quality_name(f: Facts) -> str {
     // Encoders round 1080 up to 1088.
-    let h = if f.height == 1088 { 1080 } else if f.height == 736 { 720 } else { f.height }
+    let low = if f.height > f.width && f.width > 0 { f.width } else { f.height }
+    let h = if low == 1088 { 1080 } else if low == 736 { 720 } else { low }
     "${h}p, ${f.fps} FPS"
 }
 
@@ -151,6 +167,16 @@ pub fn key_name(key: u32, mods: u32) -> str {
         }
     }
     out.push(name)
+    out
+}
+
+/// "Clip that", as said in the game.
+pub fn quoted(phrase: str) -> str {
+    let out = "\""
+    let rest = 0u64
+    if !phrase.is_empty() && phrase.byte(0) >= 97 && phrase.byte(0) <= 122 { out.push_byte(phrase.byte(0) - 32); rest = 1 }
+    out.push(phrase[rest..phrase.len()])
+    out.push("\"")
     out
 }
 
@@ -179,10 +205,13 @@ pub fn day_name(day: str, today: std.time.Date) -> str {
     if date.year == today.year { "$week, $number $month_name" } else { "$number $month_name $year" }
 }
 
-/// A name for a new clip made from this one that does not exist yet: "… cut.mp4" or "… TikTok.mp4".
+/// A name for a new clip made from this one that does not exist yet: "Edited/… cut.mp4" or "Edited/… TikTok.mp4".
 pub fn made_name(folder: str, name: str, kind: str) -> str needs { std.sys.Fs } {
-    let base = name[0..name.len() - 4].clone()
-    let at = base.find_from(" $kind", last_slash(base)) catch { std.NotFound => base.len() }
+    let base = "$EDITED_FOLDER/${name[last_slash(name)..name.len() - 4]}"
+    // A game can have the same word in its name.
+    let when = when_made(name)
+    let named = base.len() - (if when.len() >= 19 { when.len() - 19 } else { base.len() - last_slash(base) })
+    let at = base.find_from(" $kind", named) catch { std.NotFound => base.len() }
     let n = 1u64
     loop {
         let new = if n == 1 { "${base[0..at]} $kind.mp4" } else { "${base[0..at]} $kind $n.mp4" }
@@ -229,14 +258,27 @@ test "clips are found in the folders of games too" {
     }
 }
 
-test "a clip made from another goes next to it" {
+test "clips made from others go to one folder" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("clips/The cut")?
-        assert made_name("clips", "The cut/a.mp4", "cut") == "The cut/a cut.mp4"
-        std.sys.Fs.write("clips/The cut/a cut.mp4", [])?
-        assert made_name("clips", "The cut/a cut.mp4", "cut") == "The cut/a cut 2.mp4"
-        assert made_name("clips", "a.mp4", "cut") == "a cut.mp4"
+        std.sys.Fs.make_dir_all("clips/Edited")?
+        assert made_name("clips", "The cut/a.mp4", "cut") == "Edited/a cut.mp4"
+        std.sys.Fs.write("clips/Edited/a cut.mp4", [])?
+        assert made_name("clips", "Edited/a cut.mp4", "cut") == "Edited/a cut 2.mp4"
+        assert made_name("clips", "b/a.mp4", "cut") == "Edited/a cut 2.mp4"
+        assert made_name("clips", "b.mp4", "cut") == "Edited/b cut.mp4"
+        assert made_name("clips", "Final cut 2026-12-31 20-05-09.mp4", "cut") == "Edited/Final cut 2026-12-31 20-05-09 cut.mp4"
+        assert made_name("clips", "Final cut 2026-12-31 20-05-09 (2) cut 3.mp4", "cut") == "Edited/Final cut 2026-12-31 20-05-09 (2) cut.mp4"
+        std.sys.Fs.write("clips/Edited/holiday cut.mp4", [])?
+        let clips = find_clips("clips", "")
+        assert clips.len() == 2 && clips[0].edited
     }
+}
+
+test "edited clips keep the name of their game" {
+    let c = clip_of("Edited/VALORANT 2027-01-01 20-05-09 edit.mp4", "")
+    assert c.edited && c.game == "VALORANT" && c.day == "2027-01-01" && c.time == "20:05" && !c.recording
+    assert clip_of("edited/Mix 2027-01-01 20-05-09 edit 2.mp4", "").game == "Mix"
+    assert !clip_of("VALORANT/VALORANT 2027-01-01 20-05-09 cut.mp4", "").edited && !clip_of("Edited 2027-01-01 20-05-09.mp4", "").edited
 }
 
 test "numbers for people" {
@@ -247,6 +289,7 @@ test "numbers for people" {
     // 12.6 Mbit/s is 94.5 MB a minute.
     assert free_name(212 * 1073741824, 12600) == "212 GB, about 40 hours"
     assert free_name(5 * 1073741824, 12600) == "5.0 GB, about 56 min"
+    assert quoted("clip that") == "\"Clip that\"" && quoted("") == "\"\"" && quoted("ゲーム") == "\"ゲーム\""
     assert key_name(121, 0) == "F10" && key_name(83, 5) == "Ctrl+Alt+S"
 }
 

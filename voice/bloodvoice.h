@@ -24,6 +24,10 @@ void bv_vad_reset(BvEngine *);
    Does not touch the state of bv_vad. */
 int32_t bv_transcribe(BvEngine *, const float *pcm, size_t samples, char *out, size_t out_len);
 
+/* Writes the recognizer `from` as it is laid out in memory. bv_open maps such a file instead of copying it, so it costs
+   no memory of its own, and Windows can drop what is not used. For x86-64. 0 on failure with the reason in err. */
+int32_t bv_bake(const char *from, const char *to, char *err, size_t err_len);
+
 #ifdef __cplusplus
 }
 #endif

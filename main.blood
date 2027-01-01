@@ -71,6 +71,7 @@ extern service Engine {
     fn record(path: std.ffi.CStr) -> i32 = "bc_record"
     fn reload_soon() = "bc_reload_soon"
     fn record_end() = "bc_record_end"
+    fn mark(list: std.ffi.CStr, by_voice: u32) = "bc_mark"
     fn record_state() -> u32 = "bc_record_state"
     fn recover(folder: std.ffi.CStr) = "bc_recover"
     fn stats(mut out: EngineStats) = "bc_stats"
@@ -189,7 +190,8 @@ pub fn game_folder(game: str) -> str {
         "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => true,
         _ => false,
     }
-    let device = match stem { "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" => true, _ => port }
+    // And this one is for what was made from clips.
+    let device = match stem { "edited" | "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" => true, _ => port }
     if device { "_$game" } else { game.clone() }
 }
 
@@ -214,7 +216,15 @@ priv fn remember_voice(path: str) needs { std.sys.Fs, std.sys.Env } {
     let list = "${data_folder()}/voice-clips.txt"
     let old = std.sys.Fs.read_text(list) catch { _ => "" }
     let name = path[(last_slash(path))..path.len()]
-    let _ = try std.sys.write_text(list, "$old$name\n")
+    let _ = try std.sys.write_text(list, "${newest_lines(old, 50_000)}$name\n")
+}
+
+/// The last whole lines that fit, here about a thousand clips.
+priv fn newest_lines(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let i = text.len() - most
+    while i < text.len() && text.byte(i - 1) != 10 { i += 1 }
+    text[i..text.len()].clone()
 }
 
 /// Where the name begins in a path.
@@ -435,7 +445,16 @@ priv fn record(o: Options) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.
         if event == EVENT_SAVE || asked || (testing && event == EVENT_STATS && last_save.is_none()) {
             let pause = if asked { VOICE_PAUSE_NS } else { SAVE_PAUSE_NS }
             let soon = if last_save is .Some(t) { now - t < pause } else { false }
-            if !soon {
+            let recording = Engine.record_state() == REC_ON
+            if !soon && recording {
+                provide { std.mem.Arena } {
+                    if (try std.ffi.CStr.from_str("${data_folder()}/moments.txt")) is .Ok(c) { Engine.mark(c, if asked { 1 } else { 0 }) }
+                }
+            }
+            if !soon && !set.replay {
+                last_save = .Some(now)
+                if recording { Engine.sign(SIGN_SAVED) }
+            } else if !soon {
                 last_save = .Some(now)
                 let wanted = if asked { 0 } else { Engine.wanted() }
                 let length = if wanted > 0 && wanted < set.seconds { wanted } else { set.seconds }
@@ -521,6 +540,12 @@ test "clip names sort by time and never repeat" {
     assert clip_name("Desktop", at, 1, false) == "Desktop 2026-12-31 20-05-09 (2).mp4"
 }
 
+test "a list keeps its newest lines" {
+    assert newest_lines("a\nbb\n", 10) == "a\nbb\n"
+    assert newest_lines("a\nbb\ncc\n", 7) == "bb\ncc\n" && newest_lines("a\nbb\ncc\n", 6) == "bb\ncc\n" && newest_lines("a\nbb\ncc\n", 5) == "cc\n"
+    assert newest_lines("ゲーム\nb\n", 4) == "b\n" && newest_lines("long\n", 2) == ""
+}
+
 test "game titles become file names" {
     assert name_part("VALORANT  ") == "VALORANT"
     assert name_part("Tom: \"The / Game\"?") == "Tom The Game"
@@ -531,7 +556,7 @@ test "game titles become file names" {
 
 test "games become folders" {
     assert game_folder("VALORANT") == "VALORANT" && game_folder("Desktop") == "Desktop"
-    assert game_folder("CON") == "_CON" && game_folder("nul.old") == "_nul.old" && game_folder("Com1") == "_Com1" && game_folder("LPT²") == "_LPT²"
+    assert game_folder("CON") == "_CON" && game_folder("nul.old") == "_nul.old" && game_folder("Edited") == "_Edited" && game_folder("Com1") == "_Com1" && game_folder("LPT²") == "_LPT²"
     assert game_folder("Control") == "Control" && game_folder("Com") == "Com" && game_folder("COM10") == "COM10" && game_folder("ゲーム") == "ゲーム"
     assert name_part("Game. . ") == "Game"
 }

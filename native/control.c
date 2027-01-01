@@ -81,12 +81,13 @@ static void keys_on(void) {
     BcStatus *s = &shared->status;
     s->open_taken = cfg.tray && !key_on(OPEN_KEY, cfg.open_key, cfg.open_mods);
     s->panel_taken = cfg.tray && !key_on(PANEL_KEY, cfg.panel_key, cfg.panel_mods);
-    s->key_taken = cfg.replay && !key_on(HOTKEY, cfg.key, cfg.key_mods);
+    BOOL saves = cfg.replay || bc_record_state() == BC_REC_ON; // without the replay it marks moments of a recording
+    s->key_taken = saves && !key_on(HOTKEY, cfg.key, cfg.key_mods);
     s->rec_taken = !key_on(REC_KEY, cfg.rec_key, cfg.rec_mods);
     if (s->key_taken) logf_("The save key is taken by another program.");
     if (s->rec_taken) logf_("The recording key is taken by another program.");
     // Only now, so that they can't take what was chosen for something else.
-    if (cfg.replay && !s->key_taken) key_held(HOTKEY, cfg.key, cfg.key_mods);
+    if (saves && !s->key_taken) key_held(HOTKEY, cfg.key, cfg.key_mods);
     if (!s->rec_taken) key_held(REC_KEY, cfg.rec_key, cfg.rec_mods);
 }
 
@@ -159,6 +160,7 @@ static void rec_look(void) {
 void control_rec(void) {
     game_look();
     rec_process = last_game_process && GetTickCount64() - last_game_at < 30000 ? last_game_process : 0;
+    if (!cfg.replay) keys_on();
 }
 
 static void look(void) {

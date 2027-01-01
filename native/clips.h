@@ -30,8 +30,23 @@ int32_t bc_shrink(const char *path, uint32_t from_ms, uint32_t to_ms, uint64_t m
 int32_t bc_reframe(const char *path, uint32_t from_ms, uint32_t to_ms, const BcFrame *frame, const char *to);
 // Mixes the sound of a clip again from its tracks. Everything else in the file stays as it is.
 int32_t bc_remix(const char *path, uint32_t game, uint32_t chat, uint32_t mic);
+// A new video out of several clips (see project.h). Call bc_project_new, then a piece and its effects, the next piece and so
+// on, then the music if there is any. All give 0 if it does not fit or is wrong. Nothing is read from the files before
+// bc_project_instant or bc_project_save. One thread at a time.
+void bc_project_new(void);
+int32_t bc_project_piece(const char *path, uint32_t from_ms, uint32_t to_ms, uint32_t volume);
+int32_t bc_project_effect(uint32_t from_ms, uint32_t to_ms, uint32_t speed, float zoom, float x, float y); // of the last piece
+int32_t bc_project_music(const char *path, uint32_t volume, uint32_t clip_volume, uint32_t fade);
+// 1 if the clips only have to be joined, without encoding: the same format, no effects, no music, no changed volume, and every
+// piece but the first starts at a keyframe. Fast (reads only the boxes). Only for the shape 0, 0 without a limit.
+int32_t bc_project_instant(void);
+// Makes it, as a job like the ones above. 0, 0 is the shape of the first clip. max_bytes 0 has no limit.
+int32_t bc_project_save(uint32_t width, uint32_t height, uint64_t max_bytes, const char *to);
 // Where a source reader has the sound of a stem (0 the game, 1 the voice chat, 2 the microphone), or the mix for -1.
 unsigned long bc_sound_stream(void *source_reader, int stem);
+// 0 if the table of a sound track is damaged or the file can't be read: the AAC decoder of Windows can hang on such a track
+// forever, so ask before playing it. 1 for a clip without sound. Reads only the boxes.
+int32_t bc_sound_good(const char *path);
 uint32_t bc_job(uint32_t *percent);       // state of the last of these; DONE and FAILED are told once
 void bc_job_cancel(void);
 int32_t bc_copy_file(const char *path);   // puts the file on the clipboard, as Explorer does

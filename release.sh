@@ -32,7 +32,7 @@ R
         -Wl,/SUBSYSTEM:WINDOWS,/MANIFEST:NO -lcomctl32 -lshell32 -lole32 -luser32 -ladvapi32 -luuid -lcabinet
 }
 clang -O2 -municode -D_CRT_SECURE_NO_WARNINGS tools/pack.c -o build/lib/pack.exe -lcabinet
-build/lib/pack.exe voice/en.tzf build/lib/en.packed
+build/lib/pack.exe build/voice/en.tzf build/lib/en.packed
 build/lib/pack.exe voice/silero_vad.onnx build/lib/vad.packed
 make uninstall "Blip Uninstaller" "" lib/uninstall.exe
 make setup "Blip Setup" '101 RCDATA "build/lib/Blip.exe"

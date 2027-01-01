@@ -82,6 +82,26 @@ void bu_video_state(BuVideo *out);
 void bu_video_draw(float x, float y, float w, float h, float radius); // fitted in the box with its shape kept, black around
 void bu_video_frame(float x, float y, float w, float h, float radius, const BcFrame *frame); // as bc_reframe would make it
 
+// Plays a video that is still being made (see project.h) in the place of the one of bu_video_open. Describe it with bu_show_new,
+// the pieces each followed by its effects, and the music; bu_show_done starts using it. Do this again after every change, also
+// many times a second while something is dragged: what is open and did not change stays open. All times of bu_video_seek and
+// bu_video_state are then those of the new video. bu_video_play, _volume and _close work as always. A clip that is missing or
+// can't be read is black and silent, never "failed". bu_forget of one of its files ends all of it, until the next bu_show_done.
+void bu_show_new(void);
+void bu_show_piece(const uint8_t *path, size_t length, uint32_t from_ms, uint32_t to_ms, uint32_t volume);
+void bu_show_effect(uint32_t from_ms, uint32_t to_ms, uint32_t speed, float zoom, float x, float y); // of the last piece
+void bu_show_music(const uint8_t *path, size_t length, uint32_t volume, uint32_t clip_volume, uint32_t fade);
+void bu_show_done(uint32_t at_ms);       // and goes to this time if it is not playing
+// Fitted in the box with black around. `shape` is width by height of the new video, 0 that of the first clip. `plain` leaves out
+// the zoom, for aiming it.
+void bu_show_draw(float x, float y, float w, float h, float radius, float shape, uint32_t plain);
+// Draws how loud a sound file is over its first `ms` as thin bars, loaded in the background. 0 while that is not there yet.
+int32_t bu_wave(const uint8_t *path, size_t length, uint32_t ms, float x, float y, float w, float h, uint32_t color);
+// Lets the user choose a sound file. The dialog is open for a while; then the path comes from bu_chosen (its length, 0 if none
+// yet or cancelled, each only once).
+void bu_choose_sound(void);
+size_t bu_chosen(uint8_t *out, size_t room);
+
 #ifdef __cplusplus
 }
 #endif

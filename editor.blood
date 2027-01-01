@@ -1,0 +1,1149 @@
+/// The editor: several clips become one video, with slow motion, zoom and music.
+/// The times here follow the rules of `native/project.h`, in whole milliseconds: what is drawn is what the preview plays and
+/// what the new file gets.
+namespace blip
+
+/// Of a clip that is in the video. All times are those of the clip.
+@derive(Copy)
+pub struct Effect {
+    from: u32,
+    to: u32,
+    /// Percent: 100, 50 or 25.
+    speed: u32,
+    /// 1 is off.
+    zoom: f32,
+    /// The middle of what is shown, from 0 to 1 of the new picture.
+    x: f32,
+    y: f32,
+}
+
+pub struct Piece {
+    path: str,
+    game: str,
+    from: u32,
+    to: u32,
+    /// Of the whole clip.
+    long: u32,
+    /// Percent.
+    volume: u32,
+    /// Width by height, as shown.
+    shape: f32,
+    /// In order, and never over each other. One that was cut off waits for the end to be dragged back.
+    effects: Vec<Effect>,
+}
+
+/// A stretch of the new video with one speed.
+@derive(Copy)
+pub struct Stretch {
+    piece: u64,
+    /// Of the piece, or -1.
+    effect: i64,
+    /// In the new video.
+    at: u64,
+    long: u64,
+    /// In the clip.
+    from: u32,
+    to: u32,
+    speed: u32,
+}
+
+/// Where a piece is in the new video, and on the screen.
+@derive(Copy)
+pub struct Span { start: u64, long: u64, x: f32, w: f32 }
+
+const MOST_PIECES: u64 = 100
+const MOST_EFFECTS: u64 = 400
+/// Shorter is nothing.
+const LEAST: u32 = 500
+const LEAST_EFFECT: u32 = 200
+
+/// All stretches of the new video, one after the other.
+pub fn stretches(pieces: Vec<Piece>) -> Vec<Stretch> {
+    let all: Vec<Stretch> = []
+    let at = 0u64
+    let i = 0u64
+    while i < pieces.len() {
+        let p = pieces[i]
+        let here = p.from
+        let k = 0u64
+        while here < p.to {
+            while k < p.effects.len() && p.effects[k].to <= here { k += 1 }
+            let s = Stretch { piece: i, effect: -1, at: at, long: 0, from: here, to: p.to, speed: 100 }
+            if k < p.effects.len() {
+                let e = p.effects[k]
+                if e.from > here { s.to = std.num.min(e.from, p.to) } else {
+                    s.effect = k.to_i64()
+                    s.to = std.num.min(e.to, p.to)
+                    s.speed = e.speed
+                }
+            }
+            s.long = (s.to - s.from).to_u64() * 100 / s.speed.to_u64()
+            at += s.long
+            here = s.to
+            all.push(s)
+        }
+        i += 1
+    }
+    all
+}
+
+pub fn length_of(parts: Vec<Stretch>) -> u64 { if parts.is_empty() { 0 } else { parts[parts.len() - 1].at + parts[parts.len() - 1].long } }
+
+/// The stretch at a time of the new video. Past the end it is the last one.
+pub fn stretch_at(parts: Vec<Stretch>, time: u64) -> u64 {
+    let i = 0u64
+    while i + 1 < parts.len() && time >= parts[i].at + parts[i].long { i += 1 }
+    i
+}
+
+/// The time of the clip at a time of the new video.
+pub fn Stretch.source(s: Stretch, time: u64) -> u32 {
+    let into = if time > s.at { std.num.min(time - s.at, s.long) } else { 0 }
+    s.from + (into * s.speed.to_u64() / 100).to_u32()
+}
+
+/// Shares the width by length. No piece gets too narrow to take it with the mouse.
+pub fn spans(parts: Vec<Stretch>, count: u64, w: f32) -> Vec<Span> {
+    let all: Vec<Span> = std.Vec.filled(count, Span { start: 0, long: 0, x: 0.0, w: -1.0 })
+    for s in parts {
+        if all[s.piece].long == 0 { all[s.piece].start = s.at }
+        all[s.piece].long += s.long
+    }
+    let least = std.f32.min(28.0, w / std.num.max(1u64, count).to_f32())
+    loop {
+        let room = w
+        let rest = 0u64
+        for s in all { if s.w < 0.0 { rest += s.long } else { room = room - s.w } }
+        let again = false
+        for s in mut all {
+            if s.w < 0.0 && s.long.to_f32() / rest.to_f32() * room < least { s.w = least; again = true }
+        }
+        if again { continue }
+        for s in mut all { if s.w < 0.0 { s.w = s.long.to_f32() / rest.to_f32() * room } }
+        break
+    }
+    let x = 0.0f32
+    for s in mut all { s.x = x; x = x + s.w }
+    all
+}
+
+pub fn x_of(all: Vec<Span>, time: u64) -> f32 {
+    let last = 0.0f32
+    for s in all {
+        if time < s.start + s.long { return s.x + s.w * (time - s.start).to_f32() / s.long.to_f32() }
+        last = s.x + s.w
+    }
+    last
+}
+
+/// The piece there.
+pub fn span_at(all: Vec<Span>, x: f32) -> u64 {
+    let i = 0u64
+    while i + 1 < all.len() && x >= all[i].x + all[i].w { i += 1 }
+    i
+}
+
+pub fn time_at(all: Vec<Span>, x: f32) -> u64 {
+    if all.is_empty() { return 0 }
+    let s = all[span_at(all, x)]
+    s.start + std.num.min((std.f32.clamp((x - s.x) / s.w, 0.0, 1.0) * s.long.to_f32()).to_u64(), s.long)
+}
+
+/// What an effect has from the one before to the one after it.
+priv fn Piece.room(p: Piece, k: u64) -> (u32, u32) {
+    let low = if k > 0 { std.num.max(p.from, p.effects[k - 1].to) } else { p.from }
+    let high = if k + 1 < p.effects.len() { std.num.min(p.to, p.effects[k + 1].from) } else { p.to }
+    (low, high)
+}
+
+/// Two seconds of slow motion and zoom from `at` on, or what is there already. -1 without room for it.
+pub fn Piece.add(mut p: Piece, at: u32) -> i64 {
+    let low = p.from
+    let high = p.to
+    let k = 0u64
+    let n = 0u64
+    while n < p.effects.len() {
+        let e = p.effects[n]
+        if at >= e.from && at < e.to { return n.to_i64() }
+        if e.to <= at { low = std.num.max(low, e.to); k = n + 1 } else { high = std.num.min(high, e.from) }
+        n += 1
+    }
+    if high < low + LEAST_EFFECT { return -1 }
+    let from = std.num.max(low, std.num.min(at, if high > 1000 { high - 1000 } else { 0 }))
+    let e = Effect { from: from, to: std.num.min(from + 2000, high), speed: 50, zoom: 2.0, x: 0.5, y: 0.5 }
+    p.effects.insert(k, e) catch { std.NotFound => return -1 }
+    k.to_i64()
+}
+
+/// As long as asked, or as there is room.
+pub fn Piece.stretch(mut p: Piece, k: u64, ms: u32) {
+    let (low, high) = p.room(k)
+    if high <= low { return }
+    let from = std.num.clamp(p.effects[k].from, low, high)
+    let to = std.num.min(high, from + ms)
+    if to - from < ms { from = if to > low + ms { to - ms } else { low } }
+    p.effects[k].from = from
+    p.effects[k].to = to
+}
+
+/// Moves it along the clip.
+pub fn Piece.slide(mut p: Piece, k: u64, from: i64) {
+    let (low, high) = p.room(k)
+    let long = p.effects[k].to - p.effects[k].from
+    if high < low + long { return }
+    let new = std.num.clamp(from, low.to_i64(), (high - long).to_i64()).to_u32()
+    p.effects[k].from = new
+    p.effects[k].to = new + long
+}
+
+/// Something worth seeing in a recording, marked while playing.
+@derive(Copy)
+pub struct Moment { ms: u32, voice: bool, on: bool }
+
+/// The marks of one recording, from a file with the name, the time and how it was made on each line. Bad lines are left out.
+pub fn read_moments(text: str, name: str, long: u32) -> Vec<Moment> {
+    let all: Vec<Moment> = []
+    for line in text.lines() {
+        if !line.starts_with(name) { continue }
+        let parts = line.split("\t")
+        if parts.len() != 3 || parts[0] != name { continue }
+        let ms = std.num.parse_u64(parts[1]) ?? { continue }
+        let voice = match parts[2] { "voice" => true, "key" => false, _ => continue }
+        if ms > long.to_u64() { continue }
+        all.push(Moment { ms: ms.to_u32(), voice: voice, on: true })
+    }
+    all.sort_by { a, b => a.ms.cmp(b.ms) }
+    all.dedup_by { a, b => a.ms == b.ms }
+    all
+}
+
+/// The parts of a recording around its chosen moments. What overlaps becomes one.
+pub fn around(moments: Vec<Moment>, long: u32) -> Vec<(u32, u32)> {
+    let all: Vec<(u32, u32)> = []
+    for m in moments {
+        if !m.on { continue }
+        let from = if m.ms > 15000 { m.ms - 15000 } else { 0 }
+        let to = std.num.min(m.ms + 5000, long)
+        let n = all.len()
+        if n > 0 && from <= all[n - 1].1 { all[n - 1].1 = std.num.max(to, all[n - 1].1) } else if to > from { all.push((from, to)) }
+    }
+    all
+}
+
+// ---- What is being edited ----------------------------------------------------------------------------------
+
+@derive(Copy, std.Eq)
+priv enum Sel { None, Piece { at: u64 }, Effect { piece: u64, at: u64 }, Music }
+
+/// What the mouse holds in the lanes or on the video.
+@derive(Copy, std.Eq)
+priv enum Hold { None, Seek, Start, End, Move, Effect, Aim }
+
+priv struct Draft {
+    /// The clips it was made from, to find it again.
+    key: str,
+    pieces: Vec<Piece>,
+    /// Or empty.
+    music: str,
+    music_volume: u32,
+    clip_volume: u32,
+    fade: bool,
+    /// 0 wide, 1 TikTok, 2 square.
+    shape: u64,
+    discord: bool,
+    changed: bool,
+}
+
+priv struct Editor {
+    on: bool,
+    draft: Draft,
+    /// Others that were changed. They come back when the same clips are edited again.
+    kept: Vec<Draft>,
+    parts: Vec<Stretch>,
+    total: u64,
+    /// The time of the new video that is shown.
+    at: u64,
+    playing: bool,
+    /// The player does not know of the last change, or the last time, yet.
+    fresh: bool,
+    jumped: bool,
+    sel: Sel,
+    hold: Hold,
+    /// The mouse went far enough to mean it.
+    moved: bool,
+    /// How things were when the mouse went down: the ends, how much of the clip a pixel was, and where in the piece it was.
+    hold_from: u32,
+    hold_to: u32,
+    hold_scale: f32,
+    hold_in: u64,
+    hold_aim: (f32, f32),
+    sheet: bool,
+    instant: bool,
+    cancelled: bool,
+    /// The key of what is being saved.
+    saving: str,
+    /// The clip it was opened from, or empty.
+    back: str,
+    pane: Scroll,
+    /// When it was last seen that all files are there.
+    checked: u64,
+    chosen: Vec<u8>,
+}
+
+priv fn new_draft(key: str, move pieces: Vec<Piece>) -> Draft {
+    Draft { key: key.clone(), pieces: pieces, music: "", music_volume: 60, clip_volume: 80, fade: true, shape: 0, discord: false, changed: false }
+}
+
+fn new_editor() -> Editor {
+    Editor {
+        on: false, draft: new_draft("", []), kept: [], parts: [], total: 0, at: 0, playing: false, fresh: false, jumped: false, sel: .None, hold: .None, moved: false,
+        hold_from: 0, hold_to: 0, hold_scale: 0.0, hold_in: 0, hold_aim: (0.0, 0.0), sheet: false, instant: false, cancelled: false, saving: "", back: "", pane: new_scroll(), checked: 0,
+        chosen: std.Vec.filled(2048, 0u8),
+    }
+}
+
+/// Goes to a time of the new video.
+priv fn Editor.go(mut e: Editor, time: u64) {
+    e.at = std.num.min(time, if e.total > 0 { e.total - 1 } else { 0 })
+    e.jumped = true
+}
+
+/// After every change of the pieces, effects or music.
+priv fn Editor.changed(mut e: Editor) {
+    e.parts = stretches(e.draft.pieces)
+    e.total = length_of(e.parts)
+    if e.total > 0 && e.at >= e.total { e.go(e.total - 1) }
+    e.draft.changed = true
+    e.fresh = true
+}
+
+/// To the middle of an effect, where it shows.
+priv fn Editor.go_to_effect(mut e: Editor, piece: u64, at: u64) {
+    let time = e.at
+    for s in e.parts { if s.piece == piece && s.effect == at.to_i64() { time = s.at + s.long / 2 } }
+    e.go(time)
+}
+
+priv fn Editor.stop(mut e: Editor) needs { Ui } {
+    if e.playing { Ui.video_play(0) }
+    e.playing = false
+}
+
+/// The effect that is chosen and can be aimed now.
+priv fn Editor.aiming(e: Editor) -> bool {
+    if e.playing || e.parts.is_empty() { return false }
+    let s = e.parts[stretch_at(e.parts, e.at)]
+    match e.sel {
+        .Effect { piece, at } => s.piece == piece && s.effect == at.to_i64() && e.draft.pieces[piece].effects[at].zoom > 1.0,
+        _ => false,
+    }
+}
+
+priv fn Editor.remove_piece(mut e: Editor, i: u64) {
+    let _ = try e.draft.pieces.remove(i)
+    e.sel = .None
+    e.changed()
+}
+
+/// An effect where the video is now. Says what is wrong, or nothing.
+priv fn Editor.add_effect(mut e: Editor) -> str {
+    if e.parts.is_empty() { return "" }
+    let s = e.parts[stretch_at(e.parts, e.at)]
+    if s.effect < 0 {
+        let n = 0u64
+        for p in e.draft.pieces { n += p.effects.len() }
+        if n >= MOST_EFFECTS { return "That's the most effects." }
+    }
+    let k = e.draft.pieces[s.piece].add(s.source(e.at))
+    if k < 0 { return "No room for an effect here." }
+    e.sel = .Effect { piece: s.piece, at: k.to_u64() }
+    if s.effect < 0 { e.changed() }
+    e.go_to_effect(s.piece, k.to_u64())
+    ""
+}
+
+/// Puts a piece somewhere else, and stays at the same moment of it.
+priv fn Editor.move_piece(mut e: Editor, from: u64, to: u64, inside: u64) {
+    if (try e.draft.pieces.remove(from)) is .Ok(p) {
+        let _ = try e.draft.pieces.insert(to, p)
+    }
+    e.sel = .Piece { at: to }
+    e.changed()
+    for s in e.parts { if s.piece == to { e.go(s.at + inside); break } }
+}
+
+priv fn Draft.game(d: Draft) -> str {
+    for p in d.pieces { if p.game != d.pieces[0].game { return "Mix" } }
+    d.pieces[0].game.clone()
+}
+
+/// Width by height of the new video.
+priv fn Draft.ratio(d: Draft) -> f32 {
+    match d.shape { 1 => 9.0 / 16.0, 2 => 1.0, _ => if d.pieces.is_empty() || d.pieces[0].shape <= 0.0 { 16.0 / 9.0 } else { d.pieces[0].shape } }
+}
+
+// ---- Opening and saving ------------------------------------------------------------------------------------
+
+/// A part of a clip for the editor, or nothing if the clip can't be read.
+priv fn App.piece(mut a: App, name: str, from: u32, to: u32) -> Option<Piece> needs { Shelf } {
+    let .Some(i) = a.find(name) else { return .None }
+    a.know(i)
+    let f = a.clips[i].facts
+    let end = if to == 0 { f.duration_ms } else { std.num.min(to, f.duration_ms) }
+    if end <= from { return .None }
+    .Some(Piece { path: a.path(name), game: a.clips[i].game.clone(), from: from, to: end, long: f.duration_ms, volume: 100, shape: shape_of(f), effects: [] })
+}
+
+/// Opens the editor with these parts of clips: a name, and from where to where. Both 0 is all of it.
+fn App.edit(mut a: App, clips: Vec<(str, u32, u32)>, back: str) needs { Ui, Shelf, std.sys.Clock } {
+    let open = a.open.clone()
+    if !open.is_empty() { a.leave() }
+    a.wait_for(open)
+    let key = ""
+    for c in clips { key.push("${a.path(c.0)}|${c.1}|${c.2}\n") }
+    let pieces: Vec<Piece> = []
+    let lost = false
+    for c in clips {
+        if pieces.len() == MOST_PIECES { break }
+        a.wait_for(c.0)
+        match a.piece(c.0, c.1, c.2) { .Some(p) => pieces.push(p), .None => lost = true }
+    }
+    let draft = new_draft(key, move pieces)
+    let i = 0u64
+    while i < a.ed.kept.len() {
+        if a.ed.kept[i].key == key { if (try a.ed.kept.remove(i)) is .Ok(d) { draft = d }; break }
+        i += 1
+    }
+    if draft.pieces.is_empty() { a.say("Can't read this clip."); a.p.again = true; return }
+    let changed = draft.changed
+    a.ed.draft = move draft
+    a.ed.on = true
+    a.ed.back = back.clone()
+    a.ed.sel = .None
+    a.ed.hold = .None
+    a.ed.playing = false
+    a.ed.sheet = false
+    a.ed.at = 0
+    a.ed.pane = new_scroll()
+    a.ed.checked = std.u64.MAX
+    // A file chosen for another video
+    let _ = Ui.chosen(mut a.ed.chosen)
+    a.ed.changed()
+    a.ed.draft.changed = changed
+    a.ed.go(0)
+    Ui.video_volume(a.volume)
+    a.page = .Clips
+    a.p.focus = 0
+    a.p.typing = 0
+    a.p.again = true
+    if lost { a.say("Left out a clip that can't be read.") } else if clips.len() > MOST_PIECES { a.say("Took the first $MOST_PIECES clips.") }
+}
+
+/// Closes the editor. What was changed is kept until the app closes.
+fn App.end_edit(mut a: App) needs { Ui } {
+    if !a.ed.on { return }
+    Ui.video_close()
+    a.ed.on = false
+    a.ed.parts = []
+    let draft = std.mem.replace(mut a.ed.draft, new_draft("", []))
+    if draft.changed { a.ed.kept.push(move draft) }
+    a.p.focus = 0
+    a.p.again = true
+}
+
+priv fn App.go_back(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    let back = a.ed.back.clone()
+    a.end_edit()
+    if a.find(back).is_some() { a.show(back) }
+}
+
+/// Clips can go away while they are edited.
+priv fn App.check_files(mut a: App) needs { Ui, std.sys.Fs } {
+    if a.ed.checked == a.looked_at { return }
+    a.ed.checked = a.looked_at
+    let gone = false
+    let i = 0u64
+    while i < a.ed.draft.pieces.len() {
+        let there = std.sys.Fs.exists(a.ed.draft.pieces[i].path) catch { _ => false }
+        if there { i += 1 } else { a.ed.remove_piece(i); gone = true }
+    }
+    if gone { a.say("A clip is gone.") }
+    if !a.ed.draft.music.is_empty() {
+        let there = std.sys.Fs.exists(a.ed.draft.music) catch { _ => false }
+        if !there {
+            a.ed.draft.music = ""
+            if a.ed.sel == .Music { a.ed.sel = .None }
+            a.ed.changed()
+            a.say("The music is gone.")
+        }
+    }
+}
+
+/// Describes the video to the player.
+priv fn App.tell_player(a: App) needs { Ui } {
+    let d = a.ed.draft
+    Ui.show_new()
+    let last = -1i64
+    for s in a.ed.parts {
+        let p = d.pieces[s.piece]
+        if s.piece.to_i64() != last { Ui.show_piece(p.path, p.from, p.to, p.volume); last = s.piece.to_i64() }
+        if s.effect >= 0 {
+            let e = p.effects[s.effect.to_u64()]
+            Ui.show_effect(s.from, s.to, e.speed, e.zoom, e.x, e.y)
+        }
+    }
+    if !d.music.is_empty() { Ui.show_music(d.music, d.music_volume, d.clip_volume, if d.fade { 1 } else { 0 }) }
+    Ui.show_done(a.ed.at.to_u32())
+}
+
+/// Describes the video to what makes the file. False if it does not take it.
+priv fn App.tell_maker(a: App) -> bool needs { Shelf } {
+    let d = a.ed.draft
+    Shelf.project()
+    let last = -1i64
+    for s in a.ed.parts {
+        let p = d.pieces[s.piece]
+        if s.piece.to_i64() != last {
+            last = s.piece.to_i64()
+            let took = provide { std.mem.Arena } {
+                match try std.ffi.CStr.from_str(p.path) { .Ok(c) => Shelf.project_piece(c, p.from, p.to, p.volume) != 0, .Err(_) => false }
+            }
+            if !took { return false }
+        }
+        if s.effect >= 0 {
+            let e = p.effects[s.effect.to_u64()]
+            // One that does nothing would keep this from being instant.
+            if (e.speed != 100 || e.zoom > 1.0) && Shelf.project_effect(s.from, s.to, e.speed, e.zoom, e.x, e.y) == 0 { return false }
+        }
+    }
+    if d.music.is_empty() { return true }
+    provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(d.music) { .Ok(c) => Shelf.project_music(c, d.music_volume, d.clip_volume, if d.fade { 1 } else { 0 }) != 0, .Err(_) => false }
+    }
+}
+
+/// Whether the clips only have to be joined. Reads the files, so only when something about it changed.
+priv fn App.ask_instant(mut a: App) needs { Shelf } {
+    a.ed.instant = a.ed.draft.shape == 0 && !a.ed.draft.discord && a.tell_maker() && Shelf.project_instant() != 0
+}
+
+priv fn App.save_video(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    if a.job != .None { a.say("Still working on the last one."); return }
+    a.ed.stop()
+    let now = std.time.local(std.sys.Clock.wall()) catch { _ => { a.say("Couldn't save the video."); return } }
+    let name = made_name(a.folder, clip_name(a.ed.draft.game(), now, 0, false), "edit")
+    a.make_edited_folder()
+    let (w, h) = match a.ed.draft.shape { 1 => (1080u32, 1920u32), 2 => (1080u32, 1080u32), _ => (0u32, 0u32) }
+    // As `share` counts it.
+    let most = if a.ed.draft.discord { a.set.discord.to_u64() * 1_000_000 } else { 0 }
+    let to = a.path(name)
+    let began = a.tell_maker() && provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(to) { .Ok(c) => Shelf.project_save(w, h, most, c) != 0, .Err(_) => false }
+    }
+    a.ed.cancelled = false
+    if began {
+        a.job = .Video { name: name }
+        a.percent = 0
+        a.ed.saving = a.ed.draft.key.clone()
+    } else { a.say("Couldn't save the video.") }
+    a.p.again = true
+}
+
+/// The new video is there, or not.
+fn App.video_done(mut a: App, name: str, good: bool) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    let here = a.ed.on && a.ed.saving == a.ed.draft.key
+    if here { a.ed.sheet = false }
+    if !good { a.say(if a.ed.cancelled { "Cancelled." } else { "Couldn't save the video." }); return }
+    a.look()
+    // Not when the user does something else meanwhile.
+    if here {
+        a.end_edit()
+        a.show_made(name)
+    }
+    a.say("Saved as a new clip.")
+}
+
+// ---- The screen --------------------------------------------------------------------------------------------
+
+const PANEL: f32 = 240.0
+/// The controls and the lanes.
+const LANES: f32 = 180.0
+
+fn App.editor_draw(mut a: App, b: Box4) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    a.check_files()
+    if a.ed.draft.pieces.is_empty() { a.end_edit(); return }
+    let size = Ui.chosen(mut a.ed.chosen)
+    if size > 0 && size <= a.ed.chosen.len() {
+        a.ed.draft.music = std.text.from_utf8_lossy(a.ed.chosen[0..size])
+        a.ed.sel = .Music
+        a.ed.changed()
+    }
+    let making = a.ed.saving == a.ed.draft.key && (match a.job { .Video { .. } => true, _ => false })
+    a.p.covered = a.ed.sheet || making
+
+    let v = no_video()
+    Ui.video_state(mut v)
+    let playing = v.playing != 0 && v.ended == 0
+    if v.ended != 0 && a.ed.playing { a.ed.stop(); a.ed.go(0) } else {
+        // Also right after it was stopped.
+        if (playing || a.ed.playing) && !a.ed.jumped { a.ed.at = std.num.min(v.position_ms.to_u64(), a.ed.total - 1) }
+        a.ed.playing = playing
+    }
+
+    Ui.rect(b.x, b.y, b.w, 48.0, 0.0, BAR)
+    if a.p.button(box4(b.x + 8.0, b.y + 7.0, 104.0, 34.0), I_BACK, "Back", true) { a.go_back(); return }
+    let n = a.ed.draft.pieces.len()
+    put(b.x + 124.0, b.y + 7.0, b.w - 250.0, 17.0, "New video", 13.0, 600, TEXT)
+    put(b.x + 124.0, b.y + 25.0, b.w - 250.0, 17.0, "${if n == 1 { "1 clip" } else { "$n clips" }}, ${clock(a.ed.total.to_u32())}", 12.0, 400, TEXT_2)
+    if a.p.red_button(box4(b.x + b.w - 120.0, b.y + 8.0, 108.0, 32.0), "Save video", true) {
+        a.ed.stop()
+        a.ed.sheet = true
+        a.ask_instant()
+    }
+    Ui.line(b.x, b.y + 48.5, b.x + b.w, b.y + 48.5, 1.0, LINE)
+
+    let high = b.h - 49.0 - LANES
+    a.panel(box4(b.x + b.w - PANEL, b.y + 49.0, PANEL, high))
+    a.lanes(box4(b.x, b.y + b.h - LANES, b.w, LANES))
+    // After what can change it
+    a.stage(box4(b.x, b.y + 49.0, b.w - PANEL, high), v)
+    a.editor_keys()
+
+    a.p.covered = false
+    if making || a.ed.sheet { a.save_sheet(b, making) }
+    if a.ed.fresh { a.tell_player(); a.p.again = true } else if a.ed.jumped { Ui.video_seek(a.ed.at.to_u32()); a.p.again = true }
+    a.ed.fresh = false
+    a.ed.jumped = false
+    if a.p.now.down == 0 { a.ed.hold = .None }
+}
+
+priv fn App.play_video(mut a: App) needs { Ui } {
+    if a.ed.playing { Ui.video_play(0) } else { Ui.video_play(1) }
+    a.p.again = true
+}
+
+priv fn App.editor_keys(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    if a.p.took(KEY_SPACE) { a.play_video() }
+    if a.p.took(KEY_LEFT) { a.ed.go(if a.ed.at > 5000 { a.ed.at - 5000 } else { 0 }) }
+    if a.p.took(KEY_RIGHT) { a.ed.go(a.ed.at + 5000) }
+    if a.p.took(KEY_DELETE) { a.remove_chosen() }
+    if a.ed.sel != .None && a.p.took(KEY_ESC) { a.ed.sel = .None; a.p.again = true }
+    if a.p.took(KEY_ESC) || a.p.took(KEY_BACK) { a.go_back() }
+}
+
+priv fn App.remove_chosen(mut a: App) {
+    match a.ed.sel {
+        .Piece { at } => { if a.ed.draft.pieces.len() < 2 { return }; a.ed.remove_piece(at) }
+        .Effect { piece, at } => { let _ = try a.ed.draft.pieces[piece].effects.remove(at); a.ed.sel = .None; a.ed.changed() }
+        .Music => { a.ed.draft.music = ""; a.ed.sel = .None; a.ed.changed() }
+        .None => {}
+    }
+    a.p.again = true
+}
+
+/// The video as it will be, with the frame to aim the zoom.
+priv fn App.stage(mut a: App, b: Box4, v: Video) needs { Ui } {
+    Ui.rect(b.x, b.y, b.w, b.h, 0.0, 0xFF0C0B0B)
+    let ratio = a.ed.draft.ratio()
+    let h = std.f32.min(b.h, b.w / ratio)
+    let pic = box4(b.x + (b.w - h * ratio) / 2.0, b.y + (b.h - h) / 2.0, h * ratio, h)
+    let aiming = a.ed.aiming()
+    Ui.show_draw(b.x, b.y, b.w, b.h, 0.0, if a.ed.draft.shape == 0 { 0.0 } else { ratio }, if aiming { 1 } else { 0 })
+    if v.failed != 0 { put_center(b.x, b.y, b.w, b.h, "Can't play this video.", 14.0, 400, TEXT_2) }
+    if aiming { a.aim(pic) }
+    let s = a.ed.parts[stretch_at(a.ed.parts, a.ed.at)]
+    if s.speed != 100 {
+        Ui.rect(pic.x + 10.0, pic.y + 10.0, 44.0, 20.0, 3.0, 0xB3000000)
+        put_center(pic.x + 10.0, pic.y + 10.0, 44.0, 20.0, speed_name(s.speed), 12.0, 600, WHITE)
+    }
+    // A click in the frame is not meant to play.
+    if a.ed.hold != .Aim && a.p.tapped(b) { a.play_video() }
+}
+
+priv fn speed_name(speed: u32) -> str { match speed { 50 => "0.5x", 25 => "0.25x", _ => "" } }
+
+/// The part of the picture the zoom shows.
+priv fn App.aim(mut a: App, pic: Box4) needs { Ui } {
+    let .Effect { piece, at } = a.ed.sel else { return }
+    let e = a.ed.draft.pieces[piece].effects[at]
+    let side = 1.0 / e.zoom
+    // The middle can't get closer to the edge than this.
+    let x = std.f32.clamp(e.x, side / 2.0, 1.0 - side / 2.0)
+    let y = std.f32.clamp(e.y, side / 2.0, 1.0 - side / 2.0)
+    let r = box4(pic.x + (x - side / 2.0) * pic.w, pic.y + (y - side / 2.0) * pic.h, side * pic.w, side * pic.h)
+    if a.p.now.pressed != 0 && a.p.held(r) { a.ed.hold = .Aim; a.ed.hold_aim = (x, y) }
+    let nx = x
+    let ny = y
+    if a.ed.hold == .Aim && a.p.now.down != 0 {
+        nx = a.ed.hold_aim.0 + (a.p.now.x - a.p.down_x) / pic.w
+        ny = a.ed.hold_aim.1 + (a.p.now.y - a.p.down_y) / pic.h
+    }
+    // With the keyboard too
+    if !a.p.covered {
+        a.p.counted += 1
+        if a.p.focus == a.p.counted {
+            if a.p.took(KEY_LEFT) { nx = nx - 0.02 }
+            if a.p.took(KEY_RIGHT) { nx = nx + 0.02 }
+            if a.p.took(KEY_UP) { ny = ny - 0.02 }
+            if a.p.took(KEY_DOWN) { ny = ny + 0.02 }
+            Ui.border(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, 4.0, 2.0, RED)
+        }
+    }
+    nx = std.f32.clamp(nx, side / 2.0, 1.0 - side / 2.0)
+    ny = std.f32.clamp(ny, side / 2.0, 1.0 - side / 2.0)
+    if nx != x || ny != y {
+        a.ed.draft.pieces[piece].effects[at].x = nx
+        a.ed.draft.pieces[piece].effects[at].y = ny
+        a.ed.changed()
+        r.x = pic.x + (nx - side / 2.0) * pic.w
+        r.y = pic.y + (ny - side / 2.0) * pic.h
+    }
+    Ui.rect(pic.x, pic.y, pic.w, r.y - pic.y, 0.0, 0x6B000000)
+    Ui.rect(pic.x, r.y + r.h, pic.w, pic.y + pic.h - r.y - r.h, 0.0, 0x6B000000)
+    Ui.rect(pic.x, r.y, r.x - pic.x, r.h, 0.0, 0x6B000000)
+    Ui.rect(r.x + r.w, r.y, pic.x + pic.w - r.x - r.w, r.h, 0.0, 0x6B000000)
+    Ui.border(r.x, r.y, r.w, r.h, 3.0, 2.0, WHITE)
+    if a.p.hot(r) || a.ed.hold == .Aim { Ui.cursor(HAND) }
+}
+
+/// Where the panel draws next.
+@derive(Copy)
+priv struct Place { x: f32, y: f32, w: f32 }
+
+priv fn Place.title(mut p: Place, text: str) needs { Ui } { put(p.x, p.y, p.w, 20.0, text, 15.0, 600, TEXT); p.y += 22.0 }
+
+priv fn Place.label(mut p: Place, text: str) needs { Ui } { put(p.x, p.y + 10.0, p.w, 18.0, text, 13.0, 400, TEXT_2); p.y += 34.0 }
+
+priv fn Place.note(mut p: Place, text: str) needs { Ui } { p.y += 6.0 + put_lines(p.x, p.y + 6.0, p.w, text, 12.0, TEXT_3) }
+
+priv fn Place.take(mut p: Place, h: f32) -> Box4 { let b = box4(p.x, p.y, p.w, h); p.y += h; b }
+
+/// A volume up to 200 percent, in steps of 5. Returns what it is now.
+priv fn App.loudness(mut a: App, mut p: Place, value: u32) -> u32 needs { Ui } {
+    let b = p.take(24.0)
+    let at = a.p.slider(b.x + 9.0, b.y, b.w - 62.0, value.to_f32() / 200.0)
+    let new = (at * 40.0 + 0.5).to_u32() * 5
+    put_right(b.x, b.y, b.w, 24.0, "$new%", 12.0, 400, TEXT)
+    new
+}
+
+/// What can be changed about the thing that was clicked.
+priv fn App.panel(mut a: App, b: Box4) needs { Ui } {
+    Ui.rect(b.x, b.y, b.w, b.h, 0.0, BAR)
+    let inside = box4(b.x + 1.0, b.y, b.w - 1.0, b.h)
+    a.ed.pane.begin(mut a.p, inside)
+    let p = Place { x: b.x + 14.0, y: b.y + 14.0 - a.ed.pane.at, w: b.w - 28.0 }
+    match a.ed.sel {
+        .Effect { piece, at } => a.effect_panel(mut p, piece, at),
+        .Piece { at } => a.piece_panel(mut p, at),
+        .Music => a.music_panel(mut p),
+        .None => {
+            p.title("Edit")
+            p.note("Click a clip, an effect or the music to change it.")
+        }
+    }
+    a.ed.pane.end(mut a.p, inside, p.y + a.ed.pane.at - b.y + 14.0)
+    Ui.line(b.x + 0.5, b.y, b.x + 0.5, b.y + b.h, 1.0, LINE)
+}
+
+priv fn App.effect_panel(mut a: App, mut p: Place, piece: u64, at: u64) needs { Ui } {
+    let e = a.ed.draft.pieces[piece].effects[at]
+    p.title("Effect")
+    p.label("Speed")
+    let speeds: Vec<u32> = [100, 50, 25]
+    let n = a.p.choice(p.take(32.0), ["Normal", "0.5x", "0.25x"], place(speeds, e.speed))
+    if n >= 0 { a.ed.draft.pieces[piece].effects[at].speed = speeds[n.to_u64()] }
+    if e.speed == 25 { p.note("Smoothest with 120 FPS clips.") }
+    p.label("Zoom")
+    let zooms = [1.0f32, 1.5, 2.0, 3.0]
+    let now = if e.zoom < 1.2 { 0i64 } else if e.zoom < 1.7 { 1 } else if e.zoom < 2.5 { 2 } else { 3 }
+    let m = a.p.choice(p.take(32.0), ["Off", "1.5x", "2x", "3x"], now)
+    if m >= 0 { a.ed.draft.pieces[piece].effects[at].zoom = zooms[m.to_u64()] }
+    if e.zoom > 1.0 { p.note("Drag the frame on the video to aim.") }
+    p.label("Length")
+    let lengths: Vec<u32> = [1000, 2000, 3000]
+    let k = a.p.choice(p.take(32.0), ["1 s", "2 s", "3 s"], place(lengths, e.to - e.from))
+    if k >= 0 { a.ed.draft.pieces[piece].stretch(at, lengths[k.to_u64()]) }
+    if n >= 0 || m >= 0 || k >= 0 {
+        a.ed.stop()
+        a.ed.changed()
+        a.ed.go_to_effect(piece, at)
+    }
+    p.y += 12.0
+    if a.p.button(p.take(32.0), 0, "Remove", true) { a.remove_chosen() }
+}
+
+priv fn App.piece_panel(mut a: App, mut p: Place, at: u64) needs { Ui } {
+    let n = a.ed.draft.pieces.len()
+    let old = a.ed.draft.pieces[at].volume
+    p.title("Clip ${at + 1}")
+    p.label("Sound")
+    let new = a.loudness(mut p, old)
+    if new != old { a.ed.draft.pieces[at].volume = new; a.ed.changed() }
+    p.note("Drag the ends to trim. Drag the middle to move it.")
+    p.y += 14.0
+    let b = p.take(32.0)
+    let half = (b.w - 8.0) / 2.0
+    let to = at
+    if a.p.button(box4(b.x, b.y, half, 32.0), 0, "Earlier", at > 0) { to = at - 1 }
+    if a.p.button(box4(b.x + half + 8.0, b.y, half, 32.0), 0, "Later", at + 1 < n) { to = at + 1 }
+    p.y += 8.0
+    let add = a.p.button(p.take(32.0), 0, "Add effect", true)
+    p.y += 8.0
+    let gone = a.p.button(p.take(32.0), 0, "Remove", n > 1)
+    if to != at { a.ed.stop(); a.ed.move_piece(at, to, 0) }
+    if add {
+        a.ed.stop()
+        // In this clip, also when the video is somewhere else now.
+        if a.ed.parts[stretch_at(a.ed.parts, a.ed.at)].piece != at {
+            let s = spans(a.ed.parts, n, 100.0)[at]
+            a.ed.go(s.start + s.long / 2)
+        }
+        a.new_effect()
+    }
+    if gone { a.remove_chosen() }
+}
+
+priv fn App.music_panel(mut a: App, mut p: Place) needs { Ui } {
+    let d = (a.ed.draft.music_volume, a.ed.draft.clip_volume, a.ed.draft.fade)
+    p.title("Music")
+    p.y += 4.0 + put_lines(p.x, p.y + 4.0, p.w, a.ed.draft.music[last_slash(a.ed.draft.music)..a.ed.draft.music.len()].clone(), 13.0, TEXT)
+    p.label("Music volume")
+    let music = a.loudness(mut p, d.0)
+    p.label("Clip volume")
+    let clips = a.loudness(mut p, d.1)
+    p.y += 14.0
+    let row = p.take(20.0)
+    put(row.x, row.y, row.w - 48.0, 20.0, "Fade out at the end", 13.0, 400, TEXT)
+    let fade = d.2
+    if a.p.toggle(row.x + row.w - 40.0, row.y, fade) { fade = !fade }
+    if (music, clips, fade) != d {
+        a.ed.draft.music_volume = music
+        a.ed.draft.clip_volume = clips
+        a.ed.draft.fade = fade
+        a.ed.changed()
+    }
+    p.y += 14.0
+    if a.p.button(p.take(32.0), 0, "Choose another", true) { Ui.choose_sound() }
+    p.y += 8.0
+    if a.p.button(p.take(32.0), 0, "Remove", true) { a.remove_chosen() }
+}
+
+priv fn App.new_effect(mut a: App) needs { Ui } {
+    a.ed.stop()
+    let wrong = a.ed.add_effect()
+    if !wrong.is_empty() { a.say(wrong) }
+    a.p.again = true
+}
+
+// ---- The lanes ---------------------------------------------------------------------------------------------
+
+/// Playing, and the three lanes: the clips, their effects, and the music.
+priv fn App.lanes(mut a: App, b: Box4) needs { Ui } {
+    Ui.rect(b.x, b.y, b.w, b.h, 0.0, BAR)
+    Ui.line(b.x, b.y + 0.5, b.x + b.w, b.y + 0.5, 1.0, LINE)
+    if a.p.icon_button(box4(b.x + 12.0, b.y + 6.0, 32.0, 32.0), if a.ed.playing { I_PAUSE } else { I_PLAY }, true) { a.play_video() }
+    put(b.x + 50.0, b.y + 6.0, 200.0, 32.0, "${clock(a.ed.at.to_u32())} / ${clock(a.ed.total.to_u32())}", 13.0, 400, TEXT)
+    let right = b.x + b.w - 14.0
+    a.volume_control(right - 196.0, b.y + 6.0)
+    if a.p.button(box4(right - 180.0, b.y + 8.0, 86.0, 28.0), I_ADD, "Effect", true) { a.new_effect() }
+    if a.p.button(box4(right - 86.0, b.y + 8.0, 86.0, 28.0), I_MUSIC, "Music", a.ed.draft.music.is_empty()) { Ui.choose_sound() }
+
+    let x = b.x + 14.0
+    let w = b.w - 28.0
+    let clips = box4(x, b.y + 48.0, w, 54.0)
+    let marks = box4(x, clips.y + 58.0, w, 24.0)
+    let sound = box4(x, marks.y + 28.0, w, 30.0)
+    let all = box4(x - 14.0, clips.y - 4.0, w + 28.0, 128.0)
+    if a.p.now.pressed != 0 && a.p.held(all) { a.lane_pressed(clips, marks, sound) } else if a.ed.hold != .None && a.ed.hold != .Aim { a.lane_dragged(clips) }
+
+    let places = spans(a.ed.parts, a.ed.draft.pieces.len(), w)
+    let over = a.p.hot(all)
+    for r in [clips, marks, sound] { Ui.rect(r.x, r.y, r.w, r.h, 4.0, 0xFF191818) }
+    for i in 0u64..places.len() { a.piece_draw(i, places, clips) }
+    let any = false
+    for s in a.ed.parts { if s.effect >= 0 { a.effect_draw(s, places, marks); any = true } }
+    if !any { put(x + 10.0, marks.y, w - 20.0, marks.h, "Slow motion and zoom go here", 12.0, 400, TEXT_3) }
+    if a.ed.draft.music.is_empty() { put(x + 10.0, sound.y, w - 20.0, sound.h, "No music", 12.0, 400, TEXT_3) } else {
+        let music = a.ed.draft.music
+        Ui.rect(sound.x, sound.y, sound.w, sound.h, 4.0, 0xFF333131)
+        let _ = Ui.wave(music, a.ed.total.to_u32(), sound.x, sound.y + 2.0, sound.w, sound.h - 4.0, 0xFF6F6B6B)
+        let name = music[last_slash(music)..music.len()]
+        let wide = std.f32.min(Ui.text_width(name, 11.0, 400) + 12.0, w - 16.0)
+        Ui.rect(x + 8.0, sound.y + 6.0, wide, 18.0, 3.0, 0xFF333131)
+        let _ = Ui.text(x + 14.0, sound.y + 6.0, wide - 10.0, 18.0, name, 11.0, 400, TEXT, 0)
+        if a.ed.sel == .Music { Ui.border(sound.x, sound.y, sound.w, sound.h, 4.0, 2.0, PALE) }
+    }
+    if over && a.ed.hold == .None {
+        let near = a.near_end(places, clips)
+        Ui.cursor(if near == .Start || near == .End { SIZE_WE } else { HAND })
+    } else if a.ed.hold == .Start || a.ed.hold == .End { Ui.cursor(SIZE_WE) }
+    let head = x + x_of(places, a.ed.at)
+    Ui.rect(head - 2.0, clips.y - 4.0, 4.0, 124.0, 1.0, 0x99000000)
+    Ui.rect(head - 1.0, clips.y - 4.0, 2.0, 124.0, 1.0, WHITE)
+    Ui.circle(head, clips.y - 2.0, 5.0, WHITE)
+}
+
+/// What of a piece is under the mouse: an end, or the middle.
+priv fn App.near_end(a: App, places: Vec<Span>, clips: Box4) -> Hold {
+    let x = a.p.now.x - clips.x
+    let y = a.p.now.y
+    if y < clips.y || y >= clips.y + clips.h + 2.0 || x < 0.0 || x >= clips.w || places.is_empty() { return .Seek }
+    let s = places[span_at(places, x)]
+    let edge = std.f32.min(10.0, s.w / 4.0)
+    if x < s.x + edge { .Start } else if x > s.x + s.w - edge - 2.0 { .End } else { .Move }
+}
+
+/// Where the block of an effect is. A short one in a long video still can be taken.
+priv fn effect_box(s: Stretch, places: Vec<Span>, lane: Box4) -> Box4 {
+    let from = x_of(places, s.at)
+    let to = x_of(places, s.at + s.long - 1)
+    let w = std.f32.max(10.0, to - from - 1.0)
+    box4(lane.x + std.f32.min(from, lane.w - w), lane.y, w, lane.h)
+}
+
+priv fn App.lane_pressed(mut a: App, clips: Box4, marks: Box4, sound: Box4) needs { Ui } {
+    a.ed.stop()
+    a.ed.moved = false
+    a.p.again = true
+    let places = spans(a.ed.parts, a.ed.draft.pieces.len(), clips.w)
+    let x = a.p.now.x
+    let y = a.p.now.y
+    if sound.has(x, y) && !a.ed.draft.music.is_empty() { a.ed.sel = .Music; return }
+    if marks.has(x, y) {
+        let found = -1i64
+        for i in 0u64..a.ed.parts.len() { if a.ed.parts[i].effect >= 0 && effect_box(a.ed.parts[i], places, marks).has(x, y) { found = i.to_i64() } }
+        if found >= 0 {
+            let s = a.ed.parts[found.to_u64()]
+            let e = a.ed.draft.pieces[s.piece].effects[s.effect.to_u64()]
+            a.ed.sel = .Effect { piece: s.piece, at: s.effect.to_u64() }
+            a.ed.hold = .Effect
+            a.ed.hold_from = e.from
+            // It moves over parts with the normal speed.
+            a.ed.hold_scale = places[s.piece].long.to_f32() / places[s.piece].w
+            a.ed.go_to_effect(s.piece, s.effect.to_u64())
+            return
+        }
+    }
+    let time = time_at(places, x - clips.x)
+    a.ed.hold = a.near_end(places, clips)
+    if a.ed.hold == .Seek { a.ed.go(time); return }
+    let i = span_at(places, x - clips.x)
+    let p = a.ed.draft.pieces[i]
+    a.ed.sel = .Piece { at: i }
+    a.ed.hold_from = p.from
+    a.ed.hold_to = p.to
+    a.ed.hold_scale = (p.to - p.from).to_f32() / places[i].w
+    a.ed.hold_in = time - places[i].start
+    a.ed.go(match a.ed.hold { .Start => places[i].start, .End => places[i].start + places[i].long - 1, _ => time })
+}
+
+priv fn App.lane_dragged(mut a: App, clips: Box4) needs { Ui } {
+    let places = spans(a.ed.parts, a.ed.draft.pieces.len(), clips.w)
+    let x = a.p.now.x - clips.x
+    let way = a.p.now.x - a.p.down_x
+    let by = (way * a.ed.hold_scale).to_i64()
+    if way > 5.0 || way < -5.0 { a.ed.moved = true }
+    if a.ed.hold == .Seek {
+        let time = time_at(places, x)
+        if time != a.ed.at { a.ed.go(time) }
+        return
+    }
+    if !a.ed.moved { return }
+    if a.ed.sel is .Effect { piece, at } {
+        let old = a.ed.draft.pieces[piece].effects[at].from
+        a.ed.draft.pieces[piece].slide(at, a.ed.hold_from.to_i64() + by)
+        if a.ed.draft.pieces[piece].effects[at].from != old { a.ed.changed(); a.ed.go_to_effect(piece, at) }
+        return
+    }
+    let .Piece { at: i } = a.ed.sel else { return }
+    let from = a.ed.draft.pieces[i].from
+    let to = a.ed.draft.pieces[i].to
+    let least = std.num.min(LEAST, a.ed.hold_to - a.ed.hold_from).to_i64()
+    if a.ed.hold == .Start {
+        let new = std.num.clamp(a.ed.hold_from.to_i64() + by, 0, to.to_i64() - least).to_u32()
+        if new == from { return }
+        a.ed.draft.pieces[i].from = new
+        a.ed.changed()
+        a.ed.go(places[i].start)
+    } else if a.ed.hold == .End {
+        let new = std.num.clamp(a.ed.hold_to.to_i64() + by, from.to_i64() + least, a.ed.draft.pieces[i].long.to_i64()).to_u32()
+        if new == to { return }
+        a.ed.draft.pieces[i].to = new
+        a.ed.changed()
+        let end = 0u64
+        for s in a.ed.parts { if s.piece == i { end = s.at + s.long } }
+        a.ed.go(end - 1)
+    } else {
+        // It changes places with another one when the mouse is past the middle of that.
+        let j = span_at(places, x)
+        let middle = places[j].x + places[j].w / 2.0
+        if (j > i && x > middle) || (j < i && x < middle) { a.ed.move_piece(i, j, a.ed.hold_in) }
+    }
+}
+
+priv fn App.piece_draw(a: App, i: u64, places: Vec<Span>, lane: Box4) needs { Ui } {
+    let s = places[i]
+    let p = a.ed.draft.pieces[i]
+    let b = box4(lane.x + s.x, lane.y, std.f32.max(2.0, s.w - 2.0), lane.h)
+    Ui.push_clip(b.x, b.y, b.w, b.h, 4.0)
+    Ui.rect(b.x, b.y, b.w, b.h, 0.0, 0xFF141313)
+    let n = std.num.max(1u32, (b.w / 84.0 + 0.5).to_u32())
+    let each = b.w / n.to_f32()
+    // Only some times of a clip get a picture, so that dragging an end does not ask for new ones all the time.
+    let step = 500u32
+    while step * 2 <= (p.to - p.from) / n { step *= 2 }
+    let part = 0u64
+    for k in 0u32..n {
+        let time = s.start + s.long * (k.to_u64() * 2 + 1) / (n.to_u64() * 2)
+        while part + 1 < a.ed.parts.len() && time >= a.ed.parts[part].at + a.ed.parts[part].long { part += 1 }
+        let at = std.num.min(a.ed.parts[part].source(time) / step * step + step / 2, p.long - 1)
+        let _ = Ui.thumb(p.path, at, b.x + each * k.to_f32(), b.y, each, b.h, 0.0)
+    }
+    let mine = match a.ed.sel { .Piece { at } => at == i, _ => false }
+    let here = a.ed.hold == .None && a.p.hot(lane) && span_at(places, a.p.now.x - lane.x) == i
+    let edge = std.f32.min(9.0, s.w / 4.0)
+    if b.w > 26.0 {
+        let wide = Ui.text_width("${i + 1}", 11.0, 600) + 10.0
+        Ui.rect(b.x + 14.0, b.y + 5.0, wide, 16.0, 3.0, 0xA6000000)
+        put_center(b.x + 14.0, b.y + 5.0, wide, 16.0, "${i + 1}", 11.0, 600, WHITE)
+    }
+    if mine || here {
+        for x in [b.x, b.x + b.w - edge] {
+            Ui.rect(x, b.y, edge, b.h, 0.0, PALE)
+            if edge > 6.0 { Ui.rect(x + 4.0, b.y + 19.0, 1.0, 16.0, 0.0, 0xFF555555) }
+        }
+    }
+    Ui.pop_clip()
+    if mine { Ui.border(b.x, b.y, b.w, b.h, 4.0, 2.0, PALE) }
+}
+
+priv fn App.effect_draw(a: App, s: Stretch, places: Vec<Span>, lane: Box4) needs { Ui } {
+    let b = effect_box(s, places, lane)
+    let e = a.ed.draft.pieces[s.piece].effects[s.effect.to_u64()]
+    let mine = match a.ed.sel { .Effect { piece, at } => piece == s.piece && at.to_i64() == s.effect, _ => false }
+    Ui.rect(b.x, b.y, b.w, b.h, 4.0, if mine { RED_FILL } else if a.p.hot(b) { 0xFF7A383C } else { 0xFF6B3034 })
+    if mine { Ui.border(b.x, b.y, b.w, b.h, 4.0, 1.5, PALE) }
+    let color = if mine { WHITE } else { 0xFFFFDCDDu32 }
+    let text = if s.speed == 100 && e.zoom <= 1.0 { "Effect" } else { speed_name(s.speed) }
+    let wide = if text.is_empty() { 0.0f32 } else { Ui.text_width(text, 11.0, 600) + 2.0 }
+    let x = b.x + 7.0
+    if wide > 0.0 && wide + 10.0 < b.w { put(x, b.y, wide + 2.0, b.h, text, 11.0, 600, color); x = x + wide + 4.0 }
+    if e.zoom > 1.0 && x + 18.0 < b.x + b.w { Ui.icon(I_ZOOM, x, b.y + 5.5, 13.0, color) }
+}
+
+// ---- The sheet for saving ----------------------------------------------------------------------------------
+
+priv fn App.save_sheet(mut a: App, b: Box4, making: bool) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    Ui.rect(b.x, b.y, b.w, b.h, 0.0, 0x8C000000)
+    let w = 380.0f32
+    let where = "Saved in ${a.folder.replace("/", "\\")}\\$EDITED_FOLDER. Your clips stay as they are."
+    let lines = Ui.text_height(where, 12.0, 400, w - 36.0)
+    let h = if making { 136.0f32 } else { 276.0 + lines }
+    let c = box4(b.x + (b.w - w) / 2.0, b.y + (b.h - h) / 2.0, w, h)
+    Ui.rect(c.x, c.y, c.w, c.h, 6.0, LAYER)
+    Ui.border(c.x, c.y, c.w, c.h, 6.0, 1.0, LINE_2)
+    let p = Place { x: c.x + 18.0, y: c.y + 16.0, w: w - 36.0 }
+    p.title(if making { "Saving video" } else { "Save video" })
+    let right = c.x + c.w - 18.0
+    let foot = c.y + c.h - 50.0
+    if making {
+        put_right(p.x, c.y + 16.0, p.w, 20.0, "${a.percent}%", 13.0, 400, TEXT)
+        Ui.rect(p.x, p.y + 16.0, p.w, 4.0, 2.0, 0xFF5A5757)
+        Ui.rect(p.x, p.y + 16.0, p.w * std.num.min(a.percent, 100).to_f32() / 100.0, 4.0, 2.0, RED)
+        if a.p.button(box4(right - 90.0, foot, 90.0, 32.0), 0, "Cancel", !a.ed.cancelled) { a.ed.cancelled = true; Shelf.job_cancel() }
+        // It stays until this is done.
+        if a.p.took(KEY_ESC) {}
+        return
+    }
+    p.label("Shape")
+    let shape = a.p.choice(p.take(32.0), ["Wide 16:9", "TikTok 9:16", "Square 1:1"], a.ed.draft.shape.to_i64())
+    p.label("Size")
+    let size = a.p.choice(p.take(32.0), ["Best quality", "Fits Discord"], if a.ed.draft.discord { 1 } else { 0 })
+    if shape >= 0 { a.ed.draft.shape = shape.to_u64(); a.ed.draft.changed = true }
+    if size >= 0 { a.ed.draft.discord = size == 1; a.ed.draft.changed = true }
+    if shape >= 0 || size >= 0 { a.ask_instant(); a.p.again = true }
+    p.y += 4.0
+    p.note(where)
+    p.note(if a.ed.instant { "Nothing to convert, so this is instant." } else { "The video is made again, so this takes a moment." })
+    let no = a.p.button(box4(right - 178.0, foot, 84.0, 32.0), 0, "Cancel", true)
+    let yes = a.p.red_button(box4(right - 86.0, foot, 86.0, 32.0), "Save", true) || a.p.took(KEY_ENTER)
+    let outside = a.p.tapped(b) && !c.has(a.p.down_x, a.p.down_y)
+    if yes { a.save_video() } else if no || outside || a.p.took(KEY_ESC) || a.p.took(KEY_BACK) { a.ed.sheet = false; a.p.again = true }
+}
+
+// ---- Tests -------------------------------------------------------------------------------------------------
+
+priv fn plain(from: u32, to: u32) -> Piece {
+    Piece { path: "a.mp4", game: "A", from: from, to: to, long: 60000, volume: 100, shape: 1.7778, effects: [] }
+}
+
+priv fn slow(from: u32, to: u32, speed: u32) -> Effect { Effect { from: from, to: to, speed: speed, zoom: 1.0, x: 0.5, y: 0.5 } }
+
+test "slow motion makes the video longer" {
+    let p = plain(1000, 11000)
+    p.effects = [slow(3000, 5000, 50), slow(5000, 6000, 25)]
+    let parts = stretches([p, plain(0, 500)])
+    // 2 s, 2 s at half speed, 1 s at a quarter, 5 s, and the other one
+    assert parts.len() == 5 && length_of(parts) == 2000 + 4000 + 4000 + 5000 + 500
+    assert parts[1].at == 2000 && parts[1].effect == 0 && parts[2].at == 6000 && parts[3].effect == -1 && parts[4].piece == 1
+    assert stretch_at(parts, 1999) == 0 && stretch_at(parts, 2000) == 1 && stretch_at(parts, 999999) == 4
+    assert parts[1].source(4001) == 4000 && parts[2].source(6003) == 5000 && parts[2].source(6004) == 5001 && parts[0].source(0) == 1000
+    assert stretches([]).is_empty() && length_of(stretches([])) == 0
+}
+
+test "effects at the ends are cut off and come back" {
+    let p = plain(4000, 10000)
+    p.effects = [slow(1000, 2000, 50), slow(3000, 5000, 50), slow(9500, 12000, 25), slow(20000, 21000, 50)]
+    let parts = stretches([p])
+    assert parts.len() == 3 && parts[0].from == 4000 && parts[0].to == 5000 && parts[2].from == 9500 && parts[2].to == 10000
+    assert length_of(parts) == 2000 + 4500 + 2000
+}
+
+test "every piece is wide enough to take" {
+    let all = spans(stretches([plain(0, 10000), plain(0, 30000)]), 2, 800.0)
+    assert all[0].w == 200.0 && all[1].x == 200.0 && all[1].w == 600.0 && all[1].start == 10000
+    assert time_at(all, 100.0) == 5000 && time_at(all, -5.0) == 0 && time_at(all, 9000.0) == 40000 && x_of(all, 25000) == 500.0 && x_of(all, 40000) == 800.0
+    let long = plain(0, 0)
+    long.to = 3 * 3600000
+    let all = spans(stretches([long, plain(0, 500), plain(0, 20000)]), 3, 800.0)
+    assert all[1].w == 28.0 && all[2].w == 28.0 && all[0].w == 744.0 && span_at(all, 750.0) == 1 && x_of(all, 3 * 3600000) == 744.0
+    let many: Vec<Piece> = []
+    for _ in 0u64..100 { many.push(plain(0, 1000)) }
+    let all = spans(stretches(many), 100, 800.0)
+    assert all[99].w > 7.9 && all[99].x + all[99].w < 800.1
+}
+
+test "effects find their place" {
+    let p = plain(0, 10000)
+    assert p.add(4000) == 0 && p.effects[0].to == 6000
+    assert p.add(5000) == 0 && p.effects.len() == 1
+    // Before the other one, and at the end
+    assert p.add(3500) == 0 && p.effects[0].from == 3000 && p.effects[0].to == 4000 && p.effects[1].from == 4000
+    assert p.add(9900) == 2 && p.effects[2].from == 9000 && p.effects[2].to == 10000
+    p.stretch(2, 3000)
+    assert p.effects[2].from == 7000 && p.effects[2].to == 10000
+    p.stretch(1, 1000)
+    p.slide(1, 99999)
+    assert p.effects[1].from == 6000 && p.effects[1].to == 7000
+    p.slide(1, -5)
+    assert p.effects[1].from == 4000
+    p.stretch(0, 2000)
+    assert p.effects[0].from == 2000 && p.effects[0].to == 4000
+    let short = plain(0, 100)
+    assert short.add(50) == -1
+    let full = plain(0, 4100)
+    full.effects = [slow(0, 2000, 50), slow(2100, 4100, 50)]
+    assert full.add(2050) == -1
+}
+
+test "moments are read with care" {
+    let text = "a.mp4\t30000\tkey\nb.mp4\t1\tkey\na.mp4\t5000\tvoice\na.mp4\t5000\tkey\na.mp4\tx\tkey\na.mp4\t7\na.mp4\t-4\tkey\na.mp4\t7\tother\n\na.mp4\t99999999999999999999999\tkey\na.mp4\t60001\tkey\na.mp4.mp4\t8\tkey\na.mp4\t36000\tvoice\r\n"
+    let all = read_moments(text, "a.mp4", 60000)
+    assert all.len() == 3 && all[0].ms == 5000 && all[1].ms == 30000 && !all[1].voice && all[2].ms == 36000 && all[2].voice
+    assert read_moments("", "a.mp4", 60000).is_empty()
+    let parts = around(all, 38000)
+    assert parts.len() == 2 && parts[0] == (0, 10000) && parts[1] == (15000, 38000)
+    all[1].on = false
+    assert around(all, 60000)[1] == (21000, 41000)
+}

@@ -29,6 +29,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include "clips.h"
 #include "internal.h"
 #include "version.h"
 
@@ -111,7 +112,8 @@ int64_t now(void) {
 
 // ---- Log -------------------------------------------------------------------------------------------------
 
-static HANDLE log_file = INVALID_HANDLE_VALUE;
+static HANDLE volatile log_file = INVALID_HANDLE_VALUE;
+static wchar_t log_path[1024];
 
 static void widen(const char *text, wchar_t *out, int size) {
     if (!MultiByteToWideChar(CP_UTF8, 0, text, -1, out, size)) out[0] = 0;
@@ -131,16 +133,30 @@ static LONG WINAPI crashed(EXCEPTION_POINTERS *e) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-void bc_log_open(const char *path) {
-    wchar_t wide[1024];
-    widen(path, wide, 1024);
+// Also while Blip runs, which can be for weeks. No lock, because a crash writes here too: a thread may still be using the last
+// file, so that one is closed a turn later. The size is that of the name: the app may have moved the file already.
+static void log_turn(void) {
+    static volatile LONG turning;
+    static HANDLE last = INVALID_HANDLE_VALUE;
+    if (InterlockedExchange(&turning, 1)) return;
     WIN32_FILE_ATTRIBUTE_DATA old;
-    if (GetFileAttributesExW(wide, GetFileExInfoStandard, &old) && (old.nFileSizeHigh || old.nFileSizeLow > LOG_MOST)) {
+    if (GetFileAttributesExW(log_path, GetFileExInfoStandard, &old) && (old.nFileSizeHigh || old.nFileSizeLow > LOG_MOST)) {
         wchar_t before[1032];
-        _snwprintf_s(before, 1032, _TRUNCATE, L"%s.old", wide);
-        MoveFileExW(wide, before, MOVEFILE_REPLACE_EXISTING);
+        _snwprintf_s(before, 1032, _TRUNCATE, L"%s.old", log_path);
+        MoveFileExW(log_path, before, MOVEFILE_REPLACE_EXISTING);
     }
-    log_file = CreateFileW(wide, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, 0, NULL);
+    HANDLE next = CreateFileW(log_path, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, 0, NULL);
+    if (next != INVALID_HANDLE_VALUE) {
+        if (last != INVALID_HANDLE_VALUE) CloseHandle(last);
+        last = log_file;
+        log_file = next;
+    }
+    InterlockedExchange(&turning, 0);
+}
+
+void bc_log_open(const char *path) {
+    widen(path, log_path, 1024);
+    log_turn();
     SetUnhandledExceptionFilter(crashed);
 }
 
@@ -152,7 +168,9 @@ void bc_log(const char *text) {
                      t.wMinute, t.wSecond, text);
     if (n > (int)sizeof line - 1) n = sizeof line - 1;
     DWORD done;
-    if (log_file != INVALID_HANDLE_VALUE) WriteFile(log_file, line, n, &done, NULL);
+    HANDLE file = log_file;
+    LARGE_INTEGER size;
+    if (file != INVALID_HANDLE_VALUE && WriteFile(file, line, n, &done, NULL) && GetFileSizeEx(file, &size) && size.QuadPart > LOG_MOST) log_turn();
     HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
     if (console && console != INVALID_HANDLE_VALUE) WriteFile(console, line, n, &done, NULL);
 }
@@ -167,6 +185,12 @@ void logf_(const char *format, ...) {
     vsnprintf(text, sizeof text, format, args);
     va_end(args);
     bc_log(text);
+}
+
+// Gives back what the heap still holds after much was freed, like after a clip or speech. A third of a millisecond.
+void heap_rest(void) {
+    HEAP_OPTIMIZE_RESOURCES_INFORMATION how = {.Version = HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION};
+    HeapSetInformation(NULL, HeapOptimizeResources, &how, sizeof how);
 }
 
 // ---- Replay ----------------------------------------------------------------------------------------------
@@ -264,16 +288,21 @@ static void ring_push(const Format *format, int64_t pts, BOOL key, const uint8_t
 // ---- Sound -----------------------------------------------------------------------------------------------
 // Each source has its own ring, indexed by time, so gaps, drift and mixing need no bookkeeping: frame n of either
 // ring was heard at n / 48000 seconds on the performance counter clock.
+// The last seconds are held as they are, because the chime is still taken out of them. What is older is packed.
 
 #define DRIFT (RATE / 25) // 40 ms
+#define LATE (RATE * 4)   // not packed before; whole blocks
 
 typedef struct {
     const char *name;
     const char *test_file; // plays this instead of a device
     EDataFlow flow;
     uint32_t channels;
-    int16_t *data;
-    int64_t size;  // in frames
+    int16_t *data;   // the newest `size` frames
+    int64_t size;    // in frames
+    Past *past;      // everything before the frame `packed`
+    int64_t packed;
+    int64_t room;    // frames that are kept in all
     int64_t next;  // the first frame that has not been heard yet
     int64_t first; // the first frame that was heard
     int64_t offset;
@@ -293,9 +322,10 @@ static Track chat = {.name = "Voice chat", .channels = 1};
 
 static int64_t to_frame(int64_t time) { return time / 1250 * 6 + time % 1250 * 6 / 1250; }
 
-static void track_write(Track *t, int64_t at, const int16_t *data, int64_t frames) { // with the lock held
+// Adds what comes next, silence if `data` is NULL. With the lock held.
+static void track_write(Track *t, const int16_t *data, int64_t frames) {
     while (frames > 0) {
-        int64_t place = at % t->size, n = min(frames, t->size - place);
+        int64_t place = t->next % t->size, n = min(min(frames, t->size - place), PAST_BLOCK);
         size_t bytes = (size_t)(n * t->channels) * 2;
         int16_t *to = t->data + place * t->channels;
         if (data) {
@@ -304,16 +334,20 @@ static void track_write(Track *t, int64_t at, const int16_t *data, int64_t frame
         } else {
             memset(to, 0, bytes);
         }
-        at += n;
+        t->next += n;
         frames -= n;
+        for (; t->next - t->packed >= LATE + PAST_BLOCK; t->packed += PAST_BLOCK)
+            past_add(t->past, t->packed / PAST_BLOCK, t->data + t->packed % t->size * t->channels);
     }
 }
 
 static void track_silence_until(Track *t, int64_t frame) {
     if (frame <= t->next) return;
-    int64_t from = max(t->next, frame - t->size);
-    track_write(t, from, NULL, frame - from);
-    t->next = frame;
+    if (frame - t->next > t->room) { // nothing of before is left
+        past_clear(t->past);
+        t->next = t->packed = (frame - t->room) / PAST_BLOCK * PAST_BLOCK;
+    }
+    track_write(t, NULL, frame - t->next);
 }
 
 static void track_push(Track *t, int64_t at, const int16_t *data, int64_t frames) {
@@ -329,8 +363,7 @@ static void track_push(Track *t, int64_t at, const int16_t *data, int64_t frames
         frames -= skip;
     }
     if (frames > 0) t->skipped = 0;
-    track_write(t, t->next, data, frames);
-    t->next += frames;
+    track_write(t, data, frames);
     ReleaseSRWLockExclusive(&sound_lock);
 }
 
@@ -407,20 +440,42 @@ int64_t sound_next(int source) {
     return next;
 }
 
-// One frame of a track, or NULL where nothing was recorded. With the lock held.
-static const int16_t *track_at(const Track *t, int64_t f) {
-    return t->data && f >= t->first && f < t->next && f >= t->next - t->size ? t->data + f % t->size * t->channels : NULL;
+// Copies frames of a track, with silence where nothing was recorded. With the lock held.
+static void track_get(const Track *t, int64_t at, int frames, int16_t *out) {
+    int64_t first = max(t->first, t->next - t->room), end = at + frames;
+    uint32_t channels = t->channels;
+    while (at < end) {
+        int64_t n = end - at;
+        if (!t->data || at >= t->next || at < first) {
+            if (t->data && at < first) n = min(n, first - at);
+            memset(out, 0, (size_t)(n * channels) * 2);
+        } else if (at >= t->packed) {
+            n = min(min(n, t->next - at), t->size - at % t->size);
+            memcpy(out, t->data + at % t->size * channels, (size_t)(n * channels) * 2);
+        } else {
+            int16_t block[PAST_BLOCK * 2];
+            int64_t skip = at % PAST_BLOCK;
+            n = min(n, PAST_BLOCK - skip);
+            past_get(t->past, at / PAST_BLOCK, block);
+            memcpy(out, block + skip * channels, (size_t)(n * channels) * 2);
+        }
+        at += n;
+        out += n * channels;
+    }
 }
 
+enum { PART = PAST_BLOCK }; // frames looked at in one go
+
 void sound_get(int source, int64_t at, int frames, float *out) {
-    AcquireSRWLockShared(&sound_lock);
-    for (int i = 0; i < frames; i++) {
-        const int16_t *s = track_at(source == FROM_MIC ? &mic : &pc, at + i);
-        int sum = !s ? 0 : source == FROM_MIC ? s[0] : (s[0] + s[1]) / 2;
-        if (source == FROM_PC && (s = track_at(&chat, at + i))) sum += s[0];
-        out[i] = (float)sum / 32768.0f;
+    int16_t one[PART * 2], other[PART];
+    for (int n; frames > 0; at += n, out += n, frames -= n) {
+        n = min(frames, PART);
+        AcquireSRWLockShared(&sound_lock);
+        track_get(source == FROM_MIC ? &mic : &pc, at, n, one);
+        if (source == FROM_PC) track_get(&chat, at, n, other);
+        ReleaseSRWLockShared(&sound_lock);
+        for (int i = 0; i < n; i++) out[i] = (float)(source == FROM_MIC ? one[i] : (one[i * 2] + one[i * 2 + 1]) / 2 + other[i]) / 32768.0f;
     }
-    ReleaseSRWLockShared(&sound_lock);
 }
 
 void bc_sound_device(uint32_t source, const char *id) { widen(id, source == FROM_MIC ? mic.wanted : pc.wanted, 256); }
@@ -504,7 +559,7 @@ static void chime_erase(void) {
     float *heard = malloc(ALL * sizeof(float));
     if (!heard) return;
     AcquireSRWLockExclusive(&sound_lock);
-    if (from < pc.first || from + ALL > pc.next || !pc.data) goto done;
+    if (from < pc.first || from < pc.packed || from + ALL > pc.next || !pc.data) goto done;
     for (int i = 0; i < ALL; i++) {
         const int16_t *s = pc.data + (from + i) % pc.size * 2;
         heard[i] = (float)s[0] + s[1];
@@ -701,23 +756,36 @@ done:
     return hr;
 }
 
+static void track_free(Track *t) {
+    past_close(t->past);
+    if (t->data) VirtualFree(t->data, 0, MEM_RELEASE);
+    t->past = NULL;
+    t->data = NULL;
+}
+
+static BOOL track_alloc(Track *t) {
+    t->room = (int64_t)(keep + 10) * RATE;
+    t->size = LATE + 2 * PAST_BLOCK; // what waits to be packed and one more piece
+    t->past = past_open(t->channels, t->room);
+    t->data = VirtualAlloc(NULL, (size_t)(t->size * t->channels) * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    t->next = t->first = to_frame(now());
+    t->packed = t->first / PAST_BLOCK * PAST_BLOCK;
+    if (!t->past || !t->data) track_free(t);
+    return t->data != NULL;
+}
+
 // Room for the chat only while there is one: a clip of its silence is not worth the memory.
 static BOOL chat_room(BOOL wanted) {
     static int64_t last; // when there was one
     if (wanted) last = to_frame(now());
-    BOOL old = chat.data && to_frame(now()) - last > chat.size;
+    BOOL old = chat.data && to_frame(now()) - last > chat.room;
     if (!wanted && old) {
         AcquireSRWLockExclusive(&sound_lock);
-        VirtualFree(chat.data, 0, MEM_RELEASE);
-        chat.data = NULL;
+        track_free(&chat);
         ReleaseSRWLockExclusive(&sound_lock);
     } else if (wanted && !chat.data) {
-        int64_t size = (int64_t)(keep + 10) * RATE;
-        int16_t *data = VirtualAlloc(NULL, (size_t)size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         AcquireSRWLockExclusive(&sound_lock);
-        chat.size = size;
-        chat.next = chat.first = to_frame(now());
-        chat.data = data;
+        track_alloc(&chat);
         ReleaseSRWLockExclusive(&sound_lock);
     }
     return chat.data != NULL;
@@ -853,39 +921,34 @@ static DWORD WINAPI audio_main(void *unused) {
     return 0;
 }
 
-static BOOL track_alloc(Track *t) {
-    t->size = (int64_t)(keep + 10) * RATE;
-    t->data = VirtualAlloc(NULL, (size_t)(t->size * t->channels) * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    t->next = t->first = to_frame(now());
-    return t->data != NULL;
-}
-
 enum { GAME = 0, CHAT = 1, MIC = 2, STEMS = 3 };
 
 // Copies what one source played into 16-bit stereo. `clean` replaces the microphone if it is not NULL.
 static void sound_part(int which, int64_t at, int16_t *out, int frames, const float *clean) {
     const Track *t = which == GAME ? &pc : which == CHAT ? &chat : &mic;
-    AcquireSRWLockShared(&sound_lock);
-    for (int i = 0; i < frames; i++) {
-        const int16_t *s = track_at(t, at + i);
-        int left = s ? s[0] : 0, right = s ? s[t->channels - 1] : 0;
-        if (which == MIC && clean) left = right = min(max((int)lrintf(clean[i] * 32768), -32768), 32767);
-        out[i * 2] = (int16_t)left;
-        out[i * 2 + 1] = (int16_t)right;
+    if (which == MIC && clean) {
+        for (int i = 0; i < frames; i++) out[i * 2] = out[i * 2 + 1] = (int16_t)min(max((int)lrintf(clean[i] * 32768), -32768), 32767);
+        return;
     }
+    AcquireSRWLockShared(&sound_lock);
+    track_get(t, at, frames, out);
     ReleaseSRWLockShared(&sound_lock);
+    if (t->channels == 1) for (int i = frames - 1; i >= 0; i--) out[i * 2] = out[i * 2 + 1] = out[i];
 }
 
 // Something was said or played. Not exactly zero: some programs send a little dither.
 static BOOL sound_any(int which, int64_t from, int64_t to) {
     const Track *t = which == GAME ? &pc : which == CHAT ? &chat : &mic;
     BOOL any = FALSE;
-    AcquireSRWLockShared(&sound_lock);
-    for (int64_t f = from; f < to && !any; f += 7) {
-        const int16_t *s = track_at(t, f);
-        any = s && (abs(s[0]) > 8 || abs(s[t->channels - 1]) > 8);
+    int16_t s[PART * 2];
+    for (int64_t at = from, n; at < to && !any; at += n) {
+        n = min(to - at, PART);
+        AcquireSRWLockShared(&sound_lock);
+        track_get(t, at, (int)n, s);
+        ReleaseSRWLockShared(&sound_lock);
+        for (int64_t i = (7 - (at - from) % 7) % 7 * t->channels; i < n * t->channels && !any; i += 7 * t->channels)
+            any = abs(s[i]) > 8 || abs(s[i + t->channels - 1]) > 8;
     }
-    ReleaseSRWLockShared(&sound_lock);
     return any;
 }
 
@@ -1772,6 +1835,7 @@ static DWORD WINAPI save_main(void *argument) {
     ReleaseSRWLockExclusive(&ring_lock);
     free(job);
     CoUninitialize();
+    heap_rest();
     InterlockedIncrement(SUCCEEDED(hr) ? &count_saved : &count_failed);
     tell(SUCCEEDED(hr) ? BC_EVENT_SAVED : BC_EVENT_SAVE_FAILED);
     InterlockedDecrement(&saves_running);
@@ -1833,6 +1897,11 @@ static volatile int64_t reel_began, reel_ended, reel_length;
 static volatile uint64_t reel_bytes;
 static volatile LONG count_recorded, count_rec_failed;
 static wchar_t reel_path[1024];
+// Moments the user marked. They wait until the recording, which is a little behind, gets there and knows the file they are in.
+static struct { int64_t at; BOOL voice; } moments[64];
+static uint32_t moments_first, moments_end;
+static wchar_t moments_list[1024];
+static SRWLOCK moments_lock = SRWLOCK_INIT;
 
 typedef struct Ended {
     wchar_t final[1040], path[1080];
@@ -2023,6 +2092,27 @@ static HRESULT reel_video(Reel *r, const Packet *p, int64_t until) {
 }
 
 // Ends a file. Its last touches have to wait, because meanwhile the replay goes on and would forget what comes next.
+static void reel_moments(const Reel *r, int64_t until) {
+    AcquireSRWLockExclusive(&moments_lock);
+    while (moments_first != moments_end && moments[moments_first % 64].at < until) {
+        const int64_t at = moments[moments_first % 64].at;
+        const BOOL voice = moments[moments_first++ % 64].voice;
+        if (!r->tape) continue; // nothing of it is recorded
+        const wchar_t *name = r->final;
+        for (const wchar_t *c = name; *c; c++) if (*c == L'/' || *c == L'\\') name = c + 1;
+        char line[3200];
+        int n = WideCharToMultiByte(CP_UTF8, 0, name, -1, line, 3100, NULL, NULL);
+        if (n < 2) continue;
+        n += sprintf_s(line + n - 1, 90, "\t%lld\t%s\n", max(at - r->base, 0) / 10000, voice ? "voice" : "key") - 1;
+        HANDLE f = CreateFileW(moments_list, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
+        DWORD done;
+        if (f == INVALID_HANDLE_VALUE) continue;
+        WriteFile(f, line, (DWORD)n, &done, NULL); // one piece, so lines never mix
+        CloseHandle(f);
+    }
+    ReleaseSRWLockExclusive(&moments_lock);
+}
+
 static void reel_close(Reel *r) {
     if (!r->tape) return;
     for (int i = 0; i <= r->stem_count; i++) reel_aac(r, i, NULL, 0);
@@ -2123,6 +2213,7 @@ static DWORD WINAPI reel_main(void *unused) {
                 Packet p = got[i];
                 HRESULT hr = S_OK;
                 last = p.pts;
+                reel_moments(&r, p.pts);
                 if (held.chunk) {
                     BOOL cut = p.format != r.format || p.pts - held.pts > GAP;
                     // The next file begins where this one ends. Hours in one would need much memory at the end.
@@ -2166,6 +2257,7 @@ static DWORD WINAPI reel_main(void *unused) {
         ReleaseSRWLockExclusive(&ring_lock);
     }
     int64_t began = now();
+    reel_moments(&r, INT64_MAX);
     reel_close(&r);
     if (r.ended_count && reel_ending) reel_length = reel_ended - reel_began;
     for (int i = 0; i < r.ended_count; i++) reel_mend(&r.ended[i]) ? good++ : bad++;
@@ -2175,6 +2267,7 @@ static DWORD WINAPI reel_main(void *unused) {
     free(r.clean);
     free(got);
     CoUninitialize();
+    heap_rest();
     InterlockedIncrement(good ? &count_recorded : &count_rec_failed);
     InterlockedExchange(&reel_state, BC_REC_NONE);
     overlay_rec(FALSE);
@@ -2192,6 +2285,7 @@ int32_t bc_record(const char *path) {
     reel_began = now();
     reel_length = 0;
     reel_bytes = 0;
+    moments_first = moments_end; // no thread runs that takes them
     if (reel_thread) CloseHandle(reel_thread);
     reel_thread = NULL;
     // With the replay off nothing is captured yet.
@@ -2212,9 +2306,21 @@ void bc_record_end(void) {
     InterlockedCompareExchange(&reel_state, BC_REC_ENDING, BC_REC_ON);
 }
 
+void bc_mark(const char *list, uint32_t by_voice) {
+    if (reel_state != BC_REC_ON) return;
+    AcquireSRWLockExclusive(&moments_lock);
+    if (moments_end - moments_first < 64) {
+        widen(list, moments_list, 1024);
+        moments[moments_end % 64].at = now();
+        moments[moments_end++ % 64].voice = by_voice != 0;
+    }
+    ReleaseSRWLockExclusive(&moments_lock);
+}
+
 uint32_t bc_record_state(void) { return (uint32_t)reel_state; }
 
 #define CUT_OFF L".unfinished.mp4"
+#define CUT_OFF_REC L" recording.mp4" CUT_OFF
 
 static void recover(const wchar_t *broken) {
     static const BcMark all[] = {{"All", 256}, {BC_GAME, 256}, {BC_CHAT, 256}, {BC_MIC, 256}};
@@ -2228,6 +2334,14 @@ static void recover(const wchar_t *broken) {
     logf_(MoveFileExW(broken, final, 0) ? "A recording that was cut off is whole again." : "A recording that was cut off could not get its name.");
 }
 
+// What is left of a clip when the PC went off while it was written. Nobody can see it, and it may be large. One that still can be
+// played stays.
+static void remove_broken(const wchar_t *path, FILETIME written) {
+    char name[3072];
+    BcClip c;
+    if (day_old(written) && WideCharToMultiByte(CP_UTF8, 0, path, -1, name, sizeof name, NULL, NULL) && !bc_clip_facts(name, &c)) DeleteFileW(path);
+}
+
 static DWORD WINAPI recover_main(void *argument) {
     wchar_t *folder = argument, path[1024];
     WIN32_FIND_DATAW d, in;
@@ -2236,11 +2350,13 @@ static DWORD WINAPI recover_main(void *argument) {
     HANDLE dirs = FindFirstFileW(path, &d);
     for (BOOL more = dirs != INVALID_HANDLE_VALUE; more; more = FindNextFileW(dirs, &d)) {
         if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wcscmp(d.cFileName, L"..")) continue; // "." is the folder itself
-        _snwprintf_s(path, 1024, _TRUNCATE, L"%s/%s/* recording.mp4" CUT_OFF, folder, d.cFileName);
+        _snwprintf_s(path, 1024, _TRUNCATE, L"%s/%s/*" CUT_OFF, folder, d.cFileName);
         HANDLE files = FindFirstFileW(path, &in);
         for (BOOL another = files != INVALID_HANDLE_VALUE; another; another = FindNextFileW(files, &in)) {
             _snwprintf_s(path, 1024, _TRUNCATE, L"%s/%s/%s", folder, d.cFileName, in.cFileName);
-            recover(path);
+            size_t n = wcslen(path), end = wcslen(CUT_OFF_REC);
+            if (n > end && !_wcsicmp(path + n - end, CUT_OFF_REC)) recover(path);
+            else remove_broken(path, in.ftLastWriteTime);
         }
         if (files != INVALID_HANDLE_VALUE) FindClose(files);
     }

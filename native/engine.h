@@ -133,6 +133,8 @@ int32_t bc_next_event(void);
 int32_t bc_save(const char *path, uint32_t seconds);
 int32_t bc_record(const char *path);    // writes everything from now on, until bc_record_end; an event tells how it went
 void bc_record_end(void);
+// Marks this moment in the recording that runs: a line "<file>\t<ms>\t<key or voice>" at the end of the file `list`.
+void bc_mark(const char *list, uint32_t by_voice);
 uint32_t bc_record_state(void);         // BC_REC_...
 void bc_recover(const char *folder);    // makes recordings whole that were cut off, here and one folder down
 void bc_stats(BcStats *out);
@@ -140,6 +142,7 @@ void bc_stop(void);
 // New versions, in care.c. The work runs on a thread of its own.
 enum { BC_RELEASE_NONE = 0, BC_RELEASE_CHECKING = 1, BC_RELEASE_CURRENT = 2, BC_RELEASE_FOUND = 3, BC_RELEASE_LOADING = 4,
        BC_RELEASE_STARTED = 5, BC_RELEASE_NO_ANSWER = 6, BC_RELEASE_NOT_LOADED = 7, BC_RELEASE_REFUSED = 8 };
+void bc_tidy(void);                     // what Blip left in the temporary folder more than a day ago
 void bc_release_check(uint32_t asked);  // else a recent answer is enough, and a failure stays quiet
 void bc_release_get(void);              // downloads the newest one and starts its installer
 uint32_t bc_release_state(uint32_t *percent, uint32_t *major, uint32_t *minor, uint32_t *patch);
