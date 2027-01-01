@@ -1853,8 +1853,61 @@ static void advance(void) {
 
 static int64_t last_draw;
 
+// A paused video that nobody can see is closed after a while, which gives most of the memory back. It looks as if it was still
+// open, and opens again where it was when the window is back or something is asked of it.
+#define NAP (5 * SECOND)
+static struct {
+    bool on;
+    int64_t due; // when it begins, 0 if nothing waits for it
+    wchar_t path[PATH];
+    Show *show;
+    BuVideo state;
+    int64_t hold;
+    uint32_t stems;
+    float levels[3];
+} nap;
+
+static void player_close(void);
+static bool player_start(LPTHREAD_START_ROUTINE main);
+static DWORD WINAPI show_main(void *);
+
+static void nap_look(bool iconic) {
+    AcquireSRWLockExclusive(&pl.lock);
+    bool still = iconic && pl.video && pl.ready && !pl.play && !pl.chasing && !pl.failed;
+    ReleaseSRWLockExclusive(&pl.lock);
+    if (!still) nap.due = 0;
+    else if (!nap.due) nap.due = ui_now() + NAP;
+    if (!still || ui_now() < nap.due) return;
+    bu_video_state(&nap.state);
+    wcscpy_s(nap.path, pl.path);
+    nap.show = pl.show;
+    if (nap.show) InterlockedIncrement(&nap.show->users);
+    nap.hold = pl.hold;
+    nap.stems = pl.stems;
+    memcpy(nap.levels, pl.levels, sizeof nap.levels);
+    player_close();
+    nap.due = 0;
+    nap.on = true;
+}
+
+static void nap_end(bool again) {
+    nap.due = 0;
+    if (!nap.on) return;
+    nap.on = false;
+    if (!again) { show_give(nap.show); return; }
+    pl.show = nap.show; // and its user
+    nap.show = nullptr;
+    if (pl.show) pl.info.duration = show_length(pl.show);
+    else wcscpy_s(pl.path, nap.path);
+    pl.hold = pl.wish = nap.hold;
+    pl.ended = nap.state.ended;
+    pl.stems = nap.stems;
+    memcpy(pl.levels, nap.levels, sizeof nap.levels);
+    player_start(pl.show ? show_main : video_main);
+}
+
 int64_t media_due(void) {
-    int64_t due = INT64_MAX;
+    int64_t due = nap.due ? nap.due : INT64_MAX;
     if (!pl.video) return due;
     AcquireSRWLockExclusive(&pl.lock);
     if (pl.running && !pl.chasing) {
@@ -1869,8 +1922,10 @@ int64_t media_due(void) {
     return due;
 }
 
-void media_frame(void) {
+void media_frame(bool iconic) {
     last_draw = ui_now();
+    if (!iconic) nap_end(true);
+    nap_look(iconic);
     advance();
     if (!(ui_frame & 15)) thumbs_trim();
 }
@@ -1896,6 +1951,11 @@ extern "C" int32_t bu_video_open(const uint8_t *path, size_t length) {
 }
 
 extern "C" void bu_video_close(void) {
+    nap_end(false);
+    player_close();
+}
+
+static void player_close(void) {
     if (pl.video) {
         AcquireSRWLockExclusive(&pl.lock);
         pl.quit = true;
@@ -1930,6 +1990,7 @@ extern "C" void bu_video_close(void) {
 }
 
 extern "C" void bu_video_seek(uint32_t ms) {
+    nap_end(true);
     if (!pl.video) return;
     AcquireSRWLockExclusive(&pl.lock);
     if (!pl.failed) {
@@ -1945,6 +2006,7 @@ extern "C" void bu_video_seek(uint32_t ms) {
 }
 
 extern "C" void bu_video_play(uint32_t play) {
+    if (play) nap_end(true);
     if (!pl.video) return;
     if (play && (pl.ended || (pl.show && !pl.play && pl.hold >= pl.info.duration))) bu_video_seek(0); // from the start again
     AcquireSRWLockExclusive(&pl.lock);
@@ -1969,6 +2031,8 @@ extern "C" void bu_video_levels(uint32_t stems, float game, float chat, float mi
     AcquireSRWLockExclusive(&pl.lock);
     pl.stems = stems;
     pl.levels[0] = game, pl.levels[1] = chat, pl.levels[2] = mic;
+    nap.stems = stems;
+    memcpy(nap.levels, pl.levels, sizeof nap.levels);
     ReleaseSRWLockExclusive(&pl.lock);
 }
 
@@ -1977,6 +2041,7 @@ static float shape_now;    // what bu_show_draw was asked for last, 0 for that o
 extern "C" void bu_video_state(BuVideo *out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
+    if (nap.on) *out = nap.state;
     if (!pl.video) return;
     AcquireSRWLockExclusive(&pl.lock);
     out->ready = pl.ready;
@@ -2289,7 +2354,7 @@ extern "C" void bu_forget(const uint8_t *path, size_t length) {
         used = same_path(pl.show->p.music, name);
         for (uint32_t i = 0; i < pl.show->p.count; i++) used |= same_path(pl.show->p.pieces[i].path, name);
     }
-    if (used) bu_video_close();
+    if (used || (nap.on && (nap.show || same_path(nap.path, name)))) bu_video_close();
     wave_forget(name);
     AcquireSRWLockExclusive(&thumb_lock);
     for (auto &t : thumbs) if (t.path && same_path(t.path, name)) thumb_free(t);

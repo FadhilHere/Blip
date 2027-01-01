@@ -159,6 +159,8 @@ struct App {
     /// Several clips are being chosen, in this order.
     many: bool,
     picked: Vec<str>,
+    /// The clips the user is asked about before they are deleted.
+    doomed: Vec<str>,
     /// Of the open recording.
     moments: Vec<Moment>,
     /// The clip they are of.
@@ -253,6 +255,7 @@ fn App.look(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
     while i < a.picked.len() {
         if a.find(a.picked[i]).is_some() { i += 1 } else { let _ = try a.picked.remove(i) }
     }
+    a.doomed = [name.clone() for name in a.doomed if a.find(name).is_some()]
     a.read_marks()
     a.looked_at = a.p.now.time_ms
     if (try std.time.local(std.sys.Clock.wall())) is .Ok(now) { a.today = now.date }
@@ -409,21 +412,52 @@ priv fn App.fill_screen(mut a: App, on: bool) needs { Ui } {
     a.p.again = true
 }
 
-priv fn App.throw_away(mut a: App, name: str) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
-    a.wait_for(name)
-    a.next = .None
-    let path = a.path(name)
-    if a.open == name {
-        a.reset_levels()
-        a.leave()
-    }
-    Ui.forget(path)
-    let done = provide { std.mem.Arena } {
-        match try std.ffi.CStr.from_str(path) { .Ok(c) => Shelf.recycle(c) != 0, .Err(_) => false }
-    }
-    a.say(if done { "Moved to Recycle Bin." } else { "Couldn't delete this clip." })
-    a.look()
+/// Asks before these clips are deleted.
+priv fn App.doom(mut a: App, names: Vec<str>) {
+    a.doomed = names.clone()
+    a.p.focus = 0
+    a.p.typing = 0
     a.p.again = true
+}
+
+/// The question lies over everything below the title bar.
+priv fn App.doom_draw(mut a: App, b: Box4) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    let n = a.doomed.len()
+    Ui.rect(b.x, b.y, b.w, b.h, 0.0, 0xA0000000)
+    let d = box4(b.x + (b.w - 360.0) / 2.0, b.y + (b.h - 152.0) / 2.0, 360.0, 152.0)
+    Ui.rect(d.x, d.y, d.w, d.h, 8.0, SURFACE)
+    Ui.border(d.x, d.y, d.w, d.h, 8.0, 1.0, LINE_2)
+    put(d.x + 24.0, d.y + 20.0, d.w - 48.0, 26.0, if n == 1 { "Delete this clip?" } else { "Delete $n clips?" }, 18.0, 600, TEXT)
+    put(d.x + 24.0, d.y + 52.0, d.w - 48.0, 20.0, if n == 1 { "It goes to the Recycle Bin." } else { "They go to the Recycle Bin." }, 13.0, 400, TEXT_2)
+    let half = (d.w - 56.0) / 2.0
+    let yes = a.p.red_button(box4(d.x + 24.0, d.y + 96.0, half, 32.0), "Delete", true)
+    let no = a.p.button(box4(d.x + 32.0 + half, d.y + 96.0, half, 32.0), 0, "Cancel", true)
+    if no || a.p.took(KEY_ESC) || a.p.took(KEY_BACK) { a.doom([]) } else if yes || a.p.took(KEY_ENTER) { a.throw_away() }
+}
+
+priv fn App.throw_away(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    let names = a.doomed.clone()
+    a.doom([])
+    a.next = .None
+    let n = names.len()
+    let kept = 0u64
+    for name in names {
+        a.wait_for(name)
+        let path = a.path(name)
+        if a.open == name {
+            a.reset_levels()
+            a.leave()
+        }
+        Ui.forget(path)
+        let done = provide { std.mem.Arena } {
+            match try std.ffi.CStr.from_str(path) { .Ok(c) => Shelf.recycle(c) != 0, .Err(_) => false }
+        }
+        if !done { kept += 1 }
+    }
+    a.many = false
+    a.picked = []
+    a.say(if kept == 0 { if n == 1 { "Moved to Recycle Bin." } else { "Moved $n clips to Recycle Bin." } } else if n == 1 { "Couldn't delete this clip." } else { "Couldn't delete $kept of $n clips." })
+    a.look()
 }
 
 /// The volumes were changed and are not in the clip yet.
@@ -778,6 +812,7 @@ priv fn App.turn(mut a: App, page: Page) needs { Ui, Shelf, Engine } {
     a.end_edit()
     a.many = false
     a.picked = []
+    a.doomed = []
     if a.choosing != .None { let _ = Engine.ask(ASK_KEYS_ON) }
     a.page = page
     a.pane = new_scroll()
@@ -926,6 +961,7 @@ priv fn App.window_draw(mut a: App) needs { Ui, Shelf, Recorder, Release, Engine
     // An open clip needs more room, for the player.
     let room = w >= (if a.open.is_empty() && !a.ed.on { 1000.0f32 } else { 1100.0 })
     let side = if room && a.set.sidebar { SIDE } else { THIN }
+    a.p.covered = !a.doomed.is_empty()
     let (tip, tip_y) = a.sidebar(box4(0.0, TOP, side, h - TOP), room)
     let body = box4(side, TOP, w - side, h - TOP)
     match a.page {
@@ -940,6 +976,8 @@ priv fn App.window_draw(mut a: App) needs { Ui, Shelf, Recorder, Release, Engine
         Ui.border(t.x, t.y, t.w, t.h, 4.0, 1.0, LINE_2)
         put_center(t.x, t.y, t.w, t.h, tip, 12.0, 400, TEXT)
     }
+    a.p.covered = false
+    if !a.doomed.is_empty() { a.doom_draw(box4(0.0, TOP, w, h - TOP)) }
     if !a.ed.on && (a.p.took(KEY_ESC) || a.p.took(KEY_BACK)) {
         if a.many { a.many = false; a.picked = [] } else if a.re.on { a.re.on = false } else if !a.open.is_empty() { a.leave() } else if a.page == .Clips { a.search = "" } else if a.p.typing == FIELD_PHRASE {
             a.phrase = a.set.phrase.clone()
@@ -1130,20 +1168,25 @@ priv fn App.gallery_draw(mut a: App, b: Box4) needs { Ui, Shelf, Engine, Recorde
         return
     }
     if !copy.is_empty() { a.share(copy, 0, 0) }
-    if !gone.is_empty() { a.throw_away(gone) }
+    if !gone.is_empty() { a.doom([gone]) }
     if !show.is_empty() { a.show(show) }
 }
 
 /// Chooses a clip, or not any more.
 priv fn App.pick(mut a: App, name: str) {
-    if a.picked.contains(name) { a.picked.retain { n => n != name } } else if a.picked.len() >= MOST_PIECES { a.say("$MOST_PIECES clips at most.") } else { a.picked.push(name.clone()) }
+    if a.picked.contains(name) { a.picked.retain { n => n != name } } else { a.picked.push(name.clone()) }
 }
 
 priv fn App.pick_bar(mut a: App, b: Box4) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
     Ui.rect(b.x, b.y, b.w, b.h, 8.0, CONTROL)
     Ui.border(b.x, b.y, b.w, b.h, 8.0, 1.0, LINE_2)
     let n = a.picked.len()
-    put(b.x + 16.0, b.y, b.w - 160.0, b.h, if n == 0 { "Click clips in the order you want" } else if n == 1 { "1 clip selected" } else { "$n clips selected" }, 13.0, 400, TEXT)
+    put(b.x + 16.0, b.y, b.w - 260.0, b.h, if n == 0 { "Click the clips you want" } else if n == 1 { "1 clip selected" } else { "$n clips selected" }, 13.0, 400, TEXT)
+    if a.p.button(box4(b.x + b.w - 228.0, b.y + 10.0, 90.0, 32.0), I_DELETE, "Delete", n > 0) || (n > 0 && a.p.took(KEY_DELETE)) {
+        let names = a.picked.clone()
+        a.doom(names)
+        return
+    }
     if !a.p.red_button(box4(b.x + b.w - 130.0, b.y + 10.0, 120.0, 32.0), "Make a video", n > 0) { return }
     let clips = [(name.clone(), 0u32, 0u32) for name in a.picked]
     a.edit(clips, "")
@@ -1329,7 +1372,7 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
     }
     if a.p.button(box4(sx + 16.0, buttons + 40.0 * (rows - 1.0), bw, 32.0), I_DELETE, "Delete", !busy) || (!busy && a.p.took(KEY_DELETE)) {
         let name = a.open.clone()
-        a.throw_away(name)
+        a.doom([name])
         return
     }
 
@@ -2357,7 +2400,7 @@ pub fn show_app(role: Role, set: Settings) -> u8 needs { Ui, Shelf, Recorder, Re
     let a = App {
         p: new_pen(), set: set.clone(), status: no_status(), running: false, starting: 0, clips: [], today: today.date, folder: clips_folder(set),
         data: data_folder(), temp: "${std.sys.Env.var("TEMP") ?? "."}/Blip", voices: "", flyout: flyout, page: .Clips, tab: .Video, devices: [], mics: [], devices_at: 0, device_list: -1, filter: "", search: "", open: "",
-        from: 0, to: 0, volume: 1.0, grab: .Head, resume: false, dragged: 0, full: false, mouse: (0.0, 0.0), still_at: 0, tapped_at: 0, many: false, picked: [], moments: [], marked: "", details: false, ed: new_editor(), list: new_scroll(), gallery: new_scroll(), pane: new_scroll(), take: 0, toast: "", toast_until: 0,
+        from: 0, to: 0, volume: 1.0, grab: .Head, resume: false, dragged: 0, full: false, mouse: (0.0, 0.0), still_at: 0, tapped_at: 0, many: false, picked: [], doomed: [], moments: [], marked: "", details: false, ed: new_editor(), list: new_scroll(), gallery: new_scroll(), pane: new_scroll(), take: 0, toast: "", toast_until: 0,
         write_at: 0, choosing: .None, phrase: set.phrase.clone(), job: .None, next: .None, game: 100, chat: 100, mic: 100, try_chime: false, re: new_reframe(), percent: 0, autostart: Recorder.autostart(2) != 0,
         saw_saved: 0, saw_failed: 0, saw_recorded: 0, saw_rec_failed: 0, free: 0, free_at: 0, looked_at: 0, release: 0, release_percent: 0, fresh: "", version: "", closing: false,
     }

@@ -396,10 +396,10 @@ pub fn Pen.slider(mut p: Pen, x: f32, y: f32, w: f32, at: f32) -> f32 needs { Ui
 
 /// One line of text the user can write in. Says whether it has the keyboard.
 pub fn Pen.field(mut p: Pen, id: u32, b: Box4, mut text: str, hint: str, longest: u64, left: f32) -> bool needs { Ui } {
-    p.counted += 1
+    if !p.covered { p.counted += 1 }
     let mine = p.counted
     if p.hot(b) { Ui.cursor(TEXT_CURSOR) }
-    if (p.now.pressed != 0 && p.hot(b)) || (p.focus_moved && p.focus == mine) { p.typing = id }
+    if (p.now.pressed != 0 && p.hot(b)) || (!p.covered && p.focus_moved && p.focus == mine) { p.typing = id }
     let writing = p.typing == id
     if writing {
         p.typing_at = mine

@@ -83,6 +83,10 @@ app() {
     go restore key,32 wait,500
     state "opening and closing the editor" $((many * 5 + 8)) 7 15 click,236,64 wait,700 click,1020,72 click,300,230 click,560,230 click,1098,698 wait,1200
     go click,236,64 wait,700
+    # A paused video is closed while the window is minimized for a while
+    go click,80,104 wait,500 click,300,230 wait,1000
+    state "clip sleeping and back" $((many * 4 + 5)) 4 15 minimize wait,7000 restore wait,1500
+    go click,236,64 wait,500
     go click,80,148 wait,500
     seen "recording page"
     go post,2,1 wait,1000

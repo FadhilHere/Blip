@@ -26,7 +26,7 @@ int64_t ui_now(void);    // 100 ns
 void ui_poke(void);      // any thread: something is there to be drawn
 void ui_picture(ID2D1Bitmap1 *picture, D2D1_RECT_F from, D2D1_RECT_F to, float radius); // in real pixels
 int64_t media_due(void); // when the next video frame has to be seen, or INT64_MAX
-void media_frame(void);  // once per frame
+void media_frame(bool iconic); // once per frame
 void media_lost(void);   // before the device goes
 void media_stop(void);
 extern "C" void logf_(const char *format, ...);
@@ -777,7 +777,7 @@ extern "C" int32_t bu_begin(BuInput *in) {
     ui_frame++;
     last_frame = ui_now();
     watch_memory();
-    media_frame();
+    media_frame(iconic);
 
     in->mods = mods();
     if (event_count) {

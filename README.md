@@ -70,6 +70,8 @@ Press **F9** to start and **F9** to stop. A red dot on the logo shows that Blip 
 
 Only joining clips? That takes seconds and loses no quality.
 
+**Cleaning up?** Click **Select**, pick what you no longer need and click **Delete**. It all goes to the Recycle Bin.
+
 **Long recording?** Press **F10** or say "clip that" when something good happens. Blip marks the moment, so later you can jump to it or make a video from all your moments in one click.
 
 ## Game, chat and mic, each with its own volume
