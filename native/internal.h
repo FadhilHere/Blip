@@ -14,7 +14,10 @@ int64_t now(void);
 void logf_(const char *format, ...);
 HMONITOR game_monitor(void);
 HMONITOR primary_monitor(void);
+void control_rec(void);
+BOOL ring_there(void); // something is captured, for the replay or for a recording
 BOOL recording(void); // video of the last moments is there to be saved
+uint32_t bc_record_state(void);
 
 // Sound frames are numbered by time: frame n was heard at n / 48000 seconds.
 enum { FROM_PC = 0, FROM_MIC = 1 };
@@ -28,11 +31,17 @@ BOOL set_shape(const wchar_t *path, uint32_t wide, uint32_t high);
 #define BC_CHAT "Chat"
 #define BC_MIC "Mic"
 typedef struct { const char *name; uint32_t volume; } BcMark; // 256 is as recorded
+typedef struct Tape Tape; // a recording being written
+Tape *tape_open(const wchar_t *path, uint32_t codec); // in place of a short MP4 with the same tracks
+BOOL tape_add(Tape *t, uint32_t track, const uint8_t *data, uint32_t size, int64_t from, int64_t to, BOOL key); // 100 ns
+BOOL tape_close(Tape *t);
+BOOL mend(const wchar_t *path, uint32_t drop); // a recording in fragments becomes an ordinary MP4; without these sound tracks
 BOOL finish_clip(const wchar_t *path, uint32_t wide, uint32_t high, const BcMark *marks, int count); // shape and sound tracks
 
 // The microphone without its noise.
 typedef struct Cleaner Cleaner;
-Cleaner *clean_open(int64_t from, int64_t to);
+Cleaner *clean_open(int64_t at);
+void clean_learn(Cleaner *c, int64_t from, int64_t to);
 void clean_next(Cleaner *c, float *out, int frames);
 void clean_close(Cleaner *c);
 
@@ -50,6 +59,8 @@ extern char phrase[128];
 BOOL voice_on(void);
 
 void overlay_open(void);
+void overlay_rec(BOOL on); // a recording has started or ended
+void overlay_rec_began(void);
 void overlay_close(void);
 
 BOOL voice_open(void);

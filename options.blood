@@ -93,6 +93,8 @@ pub struct Options {
     pub stats: u32,
     /// The rest is for tests. This one saves one clip after this many seconds and quits. 0 is off.
     pub self_test: u32,
+    /// Records too, twice as long.
+    pub test_record: bool,
     pub sign_everywhere: bool,
     pub log_heard: bool,
     pub test_mic: str,
@@ -110,7 +112,7 @@ pub fn default_settings() -> Settings {
 }
 
 pub fn defaults(set: Settings) -> Options {
-    Options { set: set.clone(), role: .Start, patient: false, reshape: "", stats: 60, self_test: 0, sign_everywhere: false, log_heard: false, test_mic: "", test_pc: "" }
+    Options { set: set.clone(), role: .Start, patient: false, reshape: "", stats: 60, self_test: 0, test_record: false, sign_everywhere: false, log_heard: false, test_mic: "", test_pc: "" }
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -213,6 +215,7 @@ pub fn parse(args: Vec<str>, saved: Settings) -> Options fails { BadOption } {
             "--no-voice" => o.set.voice = false,
             "--raw-mic" => o.set.clean_mic = false,
             "--sign-everywhere" => o.sign_everywhere = true,
+            "--test-record" => o.test_record = true,
             "--log-heard" => o.log_heard = true,
             _ => {
                 if !name.starts_with("--") { fail .Unknown { name: name } }

@@ -66,6 +66,10 @@ extern service Engine {
     fn say(text: std.ffi.CStr) = "bc_say"
     fn next_event() -> i32 = "bc_next_event"
     fn save(path: std.ffi.CStr, seconds: u32) -> i32 = "bc_save"
+    fn record(path: std.ffi.CStr) -> i32 = "bc_record"
+    fn record_end() = "bc_record_end"
+    fn record_state() -> u32 = "bc_record_state"
+    fn recover(folder: std.ffi.CStr) = "bc_recover"
     fn stats(mut out: EngineStats) = "bc_stats"
     fn stop() = "bc_stop"
     fn log_open(path: std.ffi.CStr) = "bc_log_open"
@@ -84,6 +88,12 @@ const EVENT_SAVE_FAILED: i32 = 3
 const EVENT_STATS: i32 = 4
 const EVENT_HEARD: i32 = 5
 const EVENT_RELOAD: i32 = 6
+const EVENT_RECORD: i32 = 7
+const EVENT_RECORDED: i32 = 8
+const EVENT_RECORD_FAILED: i32 = 9
+
+const REC_NONE: u32 = 0
+const REC_ON: u32 = 1
 
 /// What became of something that was heard.
 pub const HEARD_OTHER: u32 = 0
@@ -99,6 +109,8 @@ const SIGN_FAILED: u32 = 4
 const SAVE_PAUSE_NS: u64 = 2_000_000_000
 /// People repeat themselves when nothing seems to happen.
 const VOICE_PAUSE_NS: u64 = 8_000_000_000
+/// A key pressed twice by accident would end a recording right away.
+const RECORD_PAUSE_NS: u64 = 1_000_000_000
 
 priv fn text_of(buffer: Vec<u8>, length: i32) -> str {
     if length <= 0 { return "" }
@@ -179,19 +191,19 @@ pub fn game_folder(game: str) -> str {
 }
 
 /// The name of a clip. `taken` is how many clips of this second exist already.
-pub fn clip_name(game: str, at: std.time.DateTime, taken: u64) -> str {
+pub fn clip_name(game: str, at: std.time.DateTime, taken: u64, recording: bool) -> str {
     let name = "$game ${std.time.format_civil(at, "%Y-%m-%d %H-%M-%S")}"
     if taken > 0 { name.push(" (${taken + 1})") }
-    name.push(".mp4")
+    name.push(if recording { " recording.mp4" } else { ".mp4" })
     name
 }
 
-priv fn new_path(folder: str, game: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+priv fn new_path(folder: str, game: str, recording: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(folder)?
     let at = std.time.local(std.sys.Clock.wall())?
     let taken = 0u64
-    while std.sys.Fs.exists("$folder/${clip_name(game, at, taken)}")? { taken += 1 }
-    "$folder/${clip_name(game, at, taken)}"
+    while std.sys.Fs.exists("$folder/${clip_name(game, at, taken, recording)}")? { taken += 1 }
+    "$folder/${clip_name(game, at, taken, recording)}"
 }
 
 /// The app shows which clips were asked for by voice. Losing this list loses nothing important.
@@ -222,11 +234,24 @@ pub fn clips_folder(s: Settings) -> str needs { std.sys.Env } {
     if s.folder.is_empty() { "${std.sys.Env.var("USERPROFILE") ?? "."}/Videos/Blip" } else { s.folder.clone() }
 }
 
+/// Starts to write all that happens from now on into one file.
+priv fn start_recording(folder: str, game_folders: bool) -> bool needs { Engine, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let title: Vec<u8> = std.Vec.filled(64, 0u8)
+    let game = name_part(text_of(title, Engine.game(mut title)))
+    let path = new_path(if game_folders { "$folder/${game_folder(game)}" } else { folder.clone() }, game, true)?
+    provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(path) {
+            .Ok(c) => Engine.record(c) != 0,
+            .Err(_) => false,
+        }
+    }
+}
+
 /// Starts to save a clip. Says whether there was something to save.
 priv fn save(folder: str, game_folders: bool, seconds: u32, by_voice: bool) -> bool needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
     let title: Vec<u8> = std.Vec.filled(64, 0u8)
     let game = name_part(text_of(title, Engine.game(mut title)))
-    let path = new_path(if game_folders { "$folder/${game_folder(game)}" } else { folder.clone() }, game)?
+    let path = new_path(if game_folders { "$folder/${game_folder(game)}" } else { folder.clone() }, game, false)?
     if by_voice { remember_voice(path) }
     provide { std.mem.Arena } {
         match try std.ffi.CStr.from_str(path) {
@@ -351,12 +376,19 @@ priv fn record(o: Options) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.
     }
     log(if set.replay { "Blip is on. It keeps the last ${set.seconds} seconds." } else { "Blip is on, with the replay off." })
     Engine.sign(SIGN_READY)
+    provide { std.mem.Arena } { if (try std.ffi.CStr.from_str(folder)) is .Ok(c) { Engine.recover(c) } }
     let zero = EngineStats { private_bytes: 0, working_set: 0, ring_bytes: 0, cpu_ms: 0, ring_ms: 0, handles: 0, frames: 0, fresh: 0, late: 0, refused: 0, sessions: 0, rebuilds: 0 }
     let last_cpu = 0u64
     let last_time = std.sys.Clock.now()
     let last_save: Option<u64> = .None
     let result = 0u8
     let again = false
+    let last_record: Option<u64> = .None
+    // Settings that need a new start wait for the recording to end.
+    let waiting = false
+    // With the replay off, a new start gives back the memory a recording took.
+    let used = false
+    let looks = 0u32
     loop {
         let event = Engine.next_event()
         let now = std.sys.Clock.now()
@@ -366,6 +398,32 @@ priv fn record(o: Options) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.
             log(stats_line(s, s.cpu_ms - last_cpu, (now - last_time) / 1_000_000))
             last_cpu = s.cpu_ms
             last_time = now
+            looks += 1
+            if used && Engine.record_state() == REC_NONE { again = true; break }
+            if o.test_record && looks == 2 { Engine.record_end() }
+        }
+        if event == EVENT_RECORD || (o.test_record && last_record.is_none()) {
+            let soon = if last_record is .Some(t) { now - t < RECORD_PAUSE_NS } else { false }
+            if !soon {
+                let state = Engine.record_state()
+                if state == REC_ON {
+                    last_record = .Some(now)
+                    Engine.record_end()
+                } else if state == REC_NONE {
+                    last_record = .Some(now)
+                    let started = start_recording(folder, set.game_folders) catch { std.sys.IoError { .. } => false }
+                    log(if started { "Recording." } else { "Could not start a recording." })
+                    if !started { Engine.sign(SIGN_FAILED) }
+                }
+            }
+        }
+        if event == EVENT_RECORDED || event == EVENT_RECORD_FAILED {
+            let good = event == EVENT_RECORDED
+            Engine.sign(if good { SIGN_SAVED } else { SIGN_FAILED })
+            log(if good { "Recording saved." } else { "The recording could not be saved." })
+            if o.test_record { result = if good { 0 } else { 1 }; break }
+            used = !set.replay
+            if waiting { again = true; break }
         }
         let asked = event == EVENT_HEARD && asked_by_voice(set.phrase, o.log_heard)
         if event == EVENT_SAVE || asked || (testing && event == EVENT_STATS && last_save.is_none()) {
@@ -385,7 +443,7 @@ priv fn record(o: Options) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.
         } else if event == EVENT_SAVED {
             Engine.sign(SIGN_SAVED)
             log("Clip saved.")
-            if testing { break }
+            if testing && last_record.is_none() { break }
         } else if event == EVENT_SAVE_FAILED {
             Engine.sign(SIGN_FAILED)
             log("The clip could not be saved.")
@@ -396,6 +454,10 @@ priv fn record(o: Options) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.
             if new.phrase == set.phrase && Engine.update(config_of(changed)) != 0 {
                 set = new
                 folder = clips_folder(set)
+                waiting = false
+            } else if Engine.record_state() != REC_NONE {
+                log("The new settings wait for the recording to end.")
+                waiting = true
             } else {
                 again = true
                 break
@@ -448,8 +510,9 @@ test "clip names sort by time and never repeat" {
         date: std.time.Date { year: 2026, month: 12, day: 31 },
         time: std.time.TimeOfDay { hour: 20, minute: 5, second: 9, nano: 0 },
     }
-    assert clip_name("VALORANT", at, 0) == "VALORANT 2026-12-31 20-05-09.mp4"
-    assert clip_name("Desktop", at, 1) == "Desktop 2026-12-31 20-05-09 (2).mp4"
+    assert clip_name("VALORANT", at, 0, false) == "VALORANT 2026-12-31 20-05-09.mp4"
+    assert clip_name("VALORANT", at, 0, true) == "VALORANT 2026-12-31 20-05-09 recording.mp4"
+    assert clip_name("Desktop", at, 1, false) == "Desktop 2026-12-31 20-05-09 (2).mp4"
 }
 
 test "game titles become file names" {

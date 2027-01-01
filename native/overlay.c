@@ -15,6 +15,7 @@
 static HWND window;
 static int state = BC_SIGN_OFF, drawn = -1;
 static RECT shown_on;
+static volatile LONG rec;       // a red dot says so
 
 static float clampf(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 
@@ -48,7 +49,7 @@ static void over(float *p, float r, float g, float b, float a) { // premultiplie
     p[3] = p[3] * (1 - a) + a;
 }
 
-static void draw(int sign, int size, uint32_t *pixels) {
+static void draw(int sign, BOOL red, int size, uint32_t *pixels) {
     float unit = size / 5.2f, soft = 1 / unit; // one pixel, for smooth edges
     for (int py = 0; py < size; py++) {
         for (int px = 0; px < size; px++) {
@@ -68,7 +69,12 @@ static void draw(int sign, int size, uint32_t *pixels) {
                                   : min(segment(bx, by, -0.34f, -0.34f, 0.34f, 0.34f), segment(bx, by, 0.34f, -0.34f, -0.34f, 0.34f));
                 over(p, 1, 1, 1, clampf(0.5f - (mark - 0.13f) / soft));
             }
-            float all = sign == BC_SIGN_READY ? 0.6f : 1;
+            if (red) {
+                float disc = hypotf(x - 1.25f, y + 1.35f);
+                over(p, 0, 0, 0, 0.7f * clampf(0.5f - (disc - 0.84f) / soft));
+                over(p, 0.95f, 0.16f, 0.18f, clampf(0.5f - (disc - 0.62f) / soft));
+            }
+            float all = sign != BC_SIGN_READY ? 1 : red ? 0.85f : 0.6f;
             uint32_t a = (uint32_t)(p[3] * all * 255 + 0.5f), r = (uint32_t)(p[0] * all * 255 + 0.5f),
                      g = (uint32_t)(p[1] * all * 255 + 0.5f), b = (uint32_t)(p[2] * all * 255 + 0.5f);
             pixels[py * size + px] = a << 24 | r << 16 | g << 8 | b;
@@ -117,13 +123,16 @@ static void update(void) {
     // Once for each game, not each time the user comes back to it.
     static HWND greeted;
     HWND front = GetForegroundWindow();
-    if (monitor && front != greeted && recording()) {
+    if (monitor && front != greeted && cfg.replay && recording()) {
         greeted = front;
         play_sound(BC_SIGN_READY);
     }
     BOOL event = cfg.sign != BC_SHOW_NEVER && (state == BC_SIGN_SAVING || state == BC_SIGN_SAVED || state == BC_SIGN_FAILED);
     // The ready sign only belongs over a game, and only when it is true. The result of a save is worth showing anywhere.
-    BOOL show = event || (state == BC_SIGN_READY && cfg.sign == BC_SHOW_ALWAYS && (monitor || cfg.sign_everywhere) && recording());
+    BOOL red = rec != 0;
+    BOOL show = event || (state == BC_SIGN_READY && recording() && (red ? cfg.sign != BC_SHOW_NEVER :
+                          cfg.replay && cfg.sign == BC_SHOW_ALWAYS && (monitor || cfg.sign_everywhere)));
+    int look = state | red << 4;
     BOOL game = monitor != NULL;
     if (!monitor) monitor = primary_monitor();
     MONITORINFO info = {.cbSize = sizeof info};
@@ -136,7 +145,7 @@ static void update(void) {
         return;
     }
     // The size too: a game may change the resolution after it took the screen.
-    if (drawn == state && EqualRect(&shown_on, &r)) {
+    if (drawn == look && EqualRect(&shown_on, &r)) {
         explain(game, TRUE, r);
         raise_sign();
         return;
@@ -149,7 +158,7 @@ static void update(void) {
     HBITMAP image = CreateDIBSection(dc, &bitmap, DIB_RGB_COLORS, (void **)&pixels, NULL, 0);
     if (image) {
         HGDIOBJ old = SelectObject(dc, image);
-        draw(state, size, pixels);
+        draw(state, red, size, pixels);
         POINT to = {cfg.sign_corner & 1 ? r.right - size - edge : r.left + edge, cfg.sign_corner & 2 ? r.bottom - size - edge : r.top + edge};
         POINT from = {0, 0};
         SIZE area = {size, size};
@@ -158,7 +167,7 @@ static void update(void) {
         SelectObject(dc, old);
         DeleteObject(image);
         raise_sign();
-        drawn = state;
+        drawn = look;
         shown_on = r;
     }
     DeleteDC(dc);
@@ -181,8 +190,18 @@ void bc_sign(uint32_t sign) {
     update();
 }
 
+// Also from the thread that writes it. The sign follows within a second.
+void overlay_rec(BOOL on) { InterlockedExchange(&rec, on); }
+
+// On the main thread, when a recording has started.
+void overlay_rec_began(void) {
+    if (!window) return;
+    play_sound(BC_SIGN_READY);
+    update();
+}
+
 void overlay_open(void) {
-    if (cfg.sign == BC_SHOW_NEVER && cfg.sound == BC_SOUND_NEVER) return;
+    if (window || (cfg.sign == BC_SHOW_NEVER && cfg.sound == BC_SOUND_NEVER)) return;
     WNDCLASSW class = {.lpfnWndProc = on_message, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"BlipSign"};
     RegisterClassW(&class);
     // Never takes the keyboard or the mouse from the game.

@@ -1,4 +1,4 @@
-// Takes hum, hiss and fans out of the microphone. Runs while a clip is written, so it costs nothing during the game.
+// Takes hum, hiss and fans out of the microphone. Runs only while a file is written.
 // What is there in the quietest quarter of a clip is noise; each frequency is turned down by how little it stands out.
 #define WIN32_LEAN_AND_MEAN
 #include <math.h>
@@ -14,6 +14,7 @@
 
 struct Cleaner {
     int64_t at;             // the frame the next window starts at
+    BOOL learned;           // else the sound goes through as it is
     int ready, taken;       // finished frames in `out`, and how many of them were given away
     float window[SIZE], turn_re[HOP], turn_im[HOP], noise[BINS], before[BINS], tail[HOP], out[HOP];
     float re[SIZE], im[SIZE];
@@ -55,26 +56,31 @@ static int order(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-static void clean_step(Cleaner *c);
-
-// For the sound from one frame to another. NULL if there is no memory or nothing to learn the noise from.
-Cleaner *clean_open(int64_t from, int64_t to) {
+// For the sound from this frame on.
+Cleaner *clean_open(int64_t at) {
     Cleaner *c = calloc(1, sizeof *c);
-    float *seen = malloc(LOOKS * BINS * sizeof(float));
-    int count = 0;
-    if (!c || !seen) goto fail;
+    if (!c) return NULL;
     for (int i = 0; i < SIZE; i++) c->window[i] = sinf(3.14159265f * ((float)i + 0.5f) / SIZE);
     for (int i = 0; i < HOP; i++) {
         c->turn_re[i] = cosf(6.2831853f * (float)i / SIZE);
         c->turn_im[i] = -sinf(6.2831853f * (float)i / SIZE);
     }
+    c->at = at - HOP; // the first half window only fills the tail
+    return c;
+}
+
+// Learns the noise from the sound between two frames. If there is too little of it, all stays as it was.
+void clean_learn(Cleaner *c, int64_t from, int64_t to) {
+    float *seen = malloc(LOOKS * BINS * sizeof(float));
+    int count = 0;
+    if (!c || !seen || to - from < SIZE * 20) goto done;
     for (int i = 0; i < LOOKS; i++) {
         look(c, from + (to - from - SIZE) * i / LOOKS);
         float all = 0;
         for (int b = 0; b < BINS; b++) all += seen[b * LOOKS + count] = c->re[b] * c->re[b] + c->im[b] * c->im[b];
         if (all > 1e-9f) count++; // a muted or unplugged microphone says nothing about noise
     }
-    if (count < 40) goto fail;
+    if (count < 40) goto done;
     for (int b = 0; b < BINS; b++) {
         qsort(seen + b * LOOKS, (size_t)count, sizeof(float), order);
         // From the quietest looks to the average. Hiss varies a lot (a tenth of the looks is below 0.105 of its average, a
@@ -83,22 +89,16 @@ Cleaner *clean_open(int64_t from, int64_t to) {
         float varies = min((quarter / tenth - 1) / 1.73f, 1);
         c->noise[b] = quarter * (1 + 2.47f * varies);
     }
+    c->learned = TRUE;
+done:
     free(seen);
-    c->at = from - HOP; // the first half window only fills the tail
-    clean_step(c);
-    c->taken = HOP;
-    return c;
-fail:
-    free(seen);
-    free(c);
-    return NULL;
 }
 
 void clean_close(Cleaner *c) { free(c); }
 
 static void clean_step(Cleaner *c) {
     look(c, c->at);
-    for (int b = 0; b < BINS; b++) {
+    for (int b = 0; c->learned && b < BINS; b++) {
         // Ephraim and Malah: following how much stood out a moment ago keeps the rest from twittering.
         float power = c->re[b] * c->re[b] + c->im[b] * c->im[b], now_ = power / c->noise[b];
         float stands = 0.9f * c->before[b] + 0.1f * max(now_ - 1, 0);
@@ -127,6 +127,10 @@ static void clean_step(Cleaner *c) {
 
 // The next frames, in order from where it was opened.
 void clean_next(Cleaner *c, float *out, int frames) {
+    if (!c->ready) {
+        clean_step(c);
+        c->taken = HOP;
+    }
     while (frames > 0) {
         if (c->taken == c->ready) clean_step(c);
         int n = min(frames, c->ready - c->taken);

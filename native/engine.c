@@ -96,7 +96,8 @@ HRESULT WINAPI CreateDirect3D11DeviceFromDXGIDevice(IDXGIDevice *device, IInspec
 BcConfig cfg;
 static volatile LONG stopping;
 HANDLE stop_event;
-static HANDLE video_thread, audio_thread;
+static HANDLE video_thread, audio_thread, reel_thread;
+static uint32_t keep; // seconds of replay in memory
 static volatile LONG saves_running;
 
 int64_t now(void) {
@@ -237,7 +238,7 @@ static void ring_push(const Format *format, int64_t pts, BOOL key, const uint8_t
     AcquireSRWLockExclusive(&ring_lock);
     if (key) {
         // Playback starts on a keyframe, so only whole groups go.
-        int64_t oldest = pts - (int64_t)cfg.seconds * SECOND;
+        int64_t oldest = pts - (int64_t)keep * SECOND;
         for (;;) {
             uint32_t next = 1;
             while (next < ring_count && !ring_at(next)->key) next++;
@@ -658,7 +659,7 @@ static BOOL chat_room(BOOL wanted) {
         chat.data = NULL;
         ReleaseSRWLockExclusive(&sound_lock);
     } else if (wanted && !chat.data) {
-        int64_t size = (int64_t)(cfg.seconds + 10) * RATE;
+        int64_t size = (int64_t)(keep + 10) * RATE;
         int16_t *data = VirtualAlloc(NULL, (size_t)size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         AcquireSRWLockExclusive(&sound_lock);
         chat.size = size;
@@ -790,7 +791,7 @@ static DWORD WINAPI audio_main(void *unused) {
 }
 
 static BOOL track_alloc(Track *t) {
-    t->size = (int64_t)(cfg.seconds + 10) * RATE;
+    t->size = (int64_t)(keep + 10) * RATE;
     t->data = VirtualAlloc(NULL, (size_t)(t->size * t->channels) * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     t->next = t->first = to_frame(now());
     return t->data != NULL;
@@ -1630,7 +1631,10 @@ static HRESULT write_mp4(const wchar_t *final, const Packet *packets, uint32_t c
     }
     TRY(IMFSinkWriter_BeginWriting(writer));
 
-    if (cfg.mic && cfg.clean_mic) cleaner = clean_open(from, from + all);
+    if (cfg.mic && cfg.clean_mic) {
+        cleaner = clean_open(from);
+        clean_learn(cleaner, from, from + all);
+    }
     for (uint32_t i = 0; i < count; i++) {
         const Packet *p = &packets[i];
         // A dropped frame stays on screen until the next one.
@@ -1752,7 +1756,422 @@ int32_t bc_save(const char *path, uint32_t seconds) {
     return 0;
 }
 
+// ---- Recording -------------------------------------------------------------------------------------------
+// Takes the packets out of the replay as they come, so the screen is never encoded twice. The file is written in
+// fragments, each complete in itself: when the PC dies, all but the last seconds are there. At the end it becomes an
+// ordinary MP4, in place, see mend().
+
+#define LAG (2 * SECOND) // behind the present: by then the sound is there and our own chime is out of it
+#define GAP (10 * SECOND) // the PC slept; the recording goes on in another file
+
+static volatile LONG reel_state, reel_ending; // BC_REC_..., and the wish to end
+static volatile int64_t reel_began, reel_ended, reel_length;
+static volatile uint64_t reel_bytes;
+static volatile LONG count_recorded, count_rec_failed;
+static wchar_t reel_path[1024];
+
+typedef struct {
+    Tape *tape;
+    IMFTransform *aac[1 + STEMS];
+    int64_t packets[1 + STEMS]; // that came out of each
+    wchar_t final[1040], path[1080];
+    const Format *format;
+    int stems[STEMS], stem_count; // the tracks after the mix
+    BOOL any[STEMS];              // there was something to hear
+    uint32_t volumes[STEMS];
+    int64_t base, from, heard;    // time of the first frame; that as a sound frame; frames written since
+    int64_t learned;              // when the noise of the microphone was learned
+    Cleaner *cleaner;
+    int16_t *sound;
+    float *clean;
+    int part;
+} Reel;
+
+enum { REEL_BLOCK = RATE / 10 };
+static const char *const stem_names[STEMS] = {BC_GAME, BC_CHAT, BC_MIC};
+
+static const GUID aac_encoder = {0x93af0c51, 0x2275, 0x45d2, {0xa3, 0x5b, 0xf2, 0xba, 0x21, 0xca, 0xed, 0x00}};
+
+static BOOL reel_release(Reel *r) {
+    BOOL good = r->tape && tape_close(r->tape);
+    r->tape = NULL;
+    for (int i = 0; i <= STEMS; i++) RELEASE(r->aac[i]);
+    clean_close(r->cleaner);
+    r->cleaner = NULL;
+    return good;
+}
+
+static HRESULT reel_open(Reel *r, const Packet *first) {
+    const Format *f = first->format;
+    int64_t base = first->pts;
+    HRESULT hr;
+    int where = 0;
+    DWORD v, a[1 + STEMS];
+    IMFSinkWriter *writer = NULL;
+    IMFMediaType *video = NULL, *aac = NULL, *pcm = NULL;
+    r->format = f;
+    r->base = base;
+    r->from = to_frame(base);
+    r->heard = r->learned = 0;
+    memset(r->any, 0, sizeof r->any);
+    // "… recording.mp4", then "… part 2 recording.mp4"
+    const wchar_t *tail = wcsstr(reel_path, L" recording.mp4");
+    if (++r->part == 1 || !tail) wcscpy_s(r->final, 1040, reel_path);
+    else _snwprintf_s(r->final, 1040, _TRUNCATE, L"%.*s part %d%s", (int)(tail - reel_path), reel_path, r->part, tail);
+    _snwprintf_s(r->path, 1080, _TRUNCATE, L"%s.unfinished.mp4", r->final);
+
+    // First a short MP4 from Media Foundation, whose description of the tracks is then used.
+    TRY(MFCreateSinkWriterFromURL(r->path, NULL, NULL, &writer));
+    TRY(MFCreateMediaType(&video));
+    set_video(video, f);
+    IMFMediaType_SetGUID(video, &MF_MT_SUBTYPE, subtype_of(f->codec));
+    IMFMediaType_SetUINT32(video, &MF_MT_AVG_BITRATE, f->bitrate);
+    if (f->header_size) IMFMediaType_SetBlob(video, &MF_MT_MPEG_SEQUENCE_HEADER, f->header, f->header_size);
+    TRY(IMFSinkWriter_AddStream(writer, video, &v));
+    TRY(IMFSinkWriter_SetInputMediaType(writer, v, video, NULL));
+    TRY(audio_type(&MFAudioFormat_PCM, RATE * 4, &pcm));
+    for (int i = 0; i <= r->stem_count; i++) {
+        RELEASE(aac);
+        TRY(audio_type(&MFAudioFormat_AAC, !i ? 24000 : r->stems[i - 1] == GAME ? 20000 : 16000, &aac)); // as in clips
+        TRY(IMFSinkWriter_AddStream(writer, aac, &a[i]));
+        TRY(IMFSinkWriter_SetInputMediaType(writer, a[i], pcm, NULL));
+        TRY(CoCreateInstance(&aac_encoder, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&r->aac[i]));
+        TRY(IMFTransform_SetInputType(r->aac[i], 0, pcm, 0));
+        TRY(IMFTransform_SetOutputType(r->aac[i], 0, aac, 0));
+        r->packets[i] = 0;
+    }
+    TRY(IMFSinkWriter_BeginWriting(writer));
+    TRY(add_sample(writer, v, 0, SECOND / f->fps, TRUE, (uint8_t *)first->chunk + first->offset, first->size));
+    memset(r->sound, 0, REEL_BLOCK * 4);
+    for (int i = 0; i <= r->stem_count; i++) TRY(add_sample(writer, a[i], 0, REEL_BLOCK * SECOND / RATE, FALSE, r->sound, REEL_BLOCK * 4));
+    TRY(IMFSinkWriter_Finalize(writer));
+    RELEASE(writer);
+    r->tape = tape_open(r->path, f->codec);
+    TRY(r->tape ? S_OK : E_FAIL);
+    if (cfg.mic && cfg.clean_mic) r->cleaner = clean_open(r->from);
+done:
+    RELEASE(writer);
+    RELEASE(video);
+    RELEASE(aac);
+    RELEASE(pcm);
+    if (FAILED(hr)) {
+        logf_("The recording can't be written, line %d: 0x%08lx", where, hr);
+        reel_release(r);
+        DeleteFileW(r->path); // nothing is in it yet
+    }
+    return hr;
+}
+
+static HRESULT reel_aac(Reel *r, int track, const int16_t *sound, int frames) {
+    HRESULT hr = S_OK;
+    int where = 0;
+    IMFMediaBuffer *buffer = NULL;
+    IMFSample *sample = NULL;
+    BYTE *data;
+    DWORD size;
+    if (frames) {
+        TRY(MFCreateMemoryBuffer(frames * 4, &buffer));
+        TRY(IMFMediaBuffer_Lock(buffer, &data, NULL, NULL));
+        memcpy(data, sound, frames * 4);
+        IMFMediaBuffer_Unlock(buffer);
+        IMFMediaBuffer_SetCurrentLength(buffer, frames * 4);
+        TRY(MFCreateSample(&sample));
+        IMFSample_AddBuffer(sample, buffer);
+        IMFSample_SetSampleTime(sample, r->heard * SECOND / RATE);
+        IMFSample_SetSampleDuration(sample, frames * SECOND / RATE);
+        TRY(IMFTransform_ProcessInput(r->aac[track], 0, sample, 0));
+    } else TRY(IMFTransform_ProcessMessage(r->aac[track], MFT_MESSAGE_COMMAND_DRAIN, 0));
+    for (;;) {
+        RELEASE(sample);
+        RELEASE(buffer);
+        TRY(MFCreateMemoryBuffer(8192, &buffer));
+        TRY(MFCreateSample(&sample));
+        IMFSample_AddBuffer(sample, buffer);
+        MFT_OUTPUT_DATA_BUFFER out = {.pSample = sample};
+        DWORD state;
+        hr = IMFTransform_ProcessOutput(r->aac[track], 0, 1, &out, &state);
+        if (out.pEvents) IMFCollection_Release(out.pEvents);
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+            hr = S_OK;
+            break;
+        }
+        TRY(hr);
+        TRY(IMFMediaBuffer_Lock(buffer, &data, NULL, &size));
+        int64_t at = r->packets[track]++;
+        BOOL good = tape_add(r->tape, 1 + track, data, size, at * 1024 * SECOND / RATE, (at + 1) * 1024 * SECOND / RATE, TRUE);
+        IMFMediaBuffer_Unlock(buffer);
+        TRY(good ? S_OK : HRESULT_FROM_WIN32(GetLastError() ? GetLastError() : ERROR_WRITE_FAULT));
+    }
+done:
+    (void)where;
+    RELEASE(sample);
+    RELEASE(buffer);
+    return hr;
+}
+
+// The sound up to this time.
+static HRESULT reel_sound(Reel *r, int64_t until) {
+    HRESULT hr = S_OK;
+    int64_t all = to_frame(until) - r->from;
+    while (SUCCEEDED(hr) && r->heard < all) {
+        int n = (int)min(REEL_BLOCK, all - r->heard);
+        int64_t at = r->from + r->heard;
+        if (r->cleaner) {
+            // What was heard in the last minute tells best what is noise now.
+            if (!r->learned || at - r->learned > 30 * RATE) {
+                clean_learn(r->cleaner, at - (int64_t)min(keep, 60) * RATE, at + RATE);
+                r->learned = at;
+            }
+            clean_next(r->cleaner, r->clean, n);
+        }
+        memset(r->sound, 0, REEL_BLOCK * 4);
+        for (int k = 0; k < STEMS; k++) {
+            int16_t *one = r->sound + (k + 1) * REEL_BLOCK * 2;
+            sound_part(k, at, one, n, r->cleaner ? r->clean : NULL);
+            if (!r->any[k]) r->any[k] = sound_any(k, at, at + n);
+        }
+        for (int k = 0; k < n * 2; k++) {
+            int sum = 0;
+            for (int j = 0; j < STEMS; j++) sum += r->sound[(j + 1) * REEL_BLOCK * 2 + k] * (int)r->volumes[j] / 100;
+            r->sound[k] = (int16_t)min(max(sum, -32768), 32767);
+        }
+        for (int k = 0; k <= r->stem_count && SUCCEEDED(hr); k++)
+            hr = reel_aac(r, k, r->sound + (k ? r->stems[k - 1] + 1 : 0) * REEL_BLOCK * 2, n);
+        r->heard += n;
+    }
+    return hr;
+}
+
+static HRESULT reel_video(Reel *r, const Packet *p, int64_t until) {
+    BOOL good = tape_add(r->tape, 0, (uint8_t *)p->chunk + p->offset, p->size, p->pts - r->base, until - r->base, p->key);
+    return good ? S_OK : HRESULT_FROM_WIN32(GetLastError() ? GetLastError() : ERROR_WRITE_FAULT);
+}
+
+// Ends a file. FALSE if nothing of it could be kept.
+static BOOL reel_close(Reel *r) {
+    if (!r->tape) return FALSE;
+    for (int i = 0; i <= r->stem_count; i++) reel_aac(r, i, NULL, 0);
+    if (!reel_release(r)) logf_("The end of the recording could not be written."); // the rest is good
+    BcMark marks[1 + STEMS] = {{"All", 256}};
+    int count = 1;
+    uint32_t drop = 0;
+    for (int i = 0; i < r->stem_count; i++) {
+        int k = r->stems[i];
+        if (r->any[k]) marks[count++] = (BcMark){stem_names[k], r->volumes[k] * 256 / 100};
+        else drop |= 2u << i;
+    }
+    if (count < 3) { // one source is the same as the mix
+        for (int i = 0; i < r->stem_count; i++) drop |= 2u << i;
+        count = 0;
+    }
+    if (!mend(r->path, drop)) return FALSE;
+    if (!finish_clip(r->path, cfg.shape_wide, cfg.shape_high, marks, count)) logf_("The recording could not get its shape and track names.");
+    if (MoveFileExW(r->path, r->final, MOVEFILE_REPLACE_EXISTING)) return TRUE;
+    logf_("The recording could not get its name: %lu", GetLastError());
+    return FALSE;
+}
+
+static BOOL disk_low(void) {
+    wchar_t folder[1024];
+    ULARGE_INTEGER left;
+    wcscpy_s(folder, 1024, reel_path);
+    wchar_t *slash = max(wcsrchr(folder, L'/'), wcsrchr(folder, L'\\'));
+    if (slash) slash[1] = 0;
+    return GetDiskFreeSpaceExW(folder, &left, NULL, NULL) && left.QuadPart < 500ull << 20;
+}
+
+static DWORD WINAPI reel_main(void *unused) {
+    (void)unused;
+    enum { MOST = 512 };
+    Reel r = {.sound = malloc(REEL_BLOCK * 4 * (1 + STEMS)), .clean = malloc(REEL_BLOCK * sizeof(float)),
+              .volumes = {cfg.pc_volume, cfg.pc_volume, cfg.mic_volume}};
+    Packet *got = malloc(MOST * sizeof *got), held = {0}; // a packet waits for the next one, which tells how long it shows
+    int good = 0, bad = 0;
+    int64_t last = 0, step = SECOND / cfg.fps;
+    for (int k = 0; cfg.tracks && k < STEMS; k++) if (r.volumes[k]) r.stems[r.stem_count++] = k;
+    if (r.stem_count < 2) r.stem_count = 0;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    BOOL over = !r.sound || !r.clean || !got, broken = over;
+    for (uint32_t turn = 1; !over; turn++) {
+        Sleep(200);
+        if (!reel_ending && turn % 25 == 0 && disk_low()) {
+            logf_("The disk is almost full, so the recording ends.");
+            bc_record_end();
+        }
+        if (!reel_ending && !last && now() - reel_began > 20 * SECOND) {
+            logf_("There is no video to record.");
+            bc_record_end();
+        }
+        int64_t limit = now() - LAG;
+        if (reel_ending && limit >= reel_ended) {
+            limit = reel_ended;
+            over = TRUE;
+        }
+        for (uint32_t count = MOST; count == MOST && !broken;) {
+            count = 0;
+            AcquireSRWLockExclusive(&ring_lock);
+            if (!last && ring_count) { // from the keyframe before the key was pressed
+                for (uint32_t i = 0; i < ring_count && ring_at(i)->pts <= reel_began; i++) if (ring_at(i)->key) last = ring_at(i)->pts - 1;
+                if (!last && ring_at(0)->key) last = ring_at(0)->pts - 1;
+            }
+            uint32_t low = 0, high = ring_count;
+            while (low < high) { // the first one that is new
+                uint32_t middle = (low + high) / 2;
+                if (ring_at(middle)->pts <= last) low = middle + 1; else high = middle;
+            }
+            for (; last && low < ring_count && count < MOST && ring_at(low)->pts <= limit; low++) {
+                got[count] = *ring_at(low);
+                got[count++].chunk->refs++;
+            }
+            ReleaseSRWLockExclusive(&ring_lock);
+            for (uint32_t i = 0; i < count; i++) {
+                Packet p = got[i];
+                HRESULT hr = S_OK;
+                last = p.pts;
+                if (held.chunk) {
+                    BOOL cut = p.format != r.format || p.pts - held.pts > GAP;
+                    hr = reel_video(&r, &held, cut ? held.pts + step : p.pts);
+                    if (SUCCEEDED(hr)) hr = reel_sound(&r, cut ? held.pts + step : held.pts);
+                    reel_bytes += held.size + (p.pts - held.pts) * (r.stem_count ? 76 : 24) / 10000;
+                    AcquireSRWLockExclusive(&ring_lock);
+                    chunk_release(held.chunk);
+                    ReleaseSRWLockExclusive(&ring_lock);
+                    held.chunk = NULL;
+                    if (cut || FAILED(hr)) {
+                        if (FAILED(hr)) logf_("Recording failed: 0x%08lx", hr);
+                        reel_close(&r) ? good++ : bad++;
+                        // A memory card takes 4 GB in one file, so there it goes on in another.
+                        if (FAILED(hr) && reel_bytes < 0xE0000000) broken = over = TRUE;
+                    }
+                }
+                if (!broken && !r.tape && p.key) {
+                    if (FAILED(reel_open(&r, &p))) broken = over = TRUE, bad++;
+                }
+                if (!broken && r.tape) {
+                    held = p;
+                    reel_length = p.pts - reel_began;
+                } else {
+                    AcquireSRWLockExclusive(&ring_lock);
+                    chunk_release(p.chunk);
+                    ReleaseSRWLockExclusive(&ring_lock);
+                }
+            }
+        }
+    }
+    InterlockedExchange(&reel_state, BC_REC_ENDING);
+    if (held.chunk) {
+        if (r.tape && SUCCEEDED(reel_video(&r, &held, held.pts + step)))
+            reel_sound(&r, held.pts + step);
+        AcquireSRWLockExclusive(&ring_lock);
+        chunk_release(held.chunk);
+        ReleaseSRWLockExclusive(&ring_lock);
+    }
+    int64_t began = now();
+    if (good + bad || r.tape) reel_length = reel_ended - reel_began;
+    if (r.tape) reel_close(&r) ? good++ : bad++;
+    logf_("Recorded %.1f s in %d files, %.1f MB, closed in %lld ms%s", reel_length / 1e7, good, reel_bytes / 1e6, (now() - began) / 10000, bad ? ", with errors" : "");
+    free(r.sound);
+    free(r.clean);
+    free(got);
+    CoUninitialize();
+    InterlockedIncrement(good ? &count_recorded : &count_rec_failed);
+    InterlockedExchange(&reel_state, BC_REC_NONE);
+    overlay_rec(FALSE);
+    tell(good ? BC_EVENT_RECORDED : BC_EVENT_RECORD_FAILED);
+    return 0;
+}
+
+static BOOL capture_start(uint32_t seconds);
+
+int32_t bc_record(const char *path) {
+    if (InterlockedCompareExchange(&reel_state, BC_REC_ON, BC_REC_NONE) != BC_REC_NONE) return 0;
+    widen(path, reel_path, 1024);
+    control_rec();
+    reel_ending = 0;
+    reel_began = now();
+    reel_length = 0;
+    reel_bytes = 0;
+    if (reel_thread) CloseHandle(reel_thread);
+    reel_thread = NULL;
+    // With the replay off nothing is captured yet.
+    if (ring || capture_start(20)) reel_thread = CreateThread(NULL, 0, reel_main, NULL, 0, NULL);
+    if (!reel_thread) InterlockedExchange(&reel_state, BC_REC_NONE);
+    else {
+        overlay_rec(TRUE);
+        bc_sign(BC_SIGN_READY);
+        overlay_rec_began();
+    }
+    return reel_thread != NULL;
+}
+
+void bc_record_end(void) {
+    if (reel_state != BC_REC_ON || reel_ending) return;
+    reel_ended = now();
+    InterlockedExchange(&reel_ending, 1);
+    InterlockedCompareExchange(&reel_state, BC_REC_ENDING, BC_REC_ON);
+}
+
+uint32_t bc_record_state(void) { return (uint32_t)reel_state; }
+
+#define CUT_OFF L".unfinished.mp4"
+
+static void recover(const wchar_t *broken) {
+    static const BcMark all[] = {{"All", 256}, {BC_GAME, 256}, {BC_CHAT, 256}, {BC_MIC, 256}};
+    wchar_t final[1024];
+    wcscpy_s(final, 1024, broken);
+    final[wcslen(final) - wcslen(CUT_OFF)] = 0;
+    if (!mend(broken, 0)) return;
+    for (int count = 4; count >= 3 && !finish_clip(broken, cfg.shape_wide, cfg.shape_high, all, count); count--) {} // no Mic if it was off
+    logf_(MoveFileExW(broken, final, 0) ? "A recording that was cut off is whole again." : "A recording that was cut off could not get its name.");
+}
+
+static DWORD WINAPI recover_main(void *argument) {
+    wchar_t *folder = argument, path[1024];
+    WIN32_FIND_DATAW d, in;
+    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    _snwprintf_s(path, 1024, _TRUNCATE, L"%s/*", folder);
+    HANDLE dirs = FindFirstFileW(path, &d);
+    for (BOOL more = dirs != INVALID_HANDLE_VALUE; more; more = FindNextFileW(dirs, &d)) {
+        if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wcscmp(d.cFileName, L"..")) continue; // "." is the folder itself
+        _snwprintf_s(path, 1024, _TRUNCATE, L"%s/%s/* recording.mp4" CUT_OFF, folder, d.cFileName);
+        HANDLE files = FindFirstFileW(path, &in);
+        for (BOOL another = files != INVALID_HANDLE_VALUE; another; another = FindNextFileW(files, &in)) {
+            _snwprintf_s(path, 1024, _TRUNCATE, L"%s/%s/%s", folder, d.cFileName, in.cFileName);
+            recover(path);
+        }
+        if (files != INVALID_HANDLE_VALUE) FindClose(files);
+    }
+    if (dirs != INVALID_HANDLE_VALUE) FindClose(dirs);
+    free(folder);
+    return 0;
+}
+
+// A recording that runs is safe from this, because nobody else can write to its file.
+void bc_recover(const char *folder) {
+    wchar_t *path = malloc(1024 * sizeof *path);
+    if (!path) return;
+    widen(folder, path, 1024);
+    HANDLE thread = CreateThread(NULL, 0, recover_main, path, 0, NULL);
+    if (thread) CloseHandle(thread);
+    else free(path);
+}
+
 // ---- Control ---------------------------------------------------------------------------------------------
+
+static BOOL capture_start(uint32_t seconds) {
+    keep = seconds;
+    ring_size = (keep + 5) * cfg.fps;
+    ring = VirtualAlloc(NULL, ring_size * sizeof(Packet), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!ring || !track_alloc(&pc) || (cfg.mic && !track_alloc(&mic))) return FALSE;
+    stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    video_thread = CreateThread(NULL, 0, video_main, NULL, 0, NULL);
+    audio_thread = CreateThread(NULL, 0, audio_main, NULL, 0, NULL);
+    if (cfg.tracks && !pc.test_file) chat_thread = CreateThread(NULL, 0, chat_main, NULL, 0, NULL);
+    overlay_open();
+    if (cfg.replay && cfg.voice && cfg.mic) voice_open();
+    return stop_event && video_thread && audio_thread;
+}
 
 int32_t bc_start(const BcConfig *config) {
     logf_("Blip %s", BLIP_VERSION);
@@ -1765,18 +2184,8 @@ int32_t bc_start(const BcConfig *config) {
         logf_("Media Foundation did not start: 0x%08lx", hr);
         return 0;
     }
-    if (!cfg.replay) return control_open();
-    ring_size = (cfg.seconds + 5) * cfg.fps;
-    ring = VirtualAlloc(NULL, ring_size * sizeof(Packet), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!ring || !track_alloc(&pc) || (cfg.mic && !track_alloc(&mic))) return 0;
-    stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!control_open()) return 0;
-    video_thread = CreateThread(NULL, 0, video_main, NULL, 0, NULL);
-    audio_thread = CreateThread(NULL, 0, audio_main, NULL, 0, NULL);
-    if (cfg.tracks && !pc.test_file) chat_thread = CreateThread(NULL, 0, chat_main, NULL, 0, NULL);
-    overlay_open();
-    if (cfg.voice && cfg.mic) voice_open();
-    return stop_event && video_thread && audio_thread;
+    return !cfg.replay || capture_start(cfg.seconds);
 }
 
 // Takes what can change while recording. The rest would lose the replay, so the caller starts a new recorder.
@@ -1807,6 +2216,11 @@ void engine_status(BcStatus *s) {
         s->kbps = f->bitrate / 1000;
     }
     ReleaseSRWLockShared(&ring_lock);
+    s->rec = bc_record_state();
+    s->rec_ms = s->rec == BC_REC_NONE ? 0 : (uint32_t)(reel_length / 10000);
+    s->rec_bytes = s->rec == BC_REC_NONE ? 0 : reel_bytes;
+    s->recorded = (uint32_t)count_recorded;
+    s->rec_failed = (uint32_t)count_rec_failed;
     s->saved = (uint32_t)count_saved;
     s->failed = (uint32_t)count_failed;
     s->voice = (uint32_t)voice_on();
@@ -1837,6 +2251,8 @@ void bc_stats(BcStats *out) {
     out->rebuilds = count_rebuilds;
 }
 
+BOOL ring_there(void) { return ring != NULL; }
+
 BOOL recording(void) {
     AcquireSRWLockShared(&ring_lock);
     BOOL fresh = ring_count && now() - ring_at(ring_count - 1)->pts < 3 * SECOND;
@@ -1845,6 +2261,8 @@ BOOL recording(void) {
 }
 
 void bc_stop(void) {
+    bc_record_end();
+    if (reel_thread) WaitForSingleObject(reel_thread, 30000); // it needs the last of the sound
     if (InterlockedExchange(&stopping, 1)) return;
     if (stop_event) SetEvent(stop_event);
     if (video_thread) WaitForSingleObject(video_thread, 5000);

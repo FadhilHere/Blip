@@ -245,7 +245,7 @@ static BOOL facts_of(HANDLE f, BcClip *out) {
     FILETIME made, written;
     if (!GetFileSizeEx(f, &size) || !GetFileTime(f, &made, NULL, &written)) return FALSE;
     Span movie;
-    uint8_t *b = load_movie(f, (uint64_t)size.QuadPart, 16 << 20, &movie, NULL);
+    uint8_t *b = load_movie(f, (uint64_t)size.QuadPart, 64 << 20, &movie, NULL);
     if (!b) return FALSE;
     Movie m;
     BOOL good = FALSE;
@@ -793,6 +793,409 @@ static void free_plan(Plan *plan) {
     for (uint32_t i = 0; i < plan->count; i++) free(plan->parts[i].all);
     free(plan->chunks);
     free(plan);
+}
+
+// ---- Recordings ------------------------------------------------------------------------------------------
+
+typedef struct {
+    uint32_t id, room;
+    uint32_t length, size, flags; // what a sample has that says nothing else
+    int64_t end;                  // time after its last sample
+} Fragments;
+
+#define NOT_KEY 0x10000u
+
+// Adds the samples of one fragment to the plan. They lie in the file already, so their places there are the final ones.
+static BOOL add_fragment(Plan *plan, Fragments *all, Span moof, uint64_t moof_at, uint64_t file, uint32_t *room) {
+    uint8_t type[4];
+    uint64_t next = moof_at;
+    for (;;) {
+        Span traf = next_box(&moof, type);
+        if (!traf.p) return TRUE;
+        if (memcmp(type, "traf", 4)) continue;
+        Span h = child(traf, "tfhd"), d = child(traf, "tfdt");
+        if (h.n < 8) return FALSE;
+        uint32_t flags = get32(h.p) & 0xffffff, id = get32(h.p + 4), at = 8, part = 0;
+        if (h.n < 8 + (flags & 1 ? 8 : 0) + 4 * (!!(flags & 2) + !!(flags & 8) + !!(flags & 16) + !!(flags & 32))) return FALSE;
+        uint64_t base = flags & 0x20000 ? moof_at : next;
+        if (flags & 1) base = get64(h.p + at), at += 8;
+        if (flags & 2) at += 4;
+        while (part < plan->count && all[part].id != id) part++;
+        BOOL known = part < plan->count;
+        Fragments usual = known ? all[part] : (Fragments){0};
+        if (flags & 8) usual.length = get32(h.p + at), at += 4;
+        if (flags & 16) usual.size = get32(h.p + at), at += 4;
+        if (flags & 32) usual.flags = get32(h.p + at);
+        Part *p = &plan->parts[part];
+        int64_t time = usual.end;
+        if (d.n >= 8) time = d.p[0] && d.n >= 12 ? (int64_t)get64(d.p + 4) : get32(d.p + 4);
+        if (time < usual.end || time > 1ll << 48) time = usual.end; // never backwards
+        next = base;
+        Span runs = traf;
+        for (;;) {
+            Span t = next_box(&runs, type);
+            if (!t.p) break;
+            if (memcmp(type, "trun", 4)) continue;
+            if (t.n < 8) return FALSE;
+            uint32_t f = get32(t.p) & 0xffffff, n = get32(t.p + 4), first = 0;
+            uint32_t each = 4 * (!!(f & 0x100) + !!(f & 0x200) + !!(f & 0x400) + !!(f & 0x800));
+            size_t head = 8 + (f & 1 ? 4 : 0) + (f & 4 ? 4 : 0);
+            if (t.n < head || (each && n > (t.n - head) / each) || n > MOST_SAMPLES || (known && n > MOST_SAMPLES - p->count)) return FALSE;
+            const uint8_t *q = t.p + 8;
+            if (f & 1) next = base + (uint64_t)(int64_t)(int32_t)get32(q), q += 4;
+            if (f & 4) first = get32(q), q += 4;
+            if (!known || !n) continue;
+            if (p->count + n > all[part].room) {
+                all[part].room = (p->count + n) * 3 / 2 + 4096;
+                Sample *bigger = realloc(p->all, all[part].room * sizeof *bigger);
+                if (!bigger) return FALSE;
+                p->all = bigger;
+            }
+            if (plan->chunk_count == *room) {
+                *room = *room * 2 + 1024;
+                Chunk *bigger = realloc(plan->chunks, *room * sizeof *bigger);
+                if (!bigger) return FALSE;
+                plan->chunks = bigger;
+            }
+            plan->chunks[plan->chunk_count++] = (Chunk){next, part, p->count, n};
+            for (uint32_t i = 0; i < n; i++) {
+                Sample x = {.time = time, .at = next, .size = usual.size, .entry = 1};
+                uint32_t length = usual.length, look = i || !(f & 4) ? usual.flags : first;
+                if (f & 0x100) length = get32(q), q += 4;
+                if (f & 0x200) x.size = get32(q), q += 4;
+                if (f & 0x400) look = get32(q), q += 4;
+                if (f & 0x800) x.shift = (int32_t)get32(q), q += 4;
+                x.key = !(look & NOT_KEY);
+                if (next > file || x.size > file - next || length > 1u << 30) return FALSE;
+                next += x.size;
+                time += length;
+                p->last = length;
+                p->all[p->count++] = x;
+            }
+            all[part].end = time;
+        }
+    }
+}
+
+// A recording is written in fragments, which survive anything but which few programs can seek or edit. This gives it
+// the one table of an ordinary MP4, at its end, and turns everything before that into plain data. So even the largest
+// one is done at once and needs no room for a copy. Until the last step it stays what it was, and can be mended again.
+BOOL mend(const wchar_t *path, uint32_t drop) {
+    BOOL good = FALSE;
+    uint8_t *b = NULL, *box = NULL;
+    uint32_t box_room = 0, room = 0;
+    Out o = {0};
+    Fragments all[8] = {0};
+    Span movie;
+    LARGE_INTEGER file, place;
+    Plan *plan = calloc(1, sizeof *plan);
+    HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE || !plan || !GetFileSizeEx(f, &file)) goto done;
+    uint64_t size = (uint64_t)file.QuadPart, at = 0, moov_at = 0, good_to = 0;
+    b = load_movie(f, size, 64 << 20, &movie, NULL);
+    if (!b || !read_movie(movie, &plan->m)) goto done;
+    Span mvex = child(movie, "mvex");
+    if (!mvex.p) { // is one already
+        good = TRUE;
+        goto done;
+    }
+    uint32_t sounds = 0;
+    for (uint32_t i = 0; i < plan->m.count; i++) {
+        const Track *t = &plan->m.tracks[i];
+        if (!t->video && drop >> sounds++ & 1) continue;
+        plan->parts[plan->count] = (Part){.from = t, .in = f, .volume = -1};
+        all[plan->count++].id = get32(t->tkhd.p + (t->tkhd.p[0] ? 20 : 12));
+    }
+    uint8_t type[4], head[16];
+    for (Span rest = mvex;;) {
+        Span x = next_box(&rest, type);
+        if (!x.p) break;
+        if (memcmp(type, "trex", 4) || x.n < 24) continue;
+        for (uint32_t i = 0; i < plan->count; i++)
+            if (all[i].id == get32(x.p + 4)) all[i].length = get32(x.p + 12), all[i].size = get32(x.p + 16), all[i].flags = get32(x.p + 20);
+    }
+
+    // Every fragment that is there with all of its data.
+    uint64_t moof_at = 0, moof_size = 0;
+    while (size - at >= 16 && read_at(f, at, head, 16)) {
+        uint64_t n = get32(head);
+        if (n == 1) n = get64(head + 8);
+        if (n < 8 || n > size - at) break;
+        if (!memcmp(head + 4, "moov", 4) && !moov_at) moov_at = at, good_to = at + n;
+        if (!memcmp(head + 4, "moof", 4)) moof_at = at, moof_size = n;
+        if (!memcmp(head + 4, "mdat", 4) && moof_size) {
+            if (moof_size > 64 << 20) break;
+            if (moof_size > box_room) {
+                free(box);
+                box = malloc(box_room = (uint32_t)moof_size * 2);
+                if (!box) goto done;
+            }
+            if (!read_at(f, moof_at, box, (uint32_t)moof_size)) break;
+            if (!add_fragment(plan, all, (Span){box + 8, (size_t)moof_size - 8}, moof_at, at + n, &room)) {
+                logf_("A piece of the recording is damaged at %.1f MB.", moof_at / 1e6);
+                break;
+            }
+            moof_size = 0;
+            good_to = at + n;
+        }
+        at += n;
+    }
+
+    // Tracks without anything are left out. The chunks know their track by its number.
+    uint32_t kept = 0, now_at[8];
+    for (uint32_t i = 0; i < plan->count; i++) {
+        Part p = plan->parts[i];
+        now_at[i] = kept;
+        if (!p.count) {
+            if (p.from->video) goto done;
+            free(p.all);
+            continue;
+        }
+        plan->parts[i].all = NULL;
+        p.s = p.all;
+        p.last = max(p.last, 1);
+        p.begin = p.from->begin;
+        if (p.from->video) { // from the first picture on
+            p.begin = p.s[0].time + p.s[0].shift;
+            p.s[0].key = 1;
+        }
+        p.empty = p.from->empty;
+        p.shown = rescale(all[i].end - p.begin, p.from->scale, NS);
+        plan->parts[kept++] = p;
+    }
+    plan->count = kept;
+    for (uint32_t c = 0; c < plan->chunk_count; c++) plan->chunks[c].part = now_at[plan->chunks[c].part];
+
+    add_movie(&o, plan, 0, good_to > 0xe0000000);
+    if (o.full || o.n > 1u << 30 || good_to - moov_at < 16) goto done;
+    LARGE_INTEGER end = {.QuadPart = (LONGLONG)good_to};
+    if (!SetFilePointerEx(f, end, NULL, FILE_BEGIN)) goto done;
+    for (size_t i = 0; i < o.n; i += 1 << 20) if (!write_all(f, o.b + i, min(o.n - i, 1 << 20))) goto done;
+    if (!SetEndOfFile(f) || !FlushFileBuffers(f)) goto done;
+    put32(head, 1);
+    memcpy(head + 4, "mdat", 4);
+    put64(head + 8, good_to - moov_at);
+    place.QuadPart = (LONGLONG)moov_at;
+    good = SetFilePointerEx(f, place, NULL, FILE_BEGIN) && write_all(f, head, 16);
+done:
+    if (!good) logf_("The recording can't be finished (error %lu). It stays as it is.", GetLastError());
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    free(o.b);
+    free(box);
+    free_plan(plan);
+    free(b);
+    return good;
+}
+
+// Media Foundation writes fragments only for H.264, so this does it. It takes the description of the tracks from a short
+// MP4 that Media Foundation wrote.
+
+typedef struct { uint32_t length, size; BOOL key; } Small;
+
+typedef struct {
+    uint32_t id, scale, count, room;
+    BOOL video;
+    Small *samples;
+    Out data;
+    int64_t begin; // of this fragment, in the track's own scale
+} Reel;
+
+struct Tape {
+    HANDLE f;
+    Reel tracks[8];
+    uint32_t count, codec, number;
+    BOOL broken;
+};
+
+static BOOL tape_write(Tape *t, const Out *o) {
+    for (size_t i = 0; i < o->n; i += 1 << 20) if (!write_all(t->f, o->b + i, min(o->n - i, 1 << 20))) return FALSE;
+    return !o->full;
+}
+
+// Writes what was collected as one fragment.
+static BOOL tape_flush(Tape *t) {
+    Out o = {0};
+    size_t places[8] = {0}, all = 0, moof = begin(&o, "moof"), box = begin(&o, "mfhd");
+    add32(&o, 0);
+    add32(&o, ++t->number);
+    end(&o, box);
+    for (uint32_t i = 0; i < t->count; i++) {
+        Reel *r = &t->tracks[i];
+        if (!r->count) continue;
+        size_t traf = begin(&o, "traf");
+        box = begin(&o, "tfhd");
+        add32(&o, 0x20000); // places count from here
+        add32(&o, r->id);
+        end(&o, box);
+        box = begin(&o, "tfdt");
+        add32(&o, 1u << 24);
+        put64(more(&o, 8), (uint64_t)r->begin);
+        end(&o, box);
+        box = begin(&o, "trun");
+        add32(&o, 0x701);
+        add32(&o, r->count);
+        places[i] = o.n;
+        add32(&o, 0);
+        for (uint32_t k = 0; k < r->count; k++) {
+            add32(&o, r->samples[k].length);
+            add32(&o, r->samples[k].size);
+            add32(&o, r->samples[k].key ? 0x2000000 : 0x1010000);
+            r->begin += r->samples[k].length;
+        }
+        end(&o, box);
+        end(&o, traf);
+        all += r->data.n;
+    }
+    end(&o, moof);
+    size_t at = o.n + 8;
+    for (uint32_t i = 0; i < t->count && !o.full; i++) {
+        if (!t->tracks[i].count) continue;
+        put32(o.b + places[i], (uint32_t)at);
+        at += t->tracks[i].data.n;
+    }
+    add32(&o, (uint32_t)all + 8);
+    add(&o, "mdat", 4);
+    if (all && !tape_write(t, &o)) t->broken = TRUE;
+    for (uint32_t i = 0; i < t->count; i++) {
+        Reel *r = &t->tracks[i];
+        if (!t->broken && r->count && !tape_write(t, &r->data)) t->broken = TRUE;
+        r->count = 0;
+        r->data.n = 0;
+    }
+    free(o.b);
+    return !t->broken;
+}
+
+Tape *tape_open(const wchar_t *path, uint32_t codec) {
+    BOOL good = FALSE;
+    Out o = {0};
+    Span movie, ftyp;
+    LARGE_INTEGER size;
+    Movie m;
+    uint8_t *b = NULL;
+    Tape *t = calloc(1, sizeof *t);
+    HANDLE f = open_clip(path);
+    if (f != INVALID_HANDLE_VALUE && GetFileSizeEx(f, &size)) b = load_movie(f, (uint64_t)size.QuadPart, 16 << 20, &movie, &ftyp);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    if (!t) goto done;
+    t->f = INVALID_HANDLE_VALUE;
+    t->codec = codec;
+    if (!b || !read_movie(movie, &m) || m.count != m.all) goto done;
+    add(&o, ftyp.p, ftyp.n);
+    size_t moov = begin(&o, "moov"), box;
+    add_header(&o, m.mvhd, 16, 24, 0);
+    for (uint32_t i = 0; i < m.count; i++) {
+        const Track *from = &m.tracks[i];
+        Reel *r = &t->tracks[t->count++];
+        *r = (Reel){.id = get32(from->tkhd.p + (from->tkhd.p[0] ? 20 : 12)), .scale = from->scale, .video = from->video};
+        size_t trak = begin(&o, "trak");
+        add_header(&o, from->tkhd, 20, 28, 0);
+        size_t mdia = begin(&o, "mdia");
+        add_header(&o, from->mdhd, 16, 24, 0);
+        copy_box(&o, from->hdlr);
+        size_t minf = begin(&o, "minf");
+        Span rest = from->minf;
+        uint8_t type[4];
+        for (;;) {
+            Span part = next_box(&rest, type);
+            if (!part.p) break;
+            if (memcmp(type, "stbl", 4)) copy_box(&o, part);
+        }
+        size_t stbl = begin(&o, "stbl");
+        copy_box(&o, from->stsd);
+        static const char *const empty[] = {"stts", "stsc", "stsz", "stco"};
+        for (int k = 0; k < 4; k++) {
+            box = begin(&o, empty[k]);
+            add32(&o, 0);
+            add32(&o, 0);
+            if (k == 2) add32(&o, 0);
+            end(&o, box);
+        }
+        end(&o, stbl);
+        end(&o, minf);
+        end(&o, mdia);
+        end(&o, trak);
+    }
+    size_t mvex = begin(&o, "mvex");
+    for (uint32_t i = 0; i < t->count; i++) {
+        box = begin(&o, "trex");
+        add32(&o, 0);
+        add32(&o, t->tracks[i].id);
+        add32(&o, 1);
+        for (int k = 0; k < 3; k++) add32(&o, 0);
+        end(&o, box);
+    }
+    end(&o, mvex);
+    end(&o, moov);
+    t->f = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+    good = t->f != INVALID_HANDLE_VALUE && tape_write(t, &o);
+done:
+    free(o.b);
+    free(b);
+    if (good) return t;
+    if (t) {
+        t->broken = TRUE;
+        tape_close(t);
+    }
+    return NULL;
+}
+
+// In an MP4 each piece of H.264 and HEVC has its size in front instead of a mark, and the headers are kept elsewhere.
+static void add_video(Out *o, const uint8_t *p, size_t n, uint32_t codec) {
+    if (codec == 2) { // AV1 is stored as it is, without the delimiter between frames
+        if (n >= 2 && (p[0] & 0x7a) == 0x12 && !p[1]) p += 2, n -= 2;
+        add(o, p, n);
+        return;
+    }
+    const uint8_t *end = p + n, *piece = NULL;
+    for (const uint8_t *q = p;; q++) {
+        q = q + 3 <= end ? memchr(q, 1, (size_t)(end - q)) : NULL; // the 1 of 0 0 1
+        if (q && (q - p < 2 || q[-1] || q[-2])) continue;
+        if (piece) {
+            const uint8_t *stop = q ? q - 2 : end;
+            while (stop > piece && !stop[-1]) stop--; // padding
+            int type = codec ? piece[0] >> 1 & 63 : piece[0] & 31;
+            if (stop > piece && !(codec ? type >= 32 && type <= 35 : type == 7 || type == 8 || type == 9)) {
+                add32(o, (uint32_t)(stop - piece));
+                add(o, piece, (size_t)(stop - piece));
+            }
+        }
+        if (!q) return;
+        piece = q + 1;
+    }
+}
+
+BOOL tape_add(Tape *t, uint32_t track, const uint8_t *data, uint32_t size, int64_t from, int64_t to, BOOL key) {
+    uint32_t i = 0;
+    for (; i < t->count; i++) if (t->tracks[i].video ? !track : track && !--track) break; // 0 is the video
+    if (i == t->count || t->broken) return FALSE;
+    Reel *r = &t->tracks[i];
+    // One fragment for each group of frames, so it is as good to seek in as a clip.
+    if (r->video && key && r->count && !tape_flush(t)) return FALSE;
+    if (r->count == r->room) {
+        r->room = r->room * 2 + 256;
+        Small *bigger = realloc(r->samples, r->room * sizeof *bigger);
+        if (!bigger) return !(t->broken = TRUE);
+        r->samples = bigger;
+    }
+    size_t before = r->data.n;
+    if (r->video) add_video(&r->data, data, size, t->codec);
+    else add(&r->data, data, size);
+    if (r->data.full) return !(t->broken = TRUE);
+    int64_t length = rescale(to, 10000000, r->scale) - rescale(from, 10000000, r->scale);
+    r->samples[r->count++] = (Small){(uint32_t)max(length, 1), (uint32_t)(r->data.n - before), key || !r->video};
+    return TRUE;
+}
+
+BOOL tape_close(Tape *t) {
+    BOOL good = !t->broken && tape_flush(t);
+    if (t->f != INVALID_HANDLE_VALUE) CloseHandle(t->f);
+    for (uint32_t i = 0; i < t->count; i++) {
+        free(t->tracks[i].samples);
+        free(t->tracks[i].data.b);
+    }
+    free(t);
+    return good;
 }
 
 // Writes a part of a clip into a new file. The answer is its size, or 0.

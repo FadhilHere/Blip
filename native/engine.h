@@ -122,6 +122,10 @@ int32_t bc_game(uint8_t *out, size_t size); // title of the game being played, o
 void bc_heard_was(uint32_t verdict, const char *text);
 int32_t bc_next_event(void);
 int32_t bc_save(const char *path, uint32_t seconds);
+int32_t bc_record(const char *path);    // writes everything from now on, until bc_record_end; an event tells how it went
+void bc_record_end(void);
+uint32_t bc_record_state(void);         // BC_REC_...
+void bc_recover(const char *folder);    // makes recordings whole that were cut off, here and one folder down
 void bc_stats(BcStats *out);
 void bc_stop(void);
 // New versions, in care.c. The work runs on a thread of its own.

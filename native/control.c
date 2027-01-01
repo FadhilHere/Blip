@@ -8,6 +8,7 @@
 #include <psapi.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <stdlib.h>
 
 #define CONTROL L"BlipControl"
 #define COMMAND (WM_APP + 100) // + BC_ASK_..., from the app
@@ -18,6 +19,9 @@
 #define KEYS_BACK 4
 #define HOTKEY 1               // and the three after it
 #define OPEN_KEY (HOTKEY + 4)
+#define REC_KEY (HOTKEY + 5)   // and the three after it
+#define PANEL_KEY (HOTKEY + 9)
+#define KEYS 10
 
 typedef struct {
     uint32_t size;               // of this struct, so two versions never misread each other
@@ -40,6 +44,7 @@ static UINT taskbar_made;
 static NOTIFYICONDATAW icon;
 static char last_game[64];
 static uint64_t last_game_at;
+static DWORD last_game_process, rec_process; // the one whose end ends the recording
 
 void tell(uint32_t event) { PostMessageW(window, WM_APP, event, 0); }
 
@@ -53,26 +58,35 @@ static void push(uint32_t event) {
 static const UINT held[] = {0, MOD_CONTROL, MOD_SHIFT, MOD_CONTROL | MOD_SHIFT};
 
 static void keys_off(void) {
-    for (int i = 0; i < 5; i++) UnregisterHotKey(window, HOTKEY + i);
+    for (int i = 0; i < KEYS; i++) UnregisterHotKey(window, HOTKEY + i);
 }
 
 static UINT windows_mods(uint32_t m) { return (m & 1 ? MOD_CONTROL : 0) | (m & 2 ? MOD_SHIFT : 0) | (m & 4 ? MOD_ALT : 0); }
 
+// FALSE if another program has it.
+static BOOL key_on(int id, uint32_t key, uint32_t mods) {
+    return !key || RegisterHotKey(window, id, windows_mods(mods) | MOD_NOREPEAT, key);
+}
+
+static void key_held(int id, uint32_t key, uint32_t chosen) {
+    UINT mods = windows_mods(chosen);
+    if (!key || (!mods && ((key >= '0' && key <= 'Z') || key >= VK_OEM_1 || key == VK_SPACE))) return; // Ctrl+C must stay Ctrl+C
+    for (int i = 1; i < 4; i++) if ((mods | held[i]) != mods) RegisterHotKey(window, id + i, mods | held[i] | MOD_NOREPEAT, key);
+}
+
 static void keys_on(void) {
     keys_off();
     KillTimer(window, KEYS_BACK);
-    shared->status.open_taken = cfg.tray && cfg.open_key && !RegisterHotKey(window, OPEN_KEY, windows_mods(cfg.open_mods) | MOD_NOREPEAT, cfg.open_key);
-    if (!cfg.replay || !cfg.key) return;
-    UINT mods = windows_mods(cfg.key_mods);
-    BOOL typing = !mods && ((cfg.key >= '0' && cfg.key <= 'Z') || cfg.key >= VK_OEM_1 || cfg.key == VK_SPACE); // Ctrl+C must stay Ctrl+C
-    shared->status.key_taken = 0;
-    for (int i = 0; i < 4; i++) {
-        if ((mods | held[i]) == mods && i) continue; // the same again
-        if (typing && i) break;
-        if (RegisterHotKey(window, HOTKEY + i, mods | held[i] | MOD_NOREPEAT, cfg.key)) continue;
-        if (!i) shared->status.key_taken = 1;
-        logf_("The save key (variant %d) is taken by another program.", i);
-    }
+    BcStatus *s = &shared->status;
+    s->open_taken = cfg.tray && !key_on(OPEN_KEY, cfg.open_key, cfg.open_mods);
+    s->panel_taken = cfg.tray && !key_on(PANEL_KEY, cfg.panel_key, cfg.panel_mods);
+    s->key_taken = cfg.replay && !key_on(HOTKEY, cfg.key, cfg.key_mods);
+    s->rec_taken = !key_on(REC_KEY, cfg.rec_key, cfg.rec_mods);
+    if (s->key_taken) logf_("The save key is taken by another program.");
+    if (s->rec_taken) logf_("The recording key is taken by another program.");
+    // Only now, so that they can't take what was chosen for something else.
+    if (cfg.replay && !s->key_taken) key_held(HOTKEY, cfg.key, cfg.key_mods);
+    if (!s->rec_taken) key_held(REC_KEY, cfg.rec_key, cfg.rec_mods);
 }
 
 // ---- Status ----------------------------------------------------------------------------------------------
@@ -110,21 +124,51 @@ static void game_look(void) {
     if (n <= 1) return;
     memcpy(last_game, text, (size_t)n);
     last_game_at = GetTickCount64();
+    GetWindowThreadProcessId(front, &last_game_process);
+}
+
+// Whether the game is still there. It is only looked up in the list, never opened.
+static BOOL runs(DWORD process) {
+    DWORD room = 4096, size;
+    BOOL found = TRUE;
+    DWORD *all = malloc(room * sizeof *all);
+    if (all && K32EnumProcesses(all, room * sizeof *all, &size) && size < room * sizeof *all) {
+        found = FALSE;
+        for (DWORD i = 0; i < size / sizeof *all && !found; i++) found = all[i] == process;
+    }
+    free(all);
+    return found;
+}
+
+static void rec_look(void) {
+    static uint64_t last;
+    if (bc_record_state() != BC_REC_ON || !rec_process || !cfg.rec_stop || GetTickCount64() - last < 900) return;
+    last = GetTickCount64();
+    if (runs(rec_process)) return;
+    logf_("The game closed, so the recording ends.");
+    bc_record_end();
+}
+
+// What is recorded, as far as it is a game. Call it when a recording starts.
+void control_rec(void) {
+    game_look();
+    rec_process = last_game_process && GetTickCount64() - last_game_at < 30000 ? last_game_process : 0;
 }
 
 static void look(void) {
     game_look();
+    rec_look();
     BcStatus *s = &shared->status;
     s->on = cfg.replay && recording();
     engine_status(s);
-    if (cfg.replay) loud_note();
+    if (ring_there()) loud_note();
     BOOL watched = GetTickCount64() - shared->watched < 3000;
     if (watched) {
         PROCESS_MEMORY_COUNTERS_EX2 memory = {.cb = sizeof memory};
         K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&memory, sizeof memory);
         s->ram = memory.PrivateWorkingSetSize;
-        s->pc_level = cfg.replay ? loudness(FROM_PC, RATE / 10) : 0;
-        s->mic_level = cfg.replay && cfg.mic ? loudness(FROM_MIC, RATE / 10) : 0;
+        s->pc_level = ring_there() ? loudness(FROM_PC, RATE / 10) : 0;
+        s->mic_level = ring_there() && cfg.mic ? loudness(FROM_MIC, RATE / 10) : 0;
         memcpy(shared->game, last_game, sizeof last_game);
     }
     if (watched != fast) SetTimer(window, LOOK, (fast = watched) ? 100 : 1000, NULL);
@@ -163,6 +207,8 @@ static void tray_show(void) {
 static void tray_menu(int x, int y) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, cfg.replay ? 0 : MF_GRAYED, 1, L"Save clip");
+    uint32_t rec = bc_record_state();
+    AppendMenuW(menu, rec == BC_REC_ENDING ? MF_GRAYED : 0, 4, rec == BC_REC_NONE ? L"Start recording" : L"Stop recording");
     AppendMenuW(menu, 0, 2, L"Open Blip");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, 0, 3, L"Quit");
@@ -174,6 +220,7 @@ static void tray_menu(int x, int y) {
     if (chosen == 1) push(BC_EVENT_SAVE);
     if (chosen == 2) bc_run("--app window");
     if (chosen == 3) PostQuitMessage(0);
+    if (chosen == 4) push(BC_EVENT_RECORD);
 }
 
 int32_t bc_run(const char *arguments) {
@@ -197,7 +244,11 @@ static LRESULT CALLBACK on_message(HWND w, UINT message, WPARAM a, LPARAM b) {
     switch (message) {
     case WM_APP: push((uint32_t)a); return 0;
     case WM_HOTKEY:
-        if (a != OPEN_KEY) {
+        if (a == PANEL_KEY) {
+            bc_run("--app flyout");
+        } else if (a >= REC_KEY) {
+            push(BC_EVENT_RECORD);
+        } else if (a != OPEN_KEY) {
             push(BC_EVENT_SAVE);
         } else {
             // The same key closes it again.
@@ -216,6 +267,7 @@ static LRESULT CALLBACK on_message(HWND w, UINT message, WPARAM a, LPARAM b) {
         if (cfg.replay) push(BC_EVENT_SAVE);
         return 0;
     case COMMAND + BC_ASK_RELOAD: push(BC_EVENT_RELOAD); return 0;
+    case COMMAND + BC_ASK_RECORD: push(BC_EVENT_RECORD); return 0;
     case COMMAND + BC_ASK_QUIT: PostQuitMessage(0); return 0;
     case COMMAND + BC_ASK_KEYS_OFF: // while the user chooses another key; back by itself if the app dies meanwhile
         keys_off();
