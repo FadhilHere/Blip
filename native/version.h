@@ -1,1 +1,1 @@
-#define BLIP_VERSION "0.4.0"
+#define BLIP_VERSION "0.4.1"

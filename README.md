@@ -10,7 +10,7 @@ Or record the whole match.
 
 <p align="center">
 <a href="https://github.com/FadhilHere/Blip/releases/latest/download/Blip-Setup.exe"><img src="icon/download.svg" alt="Download Blip for Windows" height="64"></a><br>
-Windows 11, 64-bit. NVIDIA, AMD or Intel graphics. 42 MB.
+Windows 11, 64-bit. NVIDIA, AMD or Intel graphics. 37 MB.
 </p>
 
 <p align="center">Free and open source. No account, no ads, no watermark.</p>
