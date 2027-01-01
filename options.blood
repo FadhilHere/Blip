@@ -79,6 +79,8 @@ pub struct Settings {
     pub discord: u32,
     /// Asks GitHub for a new version when the app opens.
     pub updates: bool,
+    /// The names next to the icons in the window.
+    pub sidebar: bool,
 }
 
 @derive(std.Eq, std.Show)
@@ -107,7 +109,7 @@ pub fn default_settings() -> Settings {
     Settings {
         replay: true, seconds: 60, height: 0, fps: 60, mbps: 0, codec: .Hevc, wide: 0, high: 0,
         mic: true, clean_mic: true, mic_volume: 100, pc_volume: 100, tracks: true, voice: true, phrase: "clip that",
-        key: 121, key_mods: 0, open_key: 66, open_mods: 4, rec_key: 120, rec_mods: 0, panel_key: 0, panel_mods: 0, rec_stop: true, sign: .Always, corner: 1, sign_size: 0, sound: .Auto, chime: 100, folder: "", game_folders: true, discord: 10, updates: true,
+        key: 121, key_mods: 0, open_key: 66, open_mods: 4, rec_key: 120, rec_mods: 0, panel_key: 0, panel_mods: 0, rec_stop: true, sign: .Always, corner: 1, sign_size: 0, sound: .Auto, chime: 100, folder: "", game_folders: true, discord: 10, updates: true, sidebar: true,
     }
 }
 
@@ -167,6 +169,7 @@ priv fn change(mut s: Settings, key: str, value: str) -> Outcome {
         "game-folders" => s.game_folders = on_off(value) ?? { return bad },
         "discord" => s.discord = number(value, 5, 500) ?? { return bad },
         "updates" => s.updates = on_off(value) ?? { return bad },
+        "sidebar" => s.sidebar = on_off(value) ?? { return bad },
         _ => return .NoSuchKey,
     }
     .Fine
@@ -184,7 +187,7 @@ pub fn write_settings(s: Settings) -> str {
     out.push("mic ${yes(s.mic)}\nclean-mic ${yes(s.clean_mic)}\nmic-volume ${s.mic_volume}\npc-volume ${s.pc_volume}\n")
     out.push("voice ${yes(s.voice)}\nphrase ${s.phrase}\nkey ${s.key}\nkey-mods ${s.key_mods}\nopen-key ${s.open_key}\nopen-mods ${s.open_mods}\n")
     out.push("sign $sign\ncorner ${s.corner}\nsign-size ${s.sign_size}\nsound $sound\ndiscord ${s.discord}\nupdates ${yes(s.updates)}\ntracks ${yes(s.tracks)}\nchime ${s.chime}\ngame-folders ${yes(s.game_folders)}\n")
-    out.push("rec-key ${s.rec_key}\nrec-mods ${s.rec_mods}\npanel-key ${s.panel_key}\npanel-mods ${s.panel_mods}\nrec-stop ${yes(s.rec_stop)}\n")
+    out.push("rec-key ${s.rec_key}\nrec-mods ${s.rec_mods}\npanel-key ${s.panel_key}\npanel-mods ${s.panel_mods}\nrec-stop ${yes(s.rec_stop)}\nsidebar ${yes(s.sidebar)}\n")
     if !s.folder.is_empty() { out.push("folder ${s.folder}\n") }
     out
 }
@@ -284,6 +287,7 @@ test "settings survive the file" {
     s.panel_mods = 4
     s.rec_stop = false
     s.updates = false
+    s.sidebar = false
     s.tracks = false
     s.chime = 40
     assert read_settings(write_settings(s)) == s

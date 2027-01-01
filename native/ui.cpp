@@ -65,6 +65,9 @@ static uint32_t cursor_now, cursor_next;
 static wchar_t high_surrogate;
 static uint32_t new_mode = ~0u; // asked with bu_mode, done before the next frame
 static float new_width, new_height;
+static bool full, want_full;     // asked with bu_full, done at the same time
+static RECT before;              // the place it goes back to
+static WINDOWPLACEMENT maximized; // or this, if it was
 
 struct Area { float x, y, w, h; bool hole; };
 static Area areas[2][32];        // of the last frame, and of the one being made
@@ -385,7 +388,7 @@ static int border(void) { // the invisible edge for resizing
 
 static LRESULT hit(LPARAM at) {
     LRESULT r = DefWindowProcW(window, WM_NCHITTEST, 0, at);
-    if (r != HTCLIENT || flyout) return flyout ? HTCLIENT : r;
+    if (r != HTCLIENT || flyout || full) return flyout || full ? HTCLIENT : r;
     POINT p = {GET_X_LPARAM(at), GET_Y_LPARAM(at)};
     ScreenToClient(window, &p);
     if (!IsZoomed(window) && p.y < 5 * ui_scale) { // the other edges are outside of the drawing, this one is not
@@ -448,6 +451,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!active && flyout && shown && GetCapture() != h) closing = true;
         return 0;
     case WM_NCCALCSIZE:
+        if (full) return 0;
         if (w && !flyout) {
             RECT *r = &((NCCALCSIZE_PARAMS *)l)->rgrc[0];
             LONG top = r->top;
@@ -475,7 +479,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ui_scale = LOWORD(w) / 96.f;
         text_forget();
         dirty = true;
-        if (!flyout) SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (!flyout && !full) SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
     }
     case WM_ENTERSIZEMOVE: modal = true; SetTimer(h, 1, USER_TIMER_MINIMUM, nullptr); return 0;
@@ -484,7 +488,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
     case WM_SETCURSOR:
         if (LOWORD(l) != HTCLIENT) break;
-        SetCursor(LoadCursorW(nullptr, cursor_now == BU_HAND ? IDC_HAND : cursor_now == BU_TEXT ? IDC_IBEAM : cursor_now == BU_SIZE_WE ? IDC_SIZEWE : IDC_ARROW));
+        SetCursor(cursor_now == BU_NO_CURSOR ? nullptr : LoadCursorW(nullptr, cursor_now == BU_HAND ? IDC_HAND : cursor_now == BU_TEXT ? IDC_IBEAM : cursor_now == BU_SIZE_WE ? IDC_SIZEWE : IDC_ARROW));
         return TRUE;
     case WM_MOUSEMOVE:
         if (!tracking) {
@@ -494,7 +498,10 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (mouse_x != (GET_X_LPARAM(l) + 0.5f) / ui_scale || mouse_y != (GET_Y_LPARAM(l) + 0.5f) / ui_scale) mouse(E_MOVE, l); // Windows repeats it
         return 0;
     case WM_MOUSELEAVE:
-        if (QUIET) return 0; // the real mouse is elsewhere tracking = false; mouse_gone(); return 0;
+        if (QUIET) return 0; // the real mouse is elsewhere
+        tracking = false;
+        mouse_gone();
+        return 0;
     case WM_NCMOUSEMOVE: mouse_gone(); break;
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
@@ -591,6 +598,27 @@ static HMONITOR tray_monitor(void) {
     return tray ? MonitorFromWindow(tray, MONITOR_DEFAULTTOPRIMARY) : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
 }
 
+static void full_change(void) {
+    full = want_full;
+    LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
+    DWM_WINDOW_CORNER_PREFERENCE corner = full ? DWMWCP_DONOTROUND : DWMWCP_ROUND;
+    DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof corner);
+    RECT r = before;
+    if (full) {
+        MONITORINFO info = {sizeof info, {}, {}, 0};
+        GetWindowRect(window, &before);
+        maximized.length = sizeof maximized;
+        GetWindowPlacement(window, &maximized);
+        GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info);
+        r = info.rcMonitor;
+    }
+    SetWindowLongPtrW(window, GWL_STYLE, full ? style & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE) : style | WS_OVERLAPPEDWINDOW);
+    bool again = !full && maximized.showCmd == SW_SHOWMAXIMIZED;
+    if (again) SetWindowPlacement(window, &maximized);
+    SetWindowPos(window, QUIET ? HWND_BOTTOM : HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOACTIVATE | (again ? SWP_NOMOVE | SWP_NOSIZE : 0));
+    dirty = true;
+}
+
 // Styles, size and place. The window is hidden here and shown again with its first new picture, so nothing old flashes up.
 static void arrange(uint32_t mode, float width, float height) {
     bool to_flyout = mode == BU_FLYOUT, change = !window || to_flyout != flyout;
@@ -654,6 +682,7 @@ extern "C" int32_t bu_open(uint32_t mode, float width, float height) {
     retry = 0;
     poked = 0;
     new_mode = ~0u;
+    full = want_full = false;
     mouse_x = mouse_y = -1;
     cursor_now = cursor_next = BU_ARROW;
     D2D1_FACTORY_OPTIONS o = {};
@@ -698,6 +727,7 @@ extern "C" int32_t bu_begin(BuInput *in) {
     for (;;) {
         SwitchToFiber(pump);
         if (closing) return 0;
+        if (want_full != full) full_change();
         if (new_mode != ~0u) {
             uint32_t mode = new_mode;
             new_mode = ~0u;
@@ -801,6 +831,7 @@ extern "C" void bu_title(float x, float y, float w, float h) { area(x, y, w, h, 
 extern "C" void bu_hole(float x, float y, float w, float h) { area(x, y, w, h, true); }
 extern "C" void bu_minimize(void) { if (window) PostMessageW(window, WM_SYSCOMMAND, SC_MINIMIZE, 0); }
 extern "C" void bu_maximize(void) { if (window && !flyout) PostMessageW(window, WM_SYSCOMMAND, IsZoomed(window) ? SC_RESTORE : SC_MAXIMIZE, 0); }
+extern "C" void bu_full(uint32_t on) { if (!flyout) want_full = on != 0, dirty = true; }
 extern "C" void bu_cursor(uint32_t cursor) { cursor_next = cursor; }
 
 extern "C" int32_t bu_post(uint32_t message) {
