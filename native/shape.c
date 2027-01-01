@@ -68,8 +68,40 @@ static size_t reshape(uint8_t *b, size_t size, uint32_t wide, uint32_t high) {
     return 0;
 }
 
+// Names the sound tracks in memory, which has MARK bytes to spare for each. Only the first stays enabled, so players take
+// that one, but editors show them all. Returns the new size, or 0.
+#define MARK 32
+static size_t mark(uint8_t *b, size_t size, const BcMark *marks, int count) {
+    int i = 0;
+    for (size_t trak = 8; i < count && (trak = find(b, trak, size, "trak")); trak += get32(b + trak)) {
+        size_t end = trak + get32(b + trak), tkhd = find(b, trak + 8, end, "tkhd"), mdia = find(b, trak + 8, end, "mdia");
+        size_t hdlr = mdia ? find(b, mdia + 8, mdia + get32(b + mdia), "hdlr") : 0;
+        if (!tkhd || get32(b + tkhd) < 92 || !hdlr || get32(b + hdlr) < 24) return 0;
+        if (memcmp(b + hdlr + 16, "soun", 4)) continue;
+        uint8_t *volume = b + tkhd + get32(b + tkhd) - 48;
+        b[tkhd + 11] = i ? b[tkhd + 11] & ~1 : b[tkhd + 11] | 1;
+        volume[-2] = 0, volume[-1] = 1; // one of a group of which only one plays
+        volume[0] = (uint8_t)(marks[i].volume >> 8), volume[1] = (uint8_t)marks[i].volume;
+        uint32_t name = (uint32_t)strlen(marks[i].name), grown = 16 + name;
+        if (grown > MARK) return 0;
+        memmove(b + end + grown, b + end, size - end);
+        put32(b + end, grown);
+        memcpy(b + end + 4, "udta", 4);
+        put32(b + end + 8, 8 + name);
+        memcpy(b + end + 12, "name", 4);
+        memcpy(b + end + 16, marks[i].name, name);
+        put32(b + trak, get32(b + trak) + grown);
+        put32(b, get32(b) + grown);
+        size += grown;
+        i++;
+    }
+    return i == count ? size : 0;
+}
+
 // Shows a clip as wide:high, or as it was recorded if they are 0.
-BOOL set_shape(const wchar_t *path, uint32_t wide, uint32_t high) {
+BOOL set_shape(const wchar_t *path, uint32_t wide, uint32_t high) { return finish_clip(path, wide, high, NULL, 0); }
+
+BOOL finish_clip(const wchar_t *path, uint32_t wide, uint32_t high, const BcMark *marks, int count) {
     FILE *f = _wfsopen(path, L"r+b", _SH_DENYWR);
     if (!f) return FALSE;
     uint8_t *b = NULL, head[16];
@@ -82,9 +114,10 @@ BOOL set_shape(const wchar_t *path, uint32_t wide, uint32_t high) {
         if (size < 8) goto done;
         if (!memcmp(head + 4, "moov", 4)) break;
     }
-    if (size > 256 << 20 || !(b = malloc((size_t)size + 16))) goto done;
+    if (size > 256 << 20 || !(b = malloc((size_t)size + 16 + MARK * (size_t)count))) goto done;
     if (_fseeki64(f, (int64_t)at, SEEK_SET) || fread(b, 1, (size_t)size, f) != size) goto done;
     size_t changed = reshape(b, (size_t)size, wide, high);
+    if (changed && count) changed = mark(b, changed, marks, count);
     if (!changed) goto done;
     if (changed == size) {
         good = !_fseeki64(f, (int64_t)at, SEEK_SET) && fwrite(b, 1, changed, f) == changed;

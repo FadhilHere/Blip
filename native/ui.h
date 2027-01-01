@@ -76,6 +76,7 @@ void bu_video_close(void);              // also lets go of the file
 void bu_video_play(uint32_t play);
 void bu_video_seek(uint32_t ms);        // exact, also while dragging: only the newest wish counts
 void bu_video_volume(float volume);     // 0 to 1
+void bu_video_levels(uint32_t stems, float game, float chat, float mic); // see BcClip; 1 is as recorded
 void bu_video_state(BuVideo *out);
 void bu_video_draw(float x, float y, float w, float h, float radius); // fitted in the box with its shape kept, black around
 void bu_video_frame(float x, float y, float w, float h, float radius, const BcFrame *frame); // as bc_reframe would make it

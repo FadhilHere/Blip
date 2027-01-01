@@ -16,6 +16,8 @@
 #include <codecapi.h>
 #include <icodecapi.h>
 #include <mmdeviceapi.h>
+#include <audioclientactivationparams.h>
+#include <tlhelp32.h>
 #include <audioclient.h>
 #include <avrt.h>
 #include <psapi.h>
@@ -283,6 +285,8 @@ typedef struct {
 static SRWLOCK sound_lock = SRWLOCK_INIT;
 static Track pc = {.name = "PC sound", .flow = eRender, .channels = 2};
 static Track mic = {.name = "Microphone", .flow = eCapture, .channels = 1};
+// What a voice chat program plays, while one runs. Then `pc` is everything else.
+static Track chat = {.name = "Voice chat", .channels = 1};
 
 static int64_t to_frame(int64_t time) { return time / 1250 * 6 + time % 1250 * 6 / 1250; }
 
@@ -396,15 +400,18 @@ int64_t sound_next(int source) {
     return next;
 }
 
+// One frame of a track, or NULL where nothing was recorded. With the lock held.
+static const int16_t *track_at(const Track *t, int64_t f) {
+    return t->data && f >= t->first && f < t->next && f >= t->next - t->size ? t->data + f % t->size * t->channels : NULL;
+}
+
 void sound_get(int source, int64_t at, int frames, float *out) {
-    const Track *t = source == FROM_MIC ? &mic : &pc;
     AcquireSRWLockShared(&sound_lock);
     for (int i = 0; i < frames; i++) {
-        int64_t f = at + i;
-        out[i] = 0;
-        if (!t->data || f < t->first || f >= t->next || f < t->next - t->size) continue;
-        const int16_t *s = t->data + f % t->size * t->channels;
-        out[i] = (t->channels == 2 ? (s[0] + s[1]) / 2 : s[0]) / 32768.0f;
+        const int16_t *s = track_at(source == FROM_MIC ? &mic : &pc, at + i);
+        int sum = !s ? 0 : source == FROM_MIC ? s[0] : (s[0] + s[1]) / 2;
+        if (source == FROM_PC && (s = track_at(&chat, at + i))) sum += s[0];
+        out[i] = (float)sum / 32768.0f;
     }
     ReleaseSRWLockShared(&sound_lock);
 }
@@ -520,6 +527,175 @@ done:
     free(heard);
 }
 
+// ---- Voice chat on its own ---------------------------------------------------------------------------------
+// Windows can record one program, or all but one. The game is never touched: it is in "all but the chat". Windows keeps
+// only 10 ms of these, so a thread of its own fetches them as they come, at the priority for sound. Even with a busy CPU
+// nothing was lost that way.
+
+enum { TOGETHER = 0, ASKED = 1, APART = 2 };
+static volatile LONG split; // who records the PC: audio_main, or chat_main once audio_main has let go
+static HANDLE chat_thread;
+
+// The first process of a running chat program, or 0. Its children make the sound.
+static DWORD chat_program(void) {
+    static const wchar_t *const names[] = {L"Discord.exe", L"DiscordPTB.exe", L"DiscordCanary.exe", L"Vesktop.exe", L"TeamSpeak.exe", L"ts3client_win64.exe", L"mumble.exe"};
+    enum { MOST = 64 };
+    struct { DWORD id, parent; } seen[MOST];
+    int count = 0;
+    HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (all == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W p = {.dwSize = sizeof p};
+    for (BOOL more = Process32FirstW(all, &p); more && count < MOST; more = Process32NextW(all, &p)) {
+        for (int i = 0; i < (int)(sizeof names / sizeof *names); i++) {
+            if (_wcsicmp(p.szExeFile, names[i])) continue;
+            seen[count].id = p.th32ProcessID;
+            seen[count++].parent = p.th32ParentProcessID;
+            break;
+        }
+    }
+    CloseHandle(all);
+    for (int i = 0; i < count; i++) {
+        BOOL child = FALSE;
+        for (int k = 0; k < count; k++) child |= k != i && seen[k].id == seen[i].parent;
+        if (!child) return seen[i].id;
+    }
+    return 0;
+}
+
+typedef struct { IActivateAudioInterfaceCompletionHandler handler; HANDLE done; } Waiter;
+static HRESULT STDMETHODCALLTYPE waiter_query(IActivateAudioInterfaceCompletionHandler *me, REFIID id, void **out) {
+    static const GUID agile = {0x94ea2b94, 0xe9cc, 0x49e0, {0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90}};
+    static const GUID mine = {0x41d949ab, 0x9862, 0x444a, {0x80, 0xf6, 0xc2, 0x61, 0x33, 0x4d, 0xa5, 0xeb}};
+    BOOL known = IsEqualGUID(id, &IID_IUnknown) || IsEqualGUID(id, &agile) || IsEqualGUID(id, &mine);
+    *out = known ? me : NULL;
+    return known ? S_OK : E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE waiter_ref(IActivateAudioInterfaceCompletionHandler *me) { (void)me; return 1; } // never freed
+static HRESULT STDMETHODCALLTYPE waiter_done(IActivateAudioInterfaceCompletionHandler *me, IActivateAudioInterfaceAsyncOperation *o) {
+    (void)o;
+    SetEvent(((Waiter *)me)->done);
+    return S_OK;
+}
+
+// Gets a track ready to record what a program and its children play, or all but that.
+static HRESULT track_open_program(Track *t, DWORD program, BOOL only, HANDLE ready) {
+    static IActivateAudioInterfaceCompletionHandlerVtbl table = {waiter_query, waiter_ref, waiter_ref, waiter_done};
+    static Waiter waiter = {.handler.lpVtbl = &table};
+    HRESULT hr, result = E_FAIL;
+    int where = 0;
+    IActivateAudioInterfaceAsyncOperation *operation = NULL;
+    IUnknown *made = NULL;
+    AUDIOCLIENT_ACTIVATION_PARAMS wish = {.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK};
+    wish.ProcessLoopbackParams.TargetProcessId = program;
+    wish.ProcessLoopbackParams.ProcessLoopbackMode = only ? PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE : PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+    PROPVARIANT packed = {.vt = VT_BLOB, .blob = {sizeof wish, (BYTE *)&wish}};
+    if (!waiter.done) waiter.done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    TRY(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IID_IAudioClient, &packed, &waiter.handler, &operation));
+    if (WaitForSingleObject(waiter.done, 5000) != WAIT_OBJECT_0) {
+        waiter.done = NULL; // a late answer must not count for the next one
+        operation = NULL;
+        TRY(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+    }
+    TRY(operation->lpVtbl->GetActivateResult(operation, &result, &made));
+    TRY(result);
+    TRY(IUnknown_QueryInterface(made, &IID_IAudioClient, (void **)&t->client));
+    WAVEFORMATEX format = {.wFormatTag = WAVE_FORMAT_PCM, .nChannels = (WORD)t->channels, .nSamplesPerSec = RATE,
+                           .nAvgBytesPerSec = RATE * t->channels * 2, .nBlockAlign = (WORD)(t->channels * 2), .wBitsPerSample = 16};
+    TRY(IAudioClient_Initialize(t->client, AUDCLNT_SHAREMODE_SHARED,
+                                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, SECOND, 0, &format, NULL));
+    TRY(IAudioClient_SetEventHandle(t->client, ready));
+    TRY(IAudioClient_GetService(t->client, &IID_IAudioCaptureClient, (void **)&t->source));
+    t->offset = 0;
+done:
+    (void)where;
+    RELEASE(made);
+    RELEASE(operation);
+    if (FAILED(hr)) track_close(t);
+    return hr;
+}
+
+// Room for the chat only while there is one: a clip of its silence is not worth the memory.
+static BOOL chat_room(BOOL wanted) {
+    BOOL old = chat.data && to_frame(now()) - chat.next > chat.size;
+    if (!wanted && old) {
+        AcquireSRWLockExclusive(&sound_lock);
+        VirtualFree(chat.data, 0, MEM_RELEASE);
+        chat.data = NULL;
+        ReleaseSRWLockExclusive(&sound_lock);
+    } else if (wanted && !chat.data) {
+        int64_t size = (int64_t)(cfg.seconds + 10) * RATE;
+        int16_t *data = VirtualAlloc(NULL, (size_t)size * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        AcquireSRWLockExclusive(&sound_lock);
+        chat.size = size;
+        chat.next = chat.first = to_frame(now());
+        chat.data = data;
+        ReleaseSRWLockExclusive(&sound_lock);
+    }
+    return chat.data != NULL;
+}
+
+// Records both until the program ends or something breaks.
+static HRESULT chat_record(DWORD id, HANDLE program, HANDLE heard, HANDLE rest) {
+    HRESULT hr;
+    int where = 0;
+    Track other = {.channels = 2}; // pc gets these when audio_main has let go of it
+    TRY(track_open_program(&chat, id, TRUE, heard));
+    TRY(track_open_program(&other, id, FALSE, rest));
+    InterlockedExchange(&split, ASKED);
+    for (int i = 0; split != APART && i < 200 && !stopping; i++) Sleep(10);
+    if (split != APART) TRY(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+    pc.client = other.client;
+    pc.source = other.source;
+    pc.offset = 0;
+    other.client = NULL;
+    other.source = NULL;
+    TRY(IAudioClient_Start(pc.client));
+    TRY(IAudioClient_Start(chat.client));
+    logf_("Voice chat: recording on its own");
+    HANDLE all[4] = {stop_event, program, heard, rest};
+    for (;;) {
+        DWORD what = WaitForMultipleObjects(4, all, FALSE, 1000);
+        if (what == WAIT_OBJECT_0 || what == WAIT_OBJECT_0 + 1 || what == WAIT_FAILED) break;
+        TRY(track_read(&pc));
+        TRY(track_read(&chat));
+    }
+done:
+    (void)where;
+    if (split == APART) track_close(&pc);
+    track_close(&other);
+    track_close(&chat);
+    InterlockedExchange(&split, TOGETHER);
+    return hr;
+}
+
+static DWORD WINAPI chat_main(void *unused) {
+    (void)unused;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    HANDLE heard = CreateEventW(NULL, FALSE, FALSE, NULL), rest = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HRESULT last = S_OK;
+    DWORD pause = 500;
+    while (WaitForSingleObject(stop_event, pause) == WAIT_TIMEOUT) {
+        pause = 3000;
+        DWORD id = chat_program(), task = 0;
+        HANDLE program = id ? OpenProcess(SYNCHRONIZE, FALSE, id) : NULL;
+        if (!program || !chat_room(TRUE)) {
+            chat_room(FALSE);
+        } else {
+            HANDLE fast = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
+            HRESULT hr = chat_record(id, program, heard, rest);
+            if (fast) AvRevertMmThreadCharacteristics(fast);
+            if (FAILED(hr) && hr != last) logf_("Voice chat: error 0x%08lx, trying again", hr);
+            if (FAILED(hr)) pause = 10000;
+            last = hr;
+        }
+        if (program) CloseHandle(program);
+    }
+    CloseHandle(heard);
+    CloseHandle(rest);
+    CoUninitialize();
+    return 0;
+}
+
 static DWORD WINAPI audio_main(void *unused) {
     (void)unused;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -537,8 +713,15 @@ static DWORD WINAPI audio_main(void *unused) {
         for (int i = 0; i < 2; i++) {
             Track *t = tracks[i];
             if (!t) continue;
-            HRESULT hr = turn % 10 == 0 && devices ? track_follow(t, devices) : S_OK;
-            if (SUCCEEDED(hr)) hr = track_read(t);
+            HRESULT hr = S_OK;
+            BOOL mine = t != &pc || split == TOGETHER;
+            if (!mine && split == ASKED) {
+                track_read(t);
+                track_close(t);
+                InterlockedCompareExchange(&split, APART, ASKED);
+            }
+            if (mine && (turn % 10 == 0 || (t == &pc && !t->client && !t->last_error)) && devices) hr = track_follow(t, devices);
+            if (mine && SUCCEEDED(hr)) hr = track_read(t);
             if (FAILED(hr)) {
                 if (hr != t->last_error) logf_("%s: error 0x%08lx, trying again", t->name, hr);
                 t->last_error = hr;
@@ -552,8 +735,14 @@ static DWORD WINAPI audio_main(void *unused) {
                 ReleaseSRWLockExclusive(&sound_lock);
             }
         }
+        if (chat.data) { // after the program has ended too
+            AcquireSRWLockExclusive(&sound_lock);
+            if (chat.data) track_silence_until(&chat, to_frame(now()) - RATE / 5);
+            ReleaseSRWLockExclusive(&sound_lock);
+        }
         if (!GetEnvironmentVariableW(L"BLIP_KEEP_CHIME", NULL, 0)) chime_erase(); // set to test the test
     }
+    if (chat_thread) WaitForSingleObject(chat_thread, 2000);
     track_close(&pc);
     track_close(&mic);
     RELEASE(devices);
@@ -568,30 +757,33 @@ static BOOL track_alloc(Track *t) {
     return t->data != NULL;
 }
 
-// Mixes `frames` of sound that start at `at` into 16-bit stereo. `clean` replaces the microphone if it is not NULL.
-static void sound_mix(int64_t at, int16_t *out, int frames, const float *clean) {
+enum { GAME = 0, CHAT = 1, MIC = 2, STEMS = 3 };
+
+// Copies what one source played into 16-bit stereo. `clean` replaces the microphone if it is not NULL.
+static void sound_part(int which, int64_t at, int16_t *out, int frames, const float *clean) {
+    const Track *t = which == GAME ? &pc : which == CHAT ? &chat : &mic;
     AcquireSRWLockShared(&sound_lock);
     for (int i = 0; i < frames; i++) {
-        int left = 0, right = 0;
-        int64_t f = at + i;
-        if (f >= pc.first && f < pc.next && f >= pc.next - pc.size) {
-            const int16_t *s = pc.data + f % pc.size * 2;
-            left = s[0] * (int)cfg.pc_volume / 100;
-            right = s[1] * (int)cfg.pc_volume / 100;
-        }
-        if (clean) {
-            int voice = (int)lrintf(clean[i] * 327.68f * (float)cfg.mic_volume);
-            left += voice;
-            right += voice;
-        } else if (mic.data && f >= mic.first && f < mic.next && f >= mic.next - mic.size) {
-            int voice = mic.data[f % mic.size] * (int)cfg.mic_volume / 100;
-            left += voice;
-            right += voice;
-        }
-        out[i * 2] = (int16_t)min(max(left, -32768), 32767);
-        out[i * 2 + 1] = (int16_t)min(max(right, -32768), 32767);
+        const int16_t *s = track_at(t, at + i);
+        int left = s ? s[0] : 0, right = s ? s[t->channels - 1] : 0;
+        if (which == MIC && clean) left = right = min(max((int)lrintf(clean[i] * 32768), -32768), 32767);
+        out[i * 2] = (int16_t)left;
+        out[i * 2 + 1] = (int16_t)right;
     }
     ReleaseSRWLockShared(&sound_lock);
+}
+
+// Something was said or played. Not exactly zero: some programs send a little dither.
+static BOOL sound_any(int which, int64_t from, int64_t to) {
+    const Track *t = which == GAME ? &pc : which == CHAT ? &chat : &mic;
+    BOOL any = FALSE;
+    AcquireSRWLockShared(&sound_lock);
+    for (int64_t f = from; f < to && !any; f += 7) {
+        const int16_t *s = track_at(t, f);
+        any = s && (abs(s[0]) > 8 || abs(s[t->channels - 1]) > 8);
+    }
+    ReleaseSRWLockShared(&sound_lock);
+    return any;
 }
 
 // ---- Encoder ---------------------------------------------------------------------------------------------
@@ -1355,11 +1547,15 @@ static HRESULT write_mp4(const wchar_t *final, const Packet *packets, uint32_t c
     const Format *f = packets[0].format;
     IMFSinkWriter *writer = NULL;
     IMFMediaType *video = NULL, *aac = NULL, *pcm = NULL;
-    DWORD v, a;
+    DWORD v, a[1 + STEMS];
     enum { BLOCK = RATE / 10 };
+    BcMark marks[1 + STEMS] = {{"All", 256}}; // the mix is the first track, because that is the one that players take
+    static const char *const names[STEMS] = {BC_GAME, BC_CHAT, BC_MIC};
+    const uint32_t volumes[STEMS] = {cfg.pc_volume, cfg.pc_volume, cfg.mic_volume};
+    int stems[STEMS], stem_count = 0;
     Cleaner *cleaner = NULL;
     float *clean = malloc(BLOCK * sizeof(float));
-    int16_t *sound = malloc(BLOCK * 4);
+    int16_t *sound = malloc(BLOCK * 4 * (1 + STEMS));
     if (!sound || !clean) {
         free(sound);
         free(clean);
@@ -1377,14 +1573,24 @@ static HRESULT write_mp4(const wchar_t *final, const Packet *packets, uint32_t c
     if (f->header_size) IMFMediaType_SetBlob(video, &MF_MT_MPEG_SEQUENCE_HEADER, f->header, f->header_size);
     TRY(IMFSinkWriter_AddStream(writer, video, &v));
     TRY(IMFSinkWriter_SetInputMediaType(writer, v, video, NULL));
-    TRY(audio_type(&MFAudioFormat_AAC, 24000, &aac));
-    TRY(audio_type(&MFAudioFormat_PCM, RATE * 4, &pcm));
-    TRY(IMFSinkWriter_AddStream(writer, aac, &a));
-    TRY(IMFSinkWriter_SetInputMediaType(writer, a, pcm, NULL));
-    TRY(IMFSinkWriter_BeginWriting(writer));
-
     int64_t base = packets[0].pts, step = SECOND / f->fps;
     int64_t from = to_frame(base), heard = 0, all = to_frame(packets[count - 1].pts + step) - from;
+    // The sources on their own too, if there is more than one. A microphone that is only for the voice stays out.
+    for (int i = 0; cfg.tracks && i < STEMS; i++) {
+        if (volumes[i] && sound_any(i, from, from + all)) stems[stem_count++] = i;
+    }
+    if (stem_count < 2) stem_count = 0;
+    TRY(audio_type(&MFAudioFormat_PCM, RATE * 4, &pcm));
+    for (int i = 0; i <= stem_count; i++) {
+        RELEASE(aac);
+        // Apps that use Windows to play a clip take the track with the highest bitrate, which has to be the mix.
+        TRY(audio_type(&MFAudioFormat_AAC, !i ? 24000 : stems[i - 1] == GAME ? 20000 : 16000, &aac));
+        TRY(IMFSinkWriter_AddStream(writer, aac, &a[i]));
+        TRY(IMFSinkWriter_SetInputMediaType(writer, a[i], pcm, NULL));
+        if (i) marks[i] = (BcMark){names[stems[i - 1]], volumes[stems[i - 1]] * 256 / 100};
+    }
+    TRY(IMFSinkWriter_BeginWriting(writer));
+
     if (cfg.mic && cfg.clean_mic) cleaner = clean_open(from, from + all);
     for (uint32_t i = 0; i < count; i++) {
         const Packet *p = &packets[i];
@@ -1394,15 +1600,21 @@ static HRESULT write_mp4(const wchar_t *final, const Packet *packets, uint32_t c
         while (heard < all && heard * SECOND / RATE <= p->pts - base) {
             int n = (int)min(BLOCK, all - heard);
             if (cleaner) clean_next(cleaner, clean, n);
-            sound_mix(from + heard, sound, n, cleaner ? clean : NULL);
-            TRY(add_sample(writer, a, heard * SECOND / RATE, n * SECOND / RATE, FALSE, sound, n * 4));
+            for (int k = 0; k < STEMS; k++) sound_part(k, from + heard, sound + (k + 1) * BLOCK * 2, n, cleaner ? clean : NULL);
+            for (int k = 0; k < n * 2; k++) {
+                int sum = 0;
+                for (int j = 0; j < STEMS; j++) sum += sound[(j + 1) * BLOCK * 2 + k] * (int)volumes[j] / 100;
+                sound[k] = (int16_t)min(max(sum, -32768), 32767);
+            }
+            for (int k = 0; k <= stem_count; k++)
+                TRY(add_sample(writer, a[k], heard * SECOND / RATE, n * SECOND / RATE, FALSE, sound + (k ? stems[k - 1] + 1 : 0) * BLOCK * 2, n * 4));
             heard += n;
         }
     }
     TRY(IMFSinkWriter_Finalize(writer));
     RELEASE(writer);
     // Also for square pixels, so that a later change only has to overwrite a few bytes.
-    if (!set_shape(path, cfg.shape_wide, cfg.shape_high)) logf_("The shape could not be written into the clip.");
+    if (!finish_clip(path, cfg.shape_wide, cfg.shape_high, marks, stem_count ? stem_count + 1 : 0)) logf_("The clip could not get its shape and track names.");
     if (!MoveFileExW(path, final, MOVEFILE_REPLACE_EXISTING)) TRY(HRESULT_FROM_WIN32(GetLastError()));
 done:
     if (FAILED(hr)) logf_("Saving failed at line %d: 0x%08lx", where, hr);
@@ -1522,6 +1734,7 @@ int32_t bc_start(const BcConfig *config) {
     if (!control_open()) return 0;
     video_thread = CreateThread(NULL, 0, video_main, NULL, 0, NULL);
     audio_thread = CreateThread(NULL, 0, audio_main, NULL, 0, NULL);
+    if (cfg.tracks && !pc.test_file) chat_thread = CreateThread(NULL, 0, chat_main, NULL, 0, NULL);
     overlay_open();
     if (cfg.voice && cfg.mic) voice_open();
     return stop_event && video_thread && audio_thread;
@@ -1530,7 +1743,7 @@ int32_t bc_start(const BcConfig *config) {
 // Takes what can change while recording. The rest would lose the replay, so the caller starts a new recorder.
 int32_t bc_update(const BcConfig *c) {
     if (c->fps != cfg.fps || c->mbps != cfg.mbps || c->codec != cfg.codec || c->seconds != cfg.seconds || c->mic != cfg.mic ||
-        c->voice != cfg.voice || c->height != cfg.height || c->replay != cfg.replay) return 0;
+        c->voice != cfg.voice || c->height != cfg.height || c->replay != cfg.replay || c->tracks != cfg.tracks) return 0;
     BOOL sign = cfg.sign || cfg.sound, now_ = c->sign || c->sound;
     cfg = *c;
     if (cfg.replay && sign != now_) {

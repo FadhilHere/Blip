@@ -70,6 +70,7 @@ extern service Ui {
     fn video_play(play: u32) = "bu_video_play"
     fn video_seek(ms: u32) = "bu_video_seek"
     fn video_volume(volume: f32) = "bu_video_volume"
+    fn video_levels(stems: u32, game: f32, chat: f32, mic: f32) = "bu_video_levels"
     fn video_state(mut out: Video) = "bu_video_state"
     fn video_draw(x: f32, y: f32, w: f32, h: f32, radius: f32) = "bu_video_draw"
     fn video_frame(x: f32, y: f32, w: f32, h: f32, radius: f32, mut frame: Frame) = "bu_video_frame"

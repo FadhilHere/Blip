@@ -27,6 +27,8 @@ priv struct EngineConfig {
     replay: u32,
     tray: u32,
     patient: u32,
+    tracks: u32,
+    chime_volume: u32,
 }
 
 @repr(C) @derive(Copy)
@@ -66,6 +68,7 @@ extern service Engine {
     fn sign(sign: u32) = "bc_sign"
     fn heard(mut out: [u8]) -> i32 = "bc_heard"
     fn heard_from_pc(mut out: [u8]) -> i32 = "bc_heard_from_pc"
+    fn chime_try(volume: u32) = "bc_chime_try"
     fn shape(path: std.ffi.CStr, wide: u32, high: u32) -> i32 = "bc_shape"
     fn test_sound(source: u32, path: std.ffi.CStr) = "bc_test_sound"
 }
@@ -304,6 +307,8 @@ priv fn config_of(o: Options) -> EngineConfig {
         replay: if s.replay { 1 } else { 0 },
         tray: if testing { 0 } else { 1 },
         patient: if o.patient { 1 } else { 0 },
+        tracks: if s.tracks { 1 } else { 0 },
+        chime_volume: s.chime,
     }
 }
 

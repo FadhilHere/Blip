@@ -23,6 +23,13 @@ void sound_get(int source, int64_t at, int frames, float *out); // mono; silence
 
 BOOL set_shape(const wchar_t *path, uint32_t wide, uint32_t high);
 
+// The sound tracks of a clip: the mix of all, then what it is made of, each with the volume it has in the mix.
+#define BC_GAME "Game"
+#define BC_CHAT "Chat"
+#define BC_MIC "Mic"
+typedef struct { const char *name; uint32_t volume; } BcMark; // 256 is as recorded
+BOOL finish_clip(const wchar_t *path, uint32_t wide, uint32_t high, const BcMark *marks, int count); // shape and sound tracks
+
 // The microphone without its noise.
 typedef struct Cleaner Cleaner;
 Cleaner *clean_open(int64_t from, int64_t to);

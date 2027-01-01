@@ -24,9 +24,16 @@ static void note(Wave *w, float start, float pitch, float volume) {
 
 void chime(uint32_t sign) {
     static Wave waves[5];
+    static uint32_t made[5];
     if (sign < BC_SIGN_READY || sign > BC_SIGN_FAILED || sign == BC_SIGN_SAVING) return;
+    if (chime_at) return; // one at a time, or the first would stay in the recording
     Wave *w = &waves[sign];
-    if (!w->header[0]) {
+    if (!cfg.chime_volume) return;
+    if (made[sign] != cfg.chime_volume) {
+        PlaySoundW(NULL, NULL, 0); // it may still read the old one
+        made[sign] = cfg.chime_volume;
+        memset(w, 0, sizeof *w);
+        float v = (float)cfg.chime_volume / 100;
         uint32_t data = sizeof w->samples, riff = data + 36, fmt = 16, rate = RATE, bytes = RATE * 2;
         uint16_t pcm = 1, channels = 1, block = 2, bits = 16;
         memcpy(w->header, "RIFF....WAVEfmt ", 16);
@@ -40,12 +47,18 @@ void chime(uint32_t sign) {
         memcpy(w->header + 34, &bits, 2);
         memcpy(w->header + 36, "data", 4);
         memcpy(w->header + 40, &data, 4);
-        if (sign == BC_SIGN_READY) note(w, 0, 660, 0.12f);
-        if (sign == BC_SIGN_SAVED) { note(w, 0, 880, 0.2f); note(w, 0.08f, 1318.5f, 0.2f); }
-        if (sign == BC_SIGN_FAILED) { note(w, 0, 330, 0.25f); note(w, 0.1f, 220, 0.25f); }
+        if (sign == BC_SIGN_READY) note(w, 0, 660, 0.12f * v);
+        if (sign == BC_SIGN_SAVED) { note(w, 0, 880, 0.2f * v); note(w, 0.08f, 1318.5f, 0.2f * v); }
+        if (sign == BC_SIGN_FAILED) { note(w, 0, 330, 0.25f * v); note(w, 0.1f, 220, 0.25f * v); }
     }
-    if (chime_at) return; // one at a time, or the first would stay in the recording
     chime_samples = w->samples;
     chime_at = now() / 1250 * 6;
     PlaySoundW((LPCWSTR)w, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
+
+// In the app, where the user chooses how loud it is.
+void bc_chime_try(uint32_t volume) {
+    cfg.chime_volume = volume;
+    chime(BC_SIGN_SAVED);
+    chime_at = 0; // nothing is recorded here
 }

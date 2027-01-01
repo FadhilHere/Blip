@@ -21,6 +21,9 @@
 #include <mmdeviceapi.h>
 #include <stdlib.h>
 #include <string.h>
+extern "C" {
+#include "clips.h"
+}
 #include "ui.h"
 
 // In ui.cpp.
@@ -116,6 +119,8 @@ struct Reader {
     bool bt601, full;                // colors
     int64_t duration;
     WAVEFORMATEX *wave;              // of the sound
+    int stems, kind[3];              // the tracks that are played instead of the first
+    DWORD mix, stem[3];
 };
 
 struct Frame { IMFSample *sample; int64_t time, end; };
@@ -159,11 +164,26 @@ static void reader_format(Reader &r) {
     drop(now);
 }
 
+// Plays the tracks the mix was made of instead of it.
+static bool reader_stems(Reader &r, uint32_t stems) {
+    for (int k = 0; k < 3; k++) {
+        if (!(stems & 1u << k)) continue;
+        const DWORD i = bc_sound_stream(r.reader, k);
+        IMFMediaType *wish = nullptr;
+        bool good = SUCCEEDED(MFCreateMediaType(&wish)) && SUCCEEDED(MFInitMediaTypeFromWaveFormatEx(wish, r.wave, sizeof *r.wave + r.wave->cbSize)) &&
+                    SUCCEEDED(r.reader->SetStreamSelection(i, TRUE)) && SUCCEEDED(r.reader->SetCurrentMediaType(i, nullptr, wish));
+        drop(wish);
+        if (!good) return false;
+        r.stem[r.stems] = i;
+        r.kind[r.stems++] = k;
+    }
+    return r.stems && SUCCEEDED(r.reader->SetStreamSelection(r.mix, FALSE));
+}
+
 static bool reader_open(Reader &r, const wchar_t *path, bool sound, const Gpu *g) { // without a GPU also if there is one
     r = {};
     IMFAttributes *a = nullptr;
     IMFMediaType *t = nullptr;
-    const DWORD stream = sound ? MF_SOURCE_READER_FIRST_AUDIO_STREAM : MF_SOURCE_READER_FIRST_VIDEO_STREAM;
     bool good = false;
     if (FAILED(MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, path, &r.bytes))) return false;
     MFCreateAttributes(&a, 4);
@@ -178,6 +198,8 @@ static bool reader_open(Reader &r, const wchar_t *path, bool sound, const Gpu *g
     if (a && SUCCEEDED(MFCreateSourceReaderFromByteStream(r.bytes, a, &r.reader)) && SUCCEEDED(MFCreateMediaType(&t))) {
         r.gpu = g ? g->device : nullptr;
         r.reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+        r.mix = sound ? bc_sound_stream(r.reader, -1) : 0;
+        const DWORD stream = sound ? r.mix : MF_SOURCE_READER_FIRST_VIDEO_STREAM;
         r.reader->SetStreamSelection(stream, TRUE);
         t->SetGUID(MF_MT_MAJOR_TYPE, sound ? MFMediaType_Audio : MFMediaType_Video);
         t->SetGUID(MF_MT_SUBTYPE, sound ? MFAudioFormat_Float : g ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
@@ -191,7 +213,7 @@ static bool reader_open(Reader &r, const wchar_t *path, bool sound, const Gpu *g
     drop(a);
     if (good && sound) {
         UINT32 size;
-        good = SUCCEEDED(r.reader->GetCurrentMediaType(stream, &t)) && SUCCEEDED(MFCreateWaveFormatExFromMFMediaType(t, &r.wave, &size));
+        good = SUCCEEDED(r.reader->GetCurrentMediaType(r.mix, &t)) && SUCCEEDED(MFCreateWaveFormatExFromMFMediaType(t, &r.wave, &size));
         drop(t);
     } else if (good) {
         PROPVARIANT v = {};
@@ -212,12 +234,13 @@ static bool reader_seek(Reader &r, int64_t to) {
 }
 
 // 1 a frame, 0 the end, -1 an error.
-static int reader_next(Reader &r, bool sound, Frame &f) {
+static int reader_next(Reader &r, bool sound, Frame &f, int stem = 0) {
+    const DWORD stream = !sound ? MF_SOURCE_READER_FIRST_VIDEO_STREAM : r.stems ? r.stem[stem] : r.mix;
     for (;;) {
         DWORD flags = 0;
         LONGLONG time = 0, length = 0;
         f = {};
-        HRESULT hr = r.reader->ReadSample(sound ? MF_SOURCE_READER_FIRST_AUDIO_STREAM : MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &time, &f.sample);
+        HRESULT hr = r.reader->ReadSample(stream, 0, nullptr, &flags, &time, &f.sample);
         if (FAILED(hr) || flags & MF_SOURCE_READERF_ERROR) { drop(f.sample); return -1; }
         if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED && !sound) reader_format(r);
         if (f.sample) {
@@ -635,6 +658,8 @@ struct Player {
     Frame queue[QUEUE], shown;
     uint32_t count, shown_serial;
     Reader info;                                     // format only
+    uint32_t stems;                                  // the tracks to play instead of the mix, as in BcClip
+    float levels[3];                                 // of each
     Gpu gpu;
 };
 static Player pl;       // all zero is closed
@@ -911,6 +936,32 @@ static bool sound_open(Sound &s) {
     return good;
 }
 
+// Mixes the other tracks into the piece of the first. All were written side by side, so theirs have its time and length.
+static void sound_mix(Sound &s) {
+    float levels[3];
+    AcquireSRWLockExclusive(&pl.lock);
+    memcpy(levels, pl.levels, sizeof levels);
+    ReleaseSRWLockExclusive(&pl.lock);
+    float *to = (float *)s.bytes, gain = levels[s.r.kind[0]];
+    const DWORD n = s.size / 4;
+    for (DWORD i = 0; i < n; i++) to[i] *= gain;
+    for (int k = 1; k < s.r.stems; k++) {
+        Frame f;
+        if (reader_next(s.r, true, f, k) != 1) continue;
+        IMFMediaBuffer *data = nullptr;
+        BYTE *from;
+        DWORD size;
+        if (SUCCEEDED(f.sample->ConvertToContiguousBuffer(&data)) && SUCCEEDED(data->Lock(&from, nullptr, &size))) {
+            gain = levels[s.r.kind[k]];
+            for (DWORD i = 0; i < n && i < size / 4; i++) to[i] += ((const float *)from)[i] * gain;
+            data->Unlock();
+        }
+        drop(data);
+        drop(f.sample);
+    }
+    for (DWORD i = 0; i < n; i++) to[i] = to[i] > 1 ? 1 : to[i] < -1 ? -1 : to[i]; // as in the file
+}
+
 // The next piece of sound; cuts what is before the start, or leaves a silence if it begins later.
 static bool sound_read(Sound &s) {
     const WAVEFORMATEX &w = *s.r.wave;
@@ -918,6 +969,7 @@ static bool sound_read(Sound &s) {
         piece_done(s);
         if (reader_next(s.r, true, s.piece) != 1) { s.end = true; break; }
         if (FAILED(s.piece.sample->ConvertToContiguousBuffer(&s.data)) || FAILED(s.data->Lock(&s.bytes, nullptr, &s.size))) { s.bytes = nullptr; s.end = true; break; }
+        if (s.r.stems) sound_mix(s);
         int64_t place = llround((double)(s.piece.time - s.from) * w.nSamplesPerSec / SECOND) - (int64_t)s.written; // where it belongs
         s.at = 0;
         if (!s.written && place < 0) {
@@ -963,6 +1015,10 @@ static DWORD WINAPI audio_main(void *) {
     Sound s = {};
     s.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     bool on = false, opened = started && reader_open(s.r, pl.path, true, nullptr);
+    if (opened && pl.stems && !reader_stems(s.r, pl.stems)) { // then the mix
+        reader_close(s.r);
+        opened = reader_open(s.r, pl.path, true, nullptr);
+    }
     uint32_t mine = 0;
     int64_t begun = 0;
     float set = -1; // volume of the stream
@@ -1161,6 +1217,14 @@ extern "C" void bu_video_volume(float volume) {
     loud = volume > 0 ? fminf(volume, 1) : 0;
     ReleaseSRWLockExclusive(&pl.lock);
     if (pl.audio_event) SetEvent(pl.audio_event);
+}
+
+// Plays the tracks of a clip, each as loud as this, instead of their mix. Which they are is only asked for before it plays.
+extern "C" void bu_video_levels(uint32_t stems, float game, float chat, float mic) {
+    AcquireSRWLockExclusive(&pl.lock);
+    pl.stems = stems;
+    pl.levels[0] = game, pl.levels[1] = chat, pl.levels[2] = mic;
+    ReleaseSRWLockExclusive(&pl.lock);
 }
 
 extern "C" void bu_video_state(BuVideo *out) {

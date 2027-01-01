@@ -11,7 +11,7 @@ Package {
             lib_dirs: ["voice", "build/lib"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS", "-Wl,/DELAYLOAD:winhttp.dll"]
             c_flags: ["-std=c23", "-O2", "-Wno-missing-braces"]
-            libs: ["mfplat", "mfreadwrite", "mfuuid", "mf", "d3d11", "dxgi", "dxguid", "ole32", "oleaut32", "uuid", "user32", "shell32", "winmm", "gdi32", "advapi32", "runtimeobject", "bloodvoice", "blipui", "d2d1", "dwrite", "dwmapi", "windowscodecs", "propsys", "avrt", "shlwapi", "kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "synchronization", "bcrypt", "winhttp", "delayimp"]
+            libs: ["mfplat", "mfreadwrite", "mfuuid", "mf", "d3d11", "dxgi", "dxguid", "ole32", "oleaut32", "uuid", "user32", "shell32", "winmm", "gdi32", "advapi32", "runtimeobject", "bloodvoice", "blipui", "d2d1", "dwrite", "dwmapi", "windowscodecs", "propsys", "avrt", "shlwapi", "kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "synchronization", "bcrypt", "winhttp", "delayimp", "mmdevapi"]
         }
     }
 }

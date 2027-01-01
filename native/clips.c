@@ -120,6 +120,9 @@ typedef struct {
     int64_t empty, shown; // nanoseconds
     int64_t begin;        // own scale
     uint32_t edits;       // more than one part that is shown can't be cut
+    Span udta;
+    int stem;             // 0 game, 1 voice chat, 2 microphone, or -1: see finish_clip
+    uint32_t volume;      // 256 is as recorded
 } Track;
 
 static BOOL read_track(Span trak, uint32_t movie_scale, Track *t) {
@@ -133,6 +136,13 @@ static BOOL read_track(Span trak, uint32_t movie_scale, Track *t) {
     if (t->tkhd.p[0] && t->tkhd.n < 96) return FALSE;
     if (t->mdhd.p[0] && t->mdhd.n < 36) return FALSE;
     t->video = !memcmp(t->hdlr.p + 8, "vide", 4);
+    t->udta = child(trak, "udta");
+    t->stem = -1;
+    static const char *const stems[] = {BC_GAME, BC_CHAT, BC_MIC};
+    Span name = child(t->udta, "name");
+    for (int i = 0; i < 3 && name.p; i++) if (name.n == strlen(stems[i]) && !memcmp(name.p, stems[i], name.n)) t->stem = i;
+    const uint8_t *volume = t->tkhd.p + t->tkhd.n - 48;
+    t->volume = (uint32_t)volume[0] << 8 | volume[1];
     if (!t->video && memcmp(t->hdlr.p + 8, "soun", 4)) return FALSE;
     t->scale = get32(t->mdhd.p + (t->mdhd.p[0] ? 20 : 12));
     if (!t->scale) return FALSE;
@@ -232,6 +242,12 @@ static BOOL facts_of(HANDLE f, BcClip *out) {
     int64_t ms = (v->empty + v->shown + MS / 2) / MS;
     out->duration_ms = ms < 0 || ms > UINT32_MAX ? 0 : (uint32_t)ms;
     out->fps = usual_rate(v);
+    for (uint32_t i = 0; i < m.count; i++) {
+        const Track *t = &m.tracks[i];
+        if (t->video || t->stem < 0 || out->stems & 1u << t->stem) continue;
+        out->stems |= 1u << t->stem;
+        out->levels[t->stem] = min((t->volume * 100 + 128) / 256, 200);
+    }
 
     Span entries = {v->stsd.p + 8, v->stsd.n - 8};
     uint8_t type[4];
@@ -377,6 +393,8 @@ static void copy_box(Out *o, Span body) { if (body.p) add(o, body.p - 8, body.n 
 // One track of the new file.
 typedef struct {
     const Track *from;
+    HANDLE in;            // where its samples are
+    int volume;           // a new one, or -1
     Sample *all, *s; // s is the first one that is copied
     uint32_t count;
     int64_t empty, shown; // nanoseconds
@@ -388,6 +406,7 @@ typedef struct { uint64_t at; uint32_t part, first, count; } Chunk;
 
 typedef struct {
     Movie m;
+    Track mix;            // instead of one of those in m
     Part parts[8];
     uint32_t count;
     Chunk *chunks;
@@ -518,6 +537,10 @@ static void add_movie(Out *o, const Plan *plan, uint64_t base, BOOL wide) {
         longest = max(longest, empty + shown);
         size_t trak = begin(o, "trak");
         add_header(o, t->tkhd, 20, 28, empty + shown);
+        if (p->volume >= 0 && !o->full) {
+            o->b[o->n - 48] = (uint8_t)(p->volume >> 8);
+            o->b[o->n - 47] = (uint8_t)p->volume;
+        }
 
         size_t edts = begin(o, "edts"), elst = begin(o, "elst");
         BOOL big = empty > INT32_MAX || shown > INT32_MAX || p->begin > INT32_MAX;
@@ -551,6 +574,7 @@ static void add_movie(Out *o, const Plan *plan, uint64_t base, BOOL wide) {
         add_table(o, plan, i, base, wide);
         end(o, minf);
         end(o, mdia);
+        copy_box(o, t->udta);
         end(o, trak);
     }
     copy_box(o, child(plan->m.movie, "udta"));
@@ -683,19 +707,20 @@ static BOOL write_all(HANDLE f, const void *data, size_t size) {
     return WriteFile(f, data, (DWORD)size, &done, NULL) && done == size;
 }
 
-static BOOL copy_samples(HANDLE in, HANDLE out, const Plan *plan, int from_percent, int to_percent) {
+static BOOL copy_samples(HANDLE out, const Plan *plan, int from_percent, int to_percent) {
     enum { BLOCK = 1 << 20 };
     uint8_t *block = malloc(BLOCK);
     BOOL good = block != NULL;
     uint64_t copied = 0;
     for (uint32_t c = 0; good && c < plan->chunk_count; c++) {
-        const Sample *s = plan->parts[plan->chunks[c].part].s + plan->chunks[c].first;
+        const Part *p = &plan->parts[plan->chunks[c].part];
+        const Sample *s = p->s + plan->chunks[c].first;
         for (uint32_t i = 0; good && i < plan->chunks[c].count;) {
             uint64_t at = s[i].at, size = s[i].size; // as much as lies in one piece
             for (i++; i < plan->chunks[c].count && s[i].at == at + size; i++) size += s[i].size;
             while (good && size) {
                 uint32_t n = (uint32_t)min(size, BLOCK);
-                good = !job_cancel && read_at(in, at, block, n) && write_all(out, block, n);
+                good = !job_cancel && read_at(p->in, at, block, n) && write_all(out, block, n);
                 at += n;
                 size -= n;
                 copied += n;
@@ -713,45 +738,11 @@ typedef struct {
     int from_percent, to_percent;
 } Cut;
 
-// Writes a part of a clip into a new file. The answer is its size, or 0.
-static uint64_t cut(const wchar_t *path, const wchar_t *to, const Cut *c) {
-    wchar_t temporary[PATH + 32];
-    _snwprintf_s(temporary, PATH + 32, _TRUNCATE, L"%s.unfinished.mp4", to);
-    uint64_t size = 0;
-    const char *problem = "The clip can't be read";
-    HANDLE in = open_clip(path), out = INVALID_HANDLE_VALUE;
-    Plan *plan = calloc(1, sizeof *plan);
+// Writes the file that was planned. The answer is its size, or 0.
+static uint64_t write_plan(Plan *plan, Span ftyp, const wchar_t *to, const Cut *c, const char **problem) {
+    HANDLE out = INVALID_HANDLE_VALUE;
     Out o = {0};
-    uint8_t *b = NULL;
-    Span movie, ftyp;
-    LARGE_INTEGER file;
-    if (in == INVALID_HANDLE_VALUE || !plan || !GetFileSizeEx(in, &file)) goto done;
-    b = load_movie(in, (uint64_t)file.QuadPart, 256 << 20, &movie, &ftyp);
-    problem = "The clip can't be understood";
-    if (!b || !read_movie(movie, &plan->m)) goto done;
-
-    int64_t from = c->from, stop = c->to ? c->to : INT64_MAX;
-    const Track *v = plan->m.video;
-    stop = min(stop, v->empty + v->shown);
-    if (from >= stop || v->edits > 1) goto done;
-    Part *p = &plan->parts[plan->count++];
-    uint32_t n;
-    p->from = v;
-    p->all = load_samples(v, (uint64_t)file.QuadPart, &n);
-    if (!p->all || !plan_video(p, n, &from, &stop)) goto done;
-    for (uint32_t i = 0; i < plan->m.count; i++) {
-        const Track *t = &plan->m.tracks[i];
-        if (t->video) continue;
-        p = &plan->parts[plan->count];
-        *p = (Part){.from = t};
-        if (t->edits > 1) goto done;
-        p->all = load_samples(t, (uint64_t)file.QuadPart, &n);
-        if (p->all && plan_sound(p, n, from, stop)) plan->count++;
-        else free(p->all), p->all = NULL;
-    }
-    // Damaged tables can name the same bytes again and again.
-    if (!plan_chunks(plan) || plan->bytes > (uint64_t)file.QuadPart) goto done;
-
+    uint64_t size = 0;
     // The movie box comes first, so the clip can start to play while it is still loading. Its size is only known once it
     // is made, but does not depend on the places in it.
     BOOL wide = plan->bytes > 0xe0000000;
@@ -772,26 +763,72 @@ static uint64_t cut(const wchar_t *path, const wchar_t *to, const Cut *c) {
         size = base + plan->bytes; // the caller sees that it is too large
         goto done;
     }
-
-    problem = "The new clip can't be written";
-    out = CreateFileW(temporary, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+    *problem = "The new clip can't be written";
+    out = CreateFileW(to, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
     if (out == INVALID_HANDLE_VALUE) goto done;
-    if (!write_all(out, o.b, o.n) || !copy_samples(in, out, plan, c->from_percent, c->to_percent)) goto done;
-    CloseHandle(out);
-    out = INVALID_HANDLE_VALUE;
-    if (job_cancel || !MoveFileExW(temporary, to, 0)) goto done; // never over another clip
-    size = base + plan->bytes;
+    if (write_all(out, o.b, o.n) && copy_samples(out, plan, c->from_percent, c->to_percent)) size = base + plan->bytes;
+done:
+    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+    free(o.b);
+    return size;
+}
+
+static void free_plan(Plan *plan) {
+    if (!plan) return;
+    for (uint32_t i = 0; i < plan->count; i++) free(plan->parts[i].all);
+    free(plan->chunks);
+    free(plan);
+}
+
+// Writes a part of a clip into a new file. The answer is its size, or 0.
+static uint64_t cut(const wchar_t *path, const wchar_t *to, const Cut *c) {
+    wchar_t temporary[PATH + 32];
+    _snwprintf_s(temporary, PATH + 32, _TRUNCATE, L"%s.unfinished.mp4", to);
+    uint64_t size = 0;
+    const char *problem = "The clip can't be read";
+    HANDLE in = open_clip(path);
+    Plan *plan = calloc(1, sizeof *plan);
+    uint8_t *b = NULL;
+    Span movie, ftyp;
+    LARGE_INTEGER file;
+    if (in == INVALID_HANDLE_VALUE || !plan || !GetFileSizeEx(in, &file)) goto done;
+    b = load_movie(in, (uint64_t)file.QuadPart, 256 << 20, &movie, &ftyp);
+    problem = "The clip can't be understood";
+    if (!b || !read_movie(movie, &plan->m)) goto done;
+
+    int64_t from = c->from, stop = c->to ? c->to : INT64_MAX;
+    const Track *v = plan->m.video;
+    stop = min(stop, v->empty + v->shown);
+    if (from >= stop || v->edits > 1) goto done;
+    Part *p = &plan->parts[plan->count++];
+    uint32_t n;
+    *p = (Part){.from = v, .in = in, .volume = -1};
+    p->all = load_samples(v, (uint64_t)file.QuadPart, &n);
+    if (!p->all || !plan_video(p, n, &from, &stop)) goto done;
+    for (uint32_t i = 0; i < plan->m.count; i++) {
+        const Track *t = &plan->m.tracks[i];
+        if (t->video) continue;
+        p = &plan->parts[plan->count];
+        *p = (Part){.from = t, .in = in, .volume = -1};
+        if (t->edits > 1) goto done;
+        p->all = load_samples(t, (uint64_t)file.QuadPart, &n);
+        if (p->all && plan_sound(p, n, from, stop)) plan->count++;
+        else free(p->all), p->all = NULL;
+    }
+    // Damaged tables can name the same bytes again and again.
+    if (!plan_chunks(plan) || plan->bytes > (uint64_t)file.QuadPart) goto done;
+
+    size = write_plan(plan, ftyp, temporary, c, &problem);
+    if (!size || (c->most && size > c->most)) goto done;
+    if (job_cancel || !MoveFileExW(temporary, to, 0)) { // never over another clip
+        size = 0;
+        goto done;
+    }
 done:
     if (!size) logf_("%s (error %lu).", job_cancel ? "Cancelled" : problem, GetLastError());
-    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
     if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
     if (!size) DeleteFileW(temporary);
-    if (plan) {
-        for (uint32_t i = 0; i < plan->count; i++) free(plan->parts[i].all);
-        free(plan->chunks);
-    }
-    free(plan);
-    free(o.b);
+    free_plan(plan);
     free(b);
     return size;
 }
@@ -802,17 +839,20 @@ typedef struct {
     wchar_t path[PATH], to[PATH];
     Cut cut;
     uint64_t max_bytes; // 0 has no limit
-    BOOL framed;
+    BOOL framed, mixed;
     BcFrame frame;
+    uint32_t levels[3]; // percent
 } Work;
 
 static BOOL make_copy(Work *w);
+static BOOL remix(Work *w);
 
 static DWORD WINAPI job_main(void *argument) {
     Work *w = argument;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    BOOL good = GetFileAttributesW(w->to) == INVALID_FILE_ATTRIBUTES; // never over another clip
+    BOOL good = w->mixed || GetFileAttributesW(w->to) == INVALID_FILE_ATTRIBUTES; // never over another clip
     if (!good) logf_("There is already a file with the name of the new clip.");
+    else if (w->mixed) good = remix(w);
     else good = w->max_bytes || w->framed ? make_copy(w) : cut(w->path, w->to, &w->cut) != 0;
     free(w);
     if (good) job_percent = 100;
@@ -820,17 +860,19 @@ static DWORD WINAPI job_main(void *argument) {
     return 0;
 }
 
-static int32_t start_job(const char *path, uint32_t from_ms, uint32_t to_ms, uint64_t max_bytes, const BcFrame *frame, const char *to) {
+static int32_t start_job(const char *path, uint32_t from_ms, uint32_t to_ms, uint64_t max_bytes, const BcFrame *frame, const uint32_t *levels, const char *to) {
     static volatile LONG starting;
     if (InterlockedExchange(&starting, 1)) return 0;
     Work *w = NULL;
     BOOL good = job_state != BC_JOB_RUNNING && (!to_ms || to_ms > from_ms) && (w = calloc(1, sizeof *w));
-    good = good && widen(path, w->path) && widen(to, w->to) && lstrcmpiW(w->path, w->to);
+    good = good && widen(path, w->path) && widen(to, w->to) && (levels || lstrcmpiW(w->path, w->to));
     if (good) {
         w->cut = (Cut){.from = from_ms * MS, .to = to_ms * MS, .to_percent = 100};
         w->max_bytes = max_bytes;
         w->framed = frame != NULL;
         if (frame) w->frame = *frame;
+        w->mixed = levels != NULL;
+        if (levels) memcpy(w->levels, levels, sizeof w->levels);
         job_percent = job_cancel = 0;
         InterlockedExchange(&job_state, BC_JOB_RUNNING);
         HANDLE thread = CreateThread(NULL, 0, job_main, w, 0, NULL);
@@ -846,11 +888,11 @@ static int32_t start_job(const char *path, uint32_t from_ms, uint32_t to_ms, uin
 }
 
 int32_t bc_cut(const char *path, uint32_t from_ms, uint32_t to_ms, const char *to) {
-    return start_job(path, from_ms, to_ms, 0, NULL, to);
+    return start_job(path, from_ms, to_ms, 0, NULL, NULL, to);
 }
 
 int32_t bc_shrink(const char *path, uint32_t from_ms, uint32_t to_ms, uint64_t max_bytes, const char *to) {
-    return max_bytes ? start_job(path, from_ms, to_ms, max_bytes, NULL, to) : 0;
+    return max_bytes ? start_job(path, from_ms, to_ms, max_bytes, NULL, NULL, to) : 0;
 }
 
 static BOOL inside(float at, float size) { return at >= -0.001f && size > 0.001f && at + size <= 1.001f; } // also FALSE for NaN
@@ -863,7 +905,12 @@ int32_t bc_reframe(const char *path, uint32_t from_ms, uint32_t to_ms, const BcF
     if (!frame || frame->width < 64 || frame->height < 64 || frame->width > 4096 || frame->height > 4096) return 0;
     if ((frame->width | frame->height) & 1 || !frame->count || frame->count > 2 || (frame->blur && !layer_good(&frame->back))) return 0;
     for (uint32_t i = 0; i < frame->count; i++) if (!layer_good(&frame->layers[i])) return 0;
-    return start_job(path, from_ms, to_ms, 0, frame, to);
+    return start_job(path, from_ms, to_ms, 0, frame, NULL, to);
+}
+
+int32_t bc_remix(const char *path, uint32_t game, uint32_t chat, uint32_t mic) {
+    uint32_t levels[3] = {min(game, 200), min(chat, 200), min(mic, 200)};
+    return start_job(path, 0, 0, 0, NULL, levels, path);
 }
 
 uint32_t bc_job(uint32_t *percent) {
@@ -1275,12 +1322,28 @@ static HRESULT stretch(Stretcher *s, IMFSample *from, IMFSample **out) {
     return hr;
 }
 
+// Media Foundation has its own order of the tracks, so they are found by name.
+DWORD bc_sound_stream(void *source_reader, int stem) {
+    static const wchar_t *const names[] = {L"All", L"Game", L"Chat", L"Mic"};
+    DWORD found = stem < 0 ? MF_SOURCE_READER_FIRST_AUDIO_STREAM : MF_SOURCE_READER_INVALID_STREAM_INDEX;
+    for (DWORD i = 0; i < 16; i++) {
+        BOOL on;
+        PROPVARIANT name = {0};
+        if (FAILED(IMFSourceReader_GetStreamSelection((IMFSourceReader *)source_reader, i, &on))) break;
+        HRESULT hr = IMFSourceReader_GetPresentationAttribute((IMFSourceReader *)source_reader, i, &MF_SD_STREAM_NAME, &name);
+        BOOL same = SUCCEEDED(hr) && name.vt == VT_LPWSTR && !lstrcmpW(name.pwszVal, names[stem + 1]);
+        PropVariantClear(&name);
+        if (same) return i;
+    }
+    return found;
+}
+
 // What the source reader gives is on the time line of the samples; the edit list has to be added.
 typedef struct { int64_t from, to, video_start, sound_start; BOOL sound; } Range; // 100 ns
 
 static HRESULT encode(const wchar_t *path, const wchar_t *to, const BcClip *clip, const Range *range, const Look *look, const BcFrame *frame, BOOL gpu, int percent_from, int percent_to) {
     enum { V = 0, A = 1 };
-    static const DWORD stream_of[] = {MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_FIRST_AUDIO_STREAM};
+    DWORD stream_of[] = {MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_FIRST_AUDIO_STREAM};
     HRESULT hr;
     int where = 0;
     ID3D11Device *device = NULL;
@@ -1301,6 +1364,7 @@ static HRESULT encode(const wchar_t *path, const wchar_t *to, const BcClip *clip
     TRY(MFCreateSourceReaderFromURL(path, options, &reader));
     RELEASE(options);
     TRY(IMFSourceReader_SetStreamSelection(reader, MF_SOURCE_READER_ALL_STREAMS, FALSE));
+    stream_of[A] = bc_sound_stream(reader, -1);
 
     TRY(MFCreateAttributes(&options, 4));
     IMFAttributes_SetUINT32(options, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, gpu);
@@ -1531,6 +1595,193 @@ static BOOL make_copy(Work *w) {
         MFShutdown();
     }
     CoUninitialize();
+    return good;
+}
+
+// ---- Mixing again -----------------------------------------------------------------------------------------
+
+// What the encoder and the decoder of Windows add in front of a sound, in samples. Left out again, or the sound would come
+// later with each new mix.
+#define LATE 0
+
+// Mixes the tracks of a clip into a sound file.
+static HRESULT mix_tracks(const wchar_t *path, const int *stems, const uint32_t *levels, int count, double seconds, const wchar_t *to) {
+    HRESULT hr;
+    int where = 0;
+    IMFSourceReader *reader = NULL;
+    IMFSinkWriter *writer = NULL;
+    IMFMediaType *type = NULL, *pcm = NULL;
+    IMFSample *sample = NULL, *out = NULL;
+    IMFMediaBuffer *buffer = NULL, *mixed = NULL;
+    DWORD stream, streams[3];
+    TRY(MFCreateSourceReaderFromURL(path, NULL, &reader));
+    TRY(IMFSourceReader_SetStreamSelection(reader, MF_SOURCE_READER_ALL_STREAMS, FALSE));
+    TRY(sound_type(&MFAudioFormat_PCM, RATE, RATE * 4, &pcm));
+    for (int i = 0; i < count; i++) {
+        streams[i] = bc_sound_stream(reader, stems[i]);
+        TRY(IMFSourceReader_SetStreamSelection(reader, streams[i], TRUE));
+        TRY(IMFSourceReader_SetCurrentMediaType(reader, streams[i], NULL, pcm));
+    }
+    TRY(MFCreateSinkWriterFromURL(to, NULL, NULL, &writer));
+    TRY(sound_type(&MFAudioFormat_AAC, RATE, 24000, &type));
+    TRY(IMFSinkWriter_AddStream(writer, type, &stream));
+    TRY(IMFSinkWriter_SetInputMediaType(writer, stream, pcm, NULL));
+    TRY(IMFSinkWriter_BeginWriting(writer));
+
+    int64_t written = 0;
+    BOOL over = FALSE;
+    for (int64_t skip = LATE; !over;) {
+        if (job_cancel) TRY(E_ABORT);
+        // All were written side by side, so a piece of one has the time and the length of that of the others.
+        int *sum = NULL;
+        DWORD samples = 0;
+        for (int i = 0; i < count; i++) {
+            DWORD flags = 0, size = 0;
+            LONGLONG time;
+            BYTE *from;
+            do {
+                hr = IMFSourceReader_ReadSample(reader, streams[i], 0, NULL, &flags, &time, &sample);
+                if (SUCCEEDED(hr) && flags & MF_SOURCE_READERF_ERROR) hr = E_FAIL;
+            } while (SUCCEEDED(hr) && !sample && !(flags & MF_SOURCE_READERF_ENDOFSTREAM));
+            if (SUCCEEDED(hr) && sample) hr = IMFSample_ConvertToContiguousBuffer(sample, &buffer);
+            if (SUCCEEDED(hr) && sample) hr = IMFMediaBuffer_Lock(buffer, &from, NULL, &size);
+            if (SUCCEEDED(hr) && sample) {
+                if (!sum) {
+                    samples = size / 2;
+                    sum = calloc(samples + 1, sizeof *sum);
+                }
+                for (DWORD k = 0; sum && k < min(samples, size / 2); k++) sum[k] += ((const int16_t *)from)[k] * (int)levels[i];
+                IMFMediaBuffer_Unlock(buffer);
+                if (!sum) hr = E_OUTOFMEMORY;
+            }
+            RELEASE(buffer);
+            RELEASE(sample);
+            if (FAILED(hr)) break;
+        }
+        // The end gets back what the start loses.
+        if (SUCCEEDED(hr) && !samples) {
+            over = TRUE;
+            samples = LATE * 2;
+            sum = calloc(samples + 1, sizeof *sum);
+        }
+        DWORD from = (DWORD)min(skip * 2, samples), n = samples - from;
+        skip -= from / 2;
+        if (SUCCEEDED(hr) && n && sum) {
+            BYTE *into;
+            hr = MFCreateMemoryBuffer(n * 2, &mixed);
+            if (SUCCEEDED(hr)) hr = IMFMediaBuffer_Lock(mixed, &into, NULL, NULL);
+            if (SUCCEEDED(hr)) {
+                for (DWORD k = 0; k < n; k++) ((int16_t *)into)[k] = (int16_t)min(max(sum[from + k] / 100, -32768), 32767);
+                IMFMediaBuffer_Unlock(mixed);
+                IMFMediaBuffer_SetCurrentLength(mixed, n * 2);
+                hr = MFCreateSample(&out);
+            }
+            if (SUCCEEDED(hr)) {
+                IMFSample_AddBuffer(out, mixed);
+                IMFSample_SetSampleTime(out, written * SECOND / RATE);
+                IMFSample_SetSampleDuration(out, (int64_t)(n / 2) * SECOND / RATE);
+                hr = IMFSinkWriter_WriteSample(writer, stream, out);
+                written += n / 2;
+            }
+            RELEASE(out);
+            RELEASE(mixed);
+        }
+        free(sum);
+        if (FAILED(hr)) TRY(hr);
+        job_percent = (LONG)min(50.0, 50.0 * (double)written / RATE / max(seconds, 1.0));
+    }
+    TRY(IMFSinkWriter_Finalize(writer));
+done:
+    if (FAILED(hr) && !job_cancel) logf_("Mixing failed at line %d: 0x%08lx", where, hr);
+    RELEASE(type);
+    RELEASE(pcm);
+    RELEASE(writer);
+    RELEASE(reader);
+    return hr;
+}
+
+// Puts a new mix in the place of the old one. The video and the tracks are copied as they are, so this can be done again
+// and again, and nothing gets worse.
+static BOOL remix(Work *w) {
+    wchar_t sound[PATH + 40], whole[PATH + 40];
+    _snwprintf_s(sound, PATH + 40, _TRUNCATE, L"%s.sound.unfinished.mp4", w->path);
+    _snwprintf_s(whole, PATH + 40, _TRUNCATE, L"%s.mixed.unfinished.mp4", w->path);
+    BOOL good = FALSE;
+    const char *problem = "The clip can't be understood";
+    HANDLE in = open_clip(w->path), from = INVALID_HANDLE_VALUE;
+    Plan *plan = calloc(1, sizeof *plan);
+    Movie *fresh = calloc(1, sizeof *fresh);
+    uint8_t *b = NULL, *b2 = NULL;
+    Span movie, movie2, ftyp;
+    LARGE_INTEGER file, file2;
+    FILETIME made, written;
+    uint32_t levels[3], n;
+    int stems[3], count = 0;
+    const Track *mix = NULL;
+    HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    BOOL media = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
+    if (in == INVALID_HANDLE_VALUE || !plan || !fresh || !media || !GetFileSizeEx(in, &file) || !GetFileTime(in, &made, NULL, &written)) goto done;
+    b = load_movie(in, (uint64_t)file.QuadPart, 256 << 20, &movie, &ftyp);
+    if (!b || !read_movie(movie, &plan->m)) goto done;
+    for (uint32_t i = 0; i < plan->m.count; i++) {
+        const Track *t = &plan->m.tracks[i];
+        if (t->video) continue;
+        if (t->stem < 0 && !mix) mix = t;
+        if (t->stem < 0 || count == 3) continue;
+        stems[count] = t->stem;
+        levels[count++] = w->levels[t->stem];
+    }
+    if (!mix || !count) goto done;
+    if (FAILED(mix_tracks(w->path, stems, levels, count, (double)plan->m.video->shown / NS, sound))) goto done;
+    from = open_clip(sound);
+    if (from == INVALID_HANDLE_VALUE || !GetFileSizeEx(from, &file2)) goto done;
+    b2 = load_movie(from, (uint64_t)file2.QuadPart, 256 << 20, &movie2, NULL);
+    if (!b2) goto done;
+    read_movie(movie2, fresh); // FALSE, because there is no video in it
+    if (fresh->count != 1 || fresh->tracks[0].scale != mix->scale) goto done;
+    plan->mix = *mix;
+    plan->mix.stsd = fresh->tracks[0].stsd;
+    plan->mix.length = fresh->tracks[0].length;
+    plan->mix.stbl = fresh->tracks[0].stbl;
+    for (uint32_t i = 0; i < plan->m.count; i++) {
+        const Track *t = &plan->m.tracks[i];
+        BOOL is_mix = t == mix;
+        if (is_mix) t = &plan->mix;
+        Part *p = &plan->parts[plan->count++];
+        *p = (Part){.from = t, .in = is_mix ? from : in, .volume = t->stem < 0 ? -1 : (int)(w->levels[t->stem] * 256 / 100),
+                    .empty = t->empty, .shown = t->shown, .begin = t->begin};
+        p->all = p->s = load_samples(t, (uint64_t)(is_mix ? file2 : file).QuadPart, &n);
+        if (!p->all || t->edits > 1) goto done;
+        p->count = n;
+        p->last = min(max(t->length - p->s[n - 1].time, 1), UINT32_MAX);
+    }
+    if (!plan_chunks(plan) || plan->bytes > (uint64_t)(file.QuadPart + file2.QuadPart)) goto done;
+    Cut all = {.from_percent = 50, .to_percent = 100};
+    if (!write_plan(plan, ftyp, whole, &all, &problem)) goto done;
+    HANDLE f = CreateFileW(whole, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE) { // it is still the clip of that day
+        SetFileTime(f, &made, NULL, &written);
+        CloseHandle(f);
+    }
+    problem = "The clip is in use";
+    CloseHandle(in);
+    in = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 100 && !good; i++) { // a small picture of it may be in the making
+        good = MoveFileExW(whole, w->path, MOVEFILE_REPLACE_EXISTING);
+        if (!good) Sleep(50);
+    }
+done:
+    if (!good) logf_("%s (error %lu).", job_cancel ? "Cancelled" : problem, GetLastError());
+    if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
+    if (from != INVALID_HANDLE_VALUE) CloseHandle(from);
+    DeleteFileW(sound);
+    if (!good) DeleteFileW(whole);
+    free_plan(plan);
+    free(fresh);
+    free(b);
+    free(b2);
+    if (media) MFShutdown();
+    if (SUCCEEDED(com)) CoUninitialize();
     return good;
 }
 

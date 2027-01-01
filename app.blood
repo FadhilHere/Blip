@@ -60,7 +60,10 @@ priv enum Page { Clips, Voice, Settings }
 priv enum Choice { None, Save, Open }
 
 @derive(std.Eq)
-priv enum Job { None, Cut { name: str }, Share { path: str }, Frame { name: str } }
+priv enum Job { None, Cut { name: str }, Share { path: str }, Frame { name: str }, Mix { name: str } }
+
+/// What waits until the new sound is in the clip.
+priv enum Next { None, Cut, Share { name: str, start: u32, end: u32 }, Frame { frame: Frame, kind: str } }
 
 /// What is dragged on the strip under a clip.
 @derive(Copy, std.Eq)
@@ -139,6 +142,13 @@ priv struct App {
     phrase: str,
     writing_phrase: bool,
     job: Job,
+    next: Next,
+    /// How loud the tracks of the open clip are to be, in percent.
+    game: u32,
+    chat: u32,
+    mic: u32,
+    /// The chime is to be heard when the mouse lets go.
+    try_chime: bool,
     re: Reframe,
     percent: u32,
     autostart: bool,
@@ -272,7 +282,9 @@ priv fn App.save_clip(mut a: App) needs { Recorder, Engine } {
 
 // ---- What can be done with a clip --------------------------------------------------------------------------
 
-priv fn App.show(mut a: App, name: str) needs { Ui, Shelf } {
+priv fn App.show(mut a: App, name: str) needs { Ui, Shelf, std.sys.Clock } {
+    if !a.open.is_empty() { a.keep_levels() }
+    a.wait_for(name)
     if a.flyout {
         a.flyout = false
         Ui.mode(WINDOW, WIN_W, WIN_H)
@@ -285,16 +297,21 @@ priv fn App.show(mut a: App, name: str) needs { Ui, Shelf } {
         a.know(i)
         a.from = 0
         a.to = a.clips[i].facts.duration_ms
+        a.game = a.clips[i].facts.game
+        a.chat = a.clips[i].facts.chat
+        a.mic = a.clips[i].facts.mic
     }
     let path = a.path(name)
     if Ui.video_open(path) == 0 { a.say("Can't open this clip.") }
+    a.play_levels()
     Ui.video_volume(a.volume)
     a.p.focus = 0
     a.p.typing = 0
     a.p.again = true
 }
 
-priv fn App.leave(mut a: App) needs { Ui } {
+priv fn App.leave(mut a: App) needs { Ui, Shelf } {
+    a.keep_levels()
     Ui.video_close()
     a.open = ""
     a.re.on = false
@@ -306,7 +323,10 @@ priv fn App.leave(mut a: App) needs { Ui } {
 
 priv fn App.throw_away(mut a: App, name: str) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
     let path = a.path(name)
-    if a.open == name { a.leave() }
+    if a.open == name {
+        a.reset_levels()
+        a.leave()
+    }
     Ui.forget(path)
     let done = provide { std.mem.Arena } {
         match try std.ffi.CStr.from_str(path) { .Ok(c) => Shelf.recycle(c) != 0, .Err(_) => false }
@@ -316,10 +336,82 @@ priv fn App.throw_away(mut a: App, name: str) needs { Ui, Shelf, std.sys.Fs, std
     a.p.again = true
 }
 
+/// The volumes were changed and are not in the clip yet.
+priv fn App.loud_changed(a: App) -> bool {
+    if a.find(a.open) is .Some(i) {
+        let f = a.clips[i].facts
+        f.stems != 0 && (a.game != f.game || a.chat != f.chat || a.mic != f.mic)
+    } else { false }
+}
+
+priv fn App.reset_levels(mut a: App) {
+    if a.find(a.open) is .Some(i) {
+        a.game = a.clips[i].facts.game
+        a.chat = a.clips[i].facts.chat
+        a.mic = a.clips[i].facts.mic
+    }
+}
+
+/// Lets the player play what the sliders say.
+priv fn App.play_levels(a: App) needs { Ui } {
+    if a.find(a.open) is .Some(i) {
+        Ui.video_levels(a.clips[i].facts.stems, a.game.to_f32() / 100.0, a.chat.to_f32() / 100.0, a.mic.to_f32() / 100.0)
+    }
+}
+
+/// Puts the volumes into the clip, if they were changed. Takes about a second, and the clip has to be closed for it.
+priv fn App.keep_levels(mut a: App) -> bool needs { Ui, Shelf } {
+    if !a.loud_changed() || a.job != .None { return false }
+    let name = a.open.clone()
+    let path = a.path(name)
+    Ui.video_close()
+    Ui.forget(path)
+    let began = provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(path) { .Ok(c) => Shelf.remix(c, a.game, a.chat, a.mic) != 0, .Err(_) => false }
+    }
+    if began {
+        a.job = .Mix { name: name.clone() }
+        a.percent = 0
+        if a.find(name) is .Some(i) {
+            a.clips[i].facts.game = a.game
+            a.clips[i].facts.chat = a.chat
+            a.clips[i].facts.mic = a.mic
+        }
+    } else { a.say("Couldn't save the sound.") }
+    a.p.again = true
+    began
+}
+
+/// A clip that is getting its sound can't be opened in that second.
+priv fn App.wait_for(mut a: App, name: str) needs { Shelf, std.sys.Clock } {
+    let same = match a.job { .Mix { name: n } => n == name, _ => false }
+    if !same { return }
+    let percent = 0u32
+    let state = Shelf.job(mut percent)
+    while state == 1 {
+        std.sys.Clock.sleep(std.time.millis(20))
+        state = Shelf.job(mut percent)
+    }
+    a.job = .None
+    a.mixed(name, state == 2)
+}
+
+priv fn App.mixed(mut a: App, name: str, good: bool) needs { Shelf } {
+    if !good { a.say("Couldn't save the sound.") }
+    if a.find(name) is .Some(i) {
+        a.clips[i].looked = false
+        a.know(i)
+    }
+}
+
 /// Makes a copy that Discord takes and shows everywhere, and puts it on the clipboard.
-priv fn App.share(mut a: App, name: str, start: u32, end: u32) needs { Shelf, std.sys.Fs } {
+priv fn App.share(mut a: App, name: str, start: u32, end: u32) needs { Ui, Shelf, std.sys.Fs } {
     if a.job != .None {
         a.say("Still working on the last one.")
+        return
+    }
+    if a.open == name && a.keep_levels() {
+        a.next = .Share { name: name.clone(), start: start, end: end }
         return
     }
     let _ = try std.sys.Fs.make_dir_all(a.temp)
@@ -339,11 +431,12 @@ priv fn App.share(mut a: App, name: str, start: u32, end: u32) needs { Shelf, st
     a.p.again = true
 }
 
-priv fn App.cut(mut a: App) needs { Shelf, std.sys.Fs } {
+priv fn App.cut(mut a: App) needs { Ui, Shelf, std.sys.Fs } {
     if a.job != .None {
         a.say("Still working on the last one.")
         return
     }
+    if a.keep_levels() { a.next = .Cut; return }
     let name = made_name(a.folder, a.open, "cut")
     let path = a.path(a.open)
     let to = a.path(name)
@@ -357,11 +450,12 @@ priv fn App.cut(mut a: App) needs { Shelf, std.sys.Fs } {
     a.p.again = true
 }
 
-priv fn App.reframe(mut a: App, frame: Frame, kind: str) needs { Shelf, std.sys.Fs } {
+priv fn App.reframe(mut a: App, frame: Frame, kind: str) needs { Ui, Shelf, std.sys.Fs } {
     if a.job != .None {
         a.say("Still working on the last one.")
         return
     }
+    if a.keep_levels() { a.next = .Frame { frame: frame, kind: kind.clone() }; return }
     let name = made_name(a.folder, a.open, kind)
     let path = a.path(a.open)
     let to = a.path(name)
@@ -405,12 +499,48 @@ priv fn App.follow_job(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock 
             a.re.made = name.clone()
             a.say("Saved as a new clip.")
         }
+        .Mix { name } => {
+            a.mixed(name, state == 2)
+            let next = std.mem.replace(mut a.next, .None)
+            if a.open == name {
+                // Back to where it was.
+                let from = a.from
+                let to = a.to
+                let on = a.re.on
+                let g = a.game
+                let c = a.chat
+                let m = a.mic
+                a.reset_levels()
+                a.show(name)
+                a.from = from
+                a.to = to
+                a.re.on = on
+                if state != 2 {
+                    a.game = g
+                    a.chat = c
+                    a.mic = m
+                    a.play_levels()
+                    return
+                }
+            }
+            match next {
+                .Cut => a.cut(),
+                .Share { name: n, start, end } => a.share(n, start, end),
+                .Frame { frame, kind } => a.reframe(frame, kind),
+                .None => {}
+            }
+        }
         .None => {}
     }
 }
 
 /// The flyout closes when the user goes to Discord, often before the copy is ready. It gets there all the same.
-priv fn App.finish(a: App) needs { Shelf, std.sys.Clock } {
+priv fn App.finish(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    let mixing = match a.job { .Mix { name } => name.clone(), _ => "" }
+    if !mixing.is_empty() {
+        a.wait_for(mixing)
+        if std.mem.replace(mut a.next, .None) is .Share { name: n, start, end } { a.share(n, start, end) }
+    }
     if a.job == .None { return }
     let percent = 0u32
     let state = Shelf.job(mut percent)
@@ -427,7 +557,7 @@ priv fn App.finish(a: App) needs { Shelf, std.sys.Clock } {
 }
 
 /// Shows a clip stretched as in the game or in the shape of the screen, without touching its video.
-priv fn App.reshape(mut a: App, i: u64, wide: u32, high: u32) needs { Ui, Engine, Shelf } {
+priv fn App.reshape(mut a: App, i: u64, wide: u32, high: u32) needs { Ui, Engine, Shelf, std.sys.Clock } {
     let name = a.clips[i].name.clone()
     let path = a.path(name)
     let from = a.from
@@ -610,7 +740,7 @@ priv fn App.replay_strip(mut a: App, x: f32, y: f32, w: f32) needs { Ui, Recorde
     if pressed { a.save_clip() }
 }
 
-priv fn App.recent(mut a: App, b: Box4) needs { Ui, Shelf, std.sys.Fs } {
+priv fn App.recent(mut a: App, b: Box4) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
     a.list.begin(mut a.p, b)
     let y = b.y + 12.0 - a.list.at
     put(b.x + 15.0, y, 200.0, 28.0, "Recent", 12.0, 600, TEXT)
@@ -928,11 +1058,11 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
     Ui.line(sx + 0.5, screen.y, sx + 0.5, screen.y + sh, 1.0, LINE)
     put(sx + 16.0, screen.y + 14.0, side - 32.0, 28.0, "Details", 20.0, 600, TEXT)
     let f = a.clips[i].facts
-    let names = ["Length", "Size", "Quality", "Codec", "Saved by"]
-    let values = [clock(long), size_name(f.bytes), quality_name(f), codec_name(f.codec), if a.clips[i].by_voice { "Voice" } else { "Hotkey" }]
+    let names = ["Length", "Size", "Quality"]
+    let values = [clock(long), size_name(f.bytes), "${quality_name(f)}, ${codec_name(f.codec)}"]
     let ry = screen.y + 50.0
     let buttons = screen.y + sh - 16.0 - 32.0 * 4.0 - 24.0
-    for n in 0u64..5 {
+    for n in 0u64..3 {
         if ry + 32.0 < buttons {
             Ui.line(sx + 16.0, ry + 0.5, sx + side - 16.0, ry + 0.5, 1.0, LINE)
             put(sx + 16.0, ry, side - 32.0, 32.0, names[n], 13.0, 400, TEXT_3)
@@ -950,7 +1080,30 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
         let picked = a.p.choice(box4(sx + 16.0, ry + 32.0, side - 32.0, 32.0), ["Wide 16:9", "Original 4:3"], chosen)
         if picked == 0 { a.reshape(i, 16, 9) }
         if picked == 1 { a.reshape(i, 4, 3) }
+        ry += 76.0
     }
+    let mixing = match a.job { .Mix { .. } => true, _ => false }
+    if f.stems != 0 && ry + 30.0 < buttons {
+        Ui.line(sx + 16.0, ry + 0.5, sx + side - 16.0, ry + 0.5, 1.0, LINE)
+        ry += 6.0
+        let titles = ["Game", "Chat", "Mic"]
+        let levels = [a.game, a.chat, a.mic]
+        for k in 0u64..3 {
+            if (f.stems >> k.to_u32()) & 1 == 0 || ry + 28.0 > buttons { continue }
+            put(sx + 16.0, ry, 44.0, 28.0, titles[k], 13.0, 400, TEXT_3)
+            let at = a.p.slider(sx + 68.0, ry + 2.0, side - 132.0, levels[k].to_f32() / 200.0)
+            let new = (at * 40.0 + 0.5).to_u32() * 5
+            put_right(sx + 16.0, ry, side - 32.0, 28.0, "${levels[k]}%", 12.0, 400, TEXT)
+            // The slider says where it stands also when nobody touches it, and that may be between its steps.
+            if new != levels[k] && a.p.now.down != 0 && a.job == .None {
+                match k { 0 => a.game = new, 1 => a.chat = new, _ => a.mic = new }
+                a.play_levels()
+                a.p.again = true
+            }
+            ry += 28.0
+        }
+    }
+    if mixing { put_center(screen.x, screen.y, screen.w, screen.h, "Saving sound", 14.0, 400, TEXT_2) }
     let bw = side - 32.0
     // With the panel open the keys are for what is in there.
     let keys = a.page == .Clips
@@ -1489,6 +1642,7 @@ priv fn App.settings_pane(mut a: App, b: Box4) needs { Ui, Recorder, Release, En
     }
     let v = a.volume_row(x, mut y, w, "Game volume", a.set.pc_volume)
     if v != a.set.pc_volume { a.set.pc_volume = v; a.changed() }
+    if a.switch_row(x, mut y, w, "Separate game, chat and mic", "Change each volume later, in the clip.", a.set.tracks) { a.set.tracks = !a.set.tracks; a.changed() }
 
     head(x, mut y, "In-game logo")
     let r = a.p.choice(box4(x, y, w, 32.0), ["Always", "On save", "Off"], match a.set.sign { .Always => 0, .OnSave => 1, .Never => 2 })
@@ -1515,6 +1669,11 @@ priv fn App.settings_pane(mut a: App, b: Box4) needs { Ui, Recorder, Release, En
     if r >= 0 { a.set.sound = match r { 0 => .Auto, 1 => .Always, _ => .Never }; a.changed() }
     y += 38.0
     y += put_lines(x, y, w, "Auto: only in fullscreen games, where the logo can't show.", 12.0, TEXT_3) + 8.0
+    if a.set.sound != .Never {
+        let v = a.volume_row(x, mut y, w, "Sound volume", a.set.chime)
+        if v != a.set.chime { a.set.chime = v; a.try_chime = true; a.changed() }
+        if a.try_chime && a.p.now.down == 0 { a.try_chime = false; Engine.chime_try(v) }
+    }
 
     head(x, mut y, "New clip shape")
     let r = a.p.choice(box4(x, y, w, 32.0), ["Same as screen", "4:3"], if a.set.wide == 0 { 0 } else if a.set.wide == 4 { 1 } else { -1 })
@@ -1704,7 +1863,7 @@ pub fn show_app(role: Role, set: Settings) -> u8 needs { Ui, Shelf, Recorder, Re
         p: new_pen(), set: set.clone(), status: no_status(), running: false, starting: 0, clips: [], today: today.date, folder: clips_folder(set),
         data: data_folder(), temp: "${std.sys.Env.var("TEMP") ?? "."}/Blip", voices: "", flyout: flyout, page: .Clips, filter: "", search: "", open: "",
         from: 0, to: 0, volume: 1.0, grab: .Head, resume: false, dragged: 0, list: new_scroll(), gallery: new_scroll(), pane: new_scroll(), take: 0, toast: "", toast_until: 0,
-        write_at: 0, choosing: .None, phrase: "", writing_phrase: false, job: .None, re: new_reframe(), percent: 0, autostart: Recorder.autostart(2) != 0,
+        write_at: 0, choosing: .None, phrase: "", writing_phrase: false, job: .None, next: .None, game: 100, chat: 100, mic: 100, try_chime: false, re: new_reframe(), percent: 0, autostart: Recorder.autostart(2) != 0,
         saw_saved: 0, saw_failed: 0, looked_at: 0, release: 0, release_percent: 0, fresh: "", version: "", closing: false,
     }
     let s = no_status()
@@ -1746,6 +1905,7 @@ pub fn show_app(role: Role, set: Settings) -> u8 needs { Ui, Shelf, Recorder, Re
     }
     if a.choosing != .None { let _ = Engine.ask(ASK_KEYS_ON) }
     if a.write_at != 0 { a.write() }
+    if !a.open.is_empty() { a.keep_levels() }
     Ui.video_close()
     if a.flyout { Recorder.flyout_closed() }
     Ui.close()

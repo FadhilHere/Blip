@@ -49,6 +49,8 @@ typedef struct BcConfig {
     uint32_t replay;         // 0 only shows the tray icon
     uint32_t tray;           // 0 in tests: no icon, no app
     uint32_t patient;        // waits for an older recorder to end
+    uint32_t tracks;         // game, voice chat and microphone also on their own
+    uint32_t chime_volume;   // percent, of Blip's own sounds
 } BcConfig;
 
 typedef struct BcStats {
@@ -120,6 +122,7 @@ int32_t bc_report(const char *path);    // writes what helps to find a problem
 void bc_log_open(const char *path);
 void bc_log(const char *text);
 void bc_sign(uint32_t sign);
+void bc_chime_try(uint32_t volume);     // plays one, from the app
 int32_t bc_heard(uint8_t *out, size_t size);         // what was said, returns its length
 int32_t bc_heard_from_pc(uint8_t *out, size_t size); // what the PC played during it
 int32_t bc_shape(const char *path, uint32_t wide, uint32_t high); // changes how a finished clip is shown

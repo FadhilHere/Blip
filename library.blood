@@ -12,6 +12,12 @@ pub struct Facts {
     shape_wide: u32,
     shape_high: u32,
     codec: u32,
+    /// 1 the game, 2 the voice chat and 4 the microphone can be changed on their own.
+    stems: u32,
+    /// How loud each is in the clip, in percent.
+    game: u32,
+    chat: u32,
+    mic: u32,
 }
 
 /// What can be done with finished clips, in `native/clips.c`.
@@ -20,6 +26,7 @@ extern service Shelf {
     fn cut(path: std.ffi.CStr, start_ms: u32, end_ms: u32, to: std.ffi.CStr) -> i32 = "bc_cut"
     fn shrink(path: std.ffi.CStr, start_ms: u32, end_ms: u32, max_bytes: u64, to: std.ffi.CStr) -> i32 = "bc_shrink"
     fn reframe(path: std.ffi.CStr, start_ms: u32, end_ms: u32, mut frame: Frame, to: std.ffi.CStr) -> i32 = "bc_reframe"
+    fn remix(path: std.ffi.CStr, game: u32, chat: u32, mic: u32) -> i32 = "bc_remix"
     fn job(mut percent: u32) -> u32 = "bc_job"
     fn job_cancel() = "bc_job_cancel"
     fn copy_file(path: std.ffi.CStr) -> i32 = "bc_copy_file"
@@ -44,7 +51,7 @@ pub struct Clip {
 }
 
 pub fn no_facts() -> Facts {
-    Facts { bytes: 0, made_ms: 0, duration_ms: 0, width: 0, height: 0, fps: 0, shape_wide: 1, shape_high: 1, codec: 9 }
+    Facts { bytes: 0, made_ms: 0, duration_ms: 0, width: 0, height: 0, fps: 0, shape_wide: 1, shape_high: 1, codec: 9, stems: 0, game: 100, chat: 100, mic: 100 }
 }
 
 pub fn clip_of(name: str, voices: str) -> Clip {

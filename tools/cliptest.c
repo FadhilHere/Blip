@@ -3,6 +3,7 @@
 //   cliptest cut <clip> <from ms> <to ms> <new>
 //   cliptest shrink <clip> <from ms> <to ms> <max bytes> <new>
 //   cliptest reframe <clip> <from ms> <to ms> <fill|blur|split> <width> <height> <new>
+//   cliptest remix <clip> <game> <chat> <mic>    percent; changes the clip
 //   cliptest cancel <clip> <max bytes, 0 cuts> <new>    stops after 300 ms
 //   cliptest same <clip> <from ms> <cut>         is the cut clip the right part of the clip? Decodes both.
 //   cliptest times <clip>                        first time stamps from Media Foundation
@@ -264,6 +265,10 @@ int wmain(int count, wchar_t **wide) {
             f.layers[1] = (BcLayer){0, 0, w / 0.4f / 2, 0.5f, 0, 0, 1, 0.4f};
         }
         bad = !bc_reframe(a[2], atoi(a[3]), atoi(a[4]), &f, a[8]) || wait_job(TRUE) != BC_JOB_DONE || !facts(a[8]);
+    } else if (!strcmp(what, "remix") && count == 6) {
+        int64_t began = now();
+        bad = !bc_remix(a[2], atoi(a[3]), atoi(a[4]), atoi(a[5])) || wait_job(TRUE) != BC_JOB_DONE || !facts(a[2]);
+        printf("%.0f ms\n", (now() - began) / 1e4);
     } else if (!strcmp(what, "cancel") && count == 5) {
         uint64_t most = _strtoui64(a[3], NULL, 10);
         bad = most ? !bc_shrink(a[2], 0, 0, most, a[4]) : !bc_cut(a[2], 0, 0, a[4]);
