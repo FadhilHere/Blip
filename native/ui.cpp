@@ -494,7 +494,10 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (mouse_x != (GET_X_LPARAM(l) + 0.5f) / ui_scale || mouse_y != (GET_Y_LPARAM(l) + 0.5f) / ui_scale) mouse(E_MOVE, l); // Windows repeats it
         return 0;
     case WM_MOUSELEAVE:
-        if (QUIET) return 0; // the real mouse is elsewhere tracking = false; mouse_gone(); return 0;
+        if (QUIET) return 0; // the real mouse is elsewhere
+        tracking = false;
+        mouse_gone();
+        return 0;
     case WM_NCMOUSEMOVE: mouse_gone(); break;
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
