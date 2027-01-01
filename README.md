@@ -16,7 +16,7 @@ Windows 11, 64-bit. NVIDIA, AMD or Intel graphics. 42 MB.
 
 ## Get started
 
-1. Run the installer. If Windows says **"Windows protected your PC"**, click **More info**, then **Run anyway**. Blip is not code-signed yet.
+1. Run the installer. If Windows says **"Windows protected your PC"**, click **More info**, then **Run anyway**.
 2. Play. Press **F10** or say **"clip that"** to save a clip.
 3. Watch it. **Left-click the Blip icon** near the clock for a small panel with your latest clips, or press **Alt+B** for the full window.
 
@@ -55,8 +55,6 @@ Your PC may give other numbers. Blip does not inject anything into your games.
 Friend too loud? Mic too quiet? Open the clip and move the **Game**, **Chat** and **Mic** sliders. No need to record again, and the video quality stays the same.
 
 - **Chat** works with the Discord desktop app, TeamSpeak, Mumble and Vesktop.
-- Discord in a browser and a game's own voice chat, like in VALORANT, stay part of the **Game** sound.
-- With a virtual mixer like VoiceMeeter or SteelSeries Sonar, chat stays in the **Game** sound too.
 - You can turn this off in Settings. New clips then have one mixed sound.
 
 ## In-game logo
@@ -78,7 +76,7 @@ Open a clip and set **Shape** to **Original 4:3**. It is instant, loses no quali
 
 ## How Blip compares
 
-Blip does one job: it saves the moment that just happened. Other apps do more.
+Blip does one job, and keeps it light: it saves the moment that just happened.
 
 | | Blip | NVIDIA App | OBS Studio | Medal | Outplayed |
 | --- | --- | --- | --- | --- | --- |
@@ -88,23 +86,8 @@ Blip does one job: it saves the moment that just happened. Other apps do more.
 | **Graphics card** | **NVIDIA, AMD, Intel** | NVIDIA only | Any with DirectX 10.1 | NVIDIA, AMD, Intel | NVIDIA, AMD, Intel |
 | **Clip with your voice** | **Your own phrase, offline** | – | – | Needs Windows in English (US) | – |
 | **Game, chat and mic volume after recording** | **Yes** | Mic only | You set it up yourself | Yes | – |
-| **Automatic highlights** | No | In some games | No | In some games | In some games |
-| **Share with a link** | No | No | No | Yes | Yes |
-| **Record a full session** | Planned for 0.4 | Yes | Yes | Yes | Yes |
-| **Works on** | Windows 11 | Windows 10, 11 | Windows, Mac, Linux | Windows 10 and later, phone app | Windows 10, 11 |
 
 <sub>Checked January 2027. "–" means we found nothing about it on their official pages. Apps change, so look there too: [NVIDIA App](https://www.nvidia.com/en-us/software/nvidia-app/), [OBS Studio](https://obsproject.com/), [Medal](https://medal.tv/features), [Outplayed](https://outplayed.tv/premium).</sub>
-
-**Choose something else if…**
-
-- you want highlights saved for you: **Medal** or **Outplayed**
-- you want to share with a link, or watch clips on your phone: **Medal**
-- you stream, or use a Mac or Linux: **OBS Studio**
-- you want to record whole matches today: any of the four above
-- you play on a Steam Deck: **Steam Game Recording**
-- you play in HDR: we have not tested Blip with HDR yet
-
-AMD Adrenalin (for AMD cards) and Xbox Game Bar (part of Windows) can save replays too, and you may already have them.
 
 ## Troubleshooting
 
@@ -113,6 +96,7 @@ AMD Adrenalin (for AMD cards) and Xbox Game Bar (part of Windows) can save repla
 | No mic, or "clip that" does nothing | In Windows Settings, open **Privacy & security > Microphone** and allow desktop apps. Then check **Voice** in Blip. |
 | F10 does nothing | Another app may use it. Pick another key in Settings. |
 | Clips won't play | Switch the codec to **H.264** in Settings. It applies to new clips. |
+| No **Chat** slider | Use the Discord desktop app. Discord in a browser, a game's own voice chat, and chat through VoiceMeeter or Sonar are in the **Game** sound. |
 | Anything else | In Settings, click **Copy log** and paste it in an [issue](https://github.com/FadhilHere/Blip/issues). Your user name is removed, but have a look before you share it. |
 
 To uninstall, use **Installed apps** in Windows Settings. Your clips and settings are kept.
