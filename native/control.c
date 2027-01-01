@@ -17,6 +17,7 @@
 #define STATS 2
 #define TRIM 3
 #define KEYS_BACK 4
+#define SOON 5
 #define HOTKEY 1               // and the three after it
 #define OPEN_KEY (HOTKEY + 4)
 #define REC_KEY (HOTKEY + 5)   // and the three after it
@@ -182,6 +183,8 @@ int32_t bc_game(uint8_t *out, size_t size) {
     return (int32_t)n;
 }
 
+void bc_reload_soon(void) { SetTimer(window, SOON, 2000, NULL); }
+
 void bc_heard_was(uint32_t verdict, const char *text) {
     if (!shared) return;
     memmove(&shared->heard[1], &shared->heard[0], sizeof shared->heard - sizeof shared->heard[0]);
@@ -279,6 +282,10 @@ static LRESULT CALLBACK on_message(HWND w, UINT message, WPARAM a, LPARAM b) {
         if (a == LOOK) look();
         if (a == STATS) push(BC_EVENT_STATS);
         if (a == KEYS_BACK) keys_on();
+        if (a == SOON) {
+            KillTimer(w, SOON);
+            push(BC_EVENT_RELOAD);
+        }
         if (a == TRIM) {
             // Crust: once, because much is used only while the driver starts. Later it would push the replay out of RAM.
             KillTimer(w, TRIM);

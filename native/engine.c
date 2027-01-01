@@ -2256,7 +2256,7 @@ void engine_status(BcStatus *s) {
     }
     ReleaseSRWLockShared(&ring_lock);
     s->rec = bc_record_state();
-    s->rec_ms = s->rec == BC_REC_NONE ? 0 : (uint32_t)(reel_length / 10000);
+    s->rec_ms = s->rec == BC_REC_NONE ? 0 : (uint32_t)(((reel_ending ? reel_ended : now()) - reel_began) / 10000);
     s->rec_bytes = s->rec == BC_REC_NONE ? 0 : reel_bytes;
     s->recorded = (uint32_t)count_recorded;
     s->rec_failed = (uint32_t)count_rec_failed;

@@ -67,6 +67,7 @@ extern service Engine {
     fn next_event() -> i32 = "bc_next_event"
     fn save(path: std.ffi.CStr, seconds: u32) -> i32 = "bc_save"
     fn record(path: std.ffi.CStr) -> i32 = "bc_record"
+    fn reload_soon() = "bc_reload_soon"
     fn record_end() = "bc_record_end"
     fn record_state() -> u32 = "bc_record_state"
     fn recover(folder: std.ffi.CStr) = "bc_recover"
@@ -423,7 +424,7 @@ priv fn record(o: Options) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.
             log(if good { "Recording saved." } else { "The recording could not be saved." })
             if o.test_record { result = if good { 0 } else { 1 }; break }
             used = !set.replay
-            if waiting { again = true; break }
+            if waiting { Engine.reload_soon() }
         }
         let asked = event == EVENT_HEARD && asked_by_voice(set.phrase, o.log_heard)
         if event == EVENT_SAVE || asked || (testing && event == EVENT_STATS && last_save.is_none()) {

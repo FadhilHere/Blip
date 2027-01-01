@@ -119,6 +119,7 @@ int32_t bc_start(const BcConfig *config);
 int32_t bc_update(const BcConfig *config); // 0 if this needs a new start
 void bc_phrase(const char *phrase);     // before bc_start: what the voice recognition expects
 int32_t bc_game(uint8_t *out, size_t size); // title of the game being played, or 0
+void bc_reload_soon(void);              // gives the app time to see the status first
 void bc_heard_was(uint32_t verdict, const char *text);
 int32_t bc_next_event(void);
 int32_t bc_save(const char *path, uint32_t seconds);
