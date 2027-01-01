@@ -1583,11 +1583,6 @@ priv fn App.settings_pane(mut a: App, b: Box4) needs { Ui, Recorder, Release, En
     let w = b.w - 32.0
     let y = b.y + 4.0 - a.pane.at
 
-    if a.outdated() {
-        y += 10.0
-        a.version_row(x, mut y, w)
-        Ui.line(x, y + 0.5, x + w, y + 0.5, 1.0, LINE)
-    }
     head(x, mut y, "Quality")
     let titles = ["Light", "Balanced", "Sharp"]
     let abouts = ["720p, 30 FPS", "1080p, 60 FPS", "Screen, 120 FPS"]
@@ -1730,7 +1725,7 @@ priv fn App.settings_pane(mut a: App, b: Box4) needs { Ui, Recorder, Release, En
     let pick = a.p.button(box4(x + w - 78.0, y + 2.0, 78.0, 32.0), 0, "Change", true)
     y += 52.0
     if a.switch_row(x, mut y, w, "One folder per game", "For new clips. The others stay where they are.", a.set.game_folders) { a.set.game_folders = !a.set.game_folders; a.changed() }
-    if !a.outdated() { a.version_row(x, mut y, w) }
+    a.version_row(x, mut y, w)
     if a.switch_row(x, mut y, w, "Check for updates", "", a.set.updates) { a.set.updates = !a.set.updates; a.changed() }
     put(x, y, w - 110.0, 32.0, "Something wrong?", 13.0, 400, TEXT)
     if a.p.button(box4(x + w - 100.0, y, 100.0, 32.0), 0, "Copy log", true) { a.report() }
@@ -1820,31 +1815,40 @@ priv fn App.update(mut a: App) needs { Ui, Release } {
 }
 
 /// The version, or what to do about a new one.
+/// This version with a button to check, and the new one right below it.
 priv fn App.version_row(mut a: App, x: f32, mut y: f32, w: f32) needs { Ui, Release } {
+    let new = a.outdated() || a.release == RELEASE_STARTED
     let about = match a.release {
         RELEASE_CHECKING => "Checking",
         RELEASE_CURRENT => "Up to date",
-        RELEASE_FOUND => "Blip ${a.fresh} is out",
-        RELEASE_LOADING => "Downloading ${a.release_percent}%",
-        RELEASE_STARTED => "Installing",
         RELEASE_NO_ANSWER => "Couldn't check. Are you online?",
-        RELEASE_NOT_LOADED => "Download failed",
-        RELEASE_REFUSED => "Windows blocked it. Download it yourself.",
-        _ => "",
+        _ => if new { "Update available" } else { "" },
     }
     put(x, y, w - 110.0, 18.0, "Blip ${a.version}", 13.0, 400, TEXT)
-    put(x, y + 18.0, w - 110.0, 18.0, about, 12.0, 400, if a.outdated() { TEXT } else { TEXT_3 })
-    let b = box4(x + w - 100.0, y + 2.0, 100.0, 32.0)
-    let busy = a.release == RELEASE_CHECKING || a.release == RELEASE_LOADING || a.release == RELEASE_STARTED
-    if a.outdated() {
-        let pressed = a.p.main_button(b, !busy)
-        put_center(b.x, b.y, b.w, b.h, match a.release { RELEASE_NOT_LOADED => "Try again", RELEASE_REFUSED => "Open page", _ => "Update" }, 13.0, 600, if busy { FAINT } else { WHITE })
-        if pressed { a.update() }
-    } else if a.p.button(b, 0, "Check", !busy) {
+    put(x, y + 18.0, w - 110.0, 18.0, about, 12.0, 400, TEXT_3)
+    if a.p.button(box4(x + w - 100.0, y + 2.0, 100.0, 32.0), 0, "Check", !new && a.release != RELEASE_CHECKING) {
         Release.check(1)
         a.p.again = true
     }
-    y += 48.0
+    y += 44.0
+    if new {
+        let state = match a.release {
+            RELEASE_LOADING => "Downloading ${a.release_percent}%",
+            RELEASE_STARTED => "Installing",
+            RELEASE_NOT_LOADED => "Download failed",
+            RELEASE_REFUSED => "Windows blocked it. Download it yourself.",
+            _ => "New version",
+        }
+        put(x, y, w - 110.0, 18.0, "Blip ${a.fresh}", 13.0, 400, TEXT)
+        put(x, y + 18.0, w - 110.0, 18.0, state, 12.0, 400, TEXT_3)
+        let b = box4(x + w - 100.0, y + 2.0, 100.0, 32.0)
+        let busy = a.release == RELEASE_LOADING || a.release == RELEASE_STARTED
+        let pressed = a.p.main_button(b, !busy)
+        put_center(b.x, b.y, b.w, b.h, match a.release { RELEASE_NOT_LOADED => "Try again", RELEASE_REFUSED => "Open page", _ => "Update" }, 13.0, 600, if busy { FAINT } else { WHITE })
+        if pressed { a.update() }
+        y += 44.0
+    }
+    y += 4.0
 }
 
 /// Puts a file on the clipboard that helps to find a problem.
