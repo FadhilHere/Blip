@@ -2,7 +2,7 @@
 # Builds Blip and its installer, build/Blip-Setup.exe, which is all that others need. Run it in Git Bash.
 set -e
 cd "$(dirname "$0")"
-bash build.sh next
+bash build.sh release
 export PATH="/c/Program Files/LLVM/bin:$PATH"
 version=$(sed -n 's/^    version: "\(.*\)"$/\1/p' package.blood)
 # Not every PC has this one.
@@ -35,7 +35,7 @@ clang -O2 -municode -D_CRT_SECURE_NO_WARNINGS tools/pack.c -o build/lib/pack.exe
 build/lib/pack.exe voice/en.tzf build/lib/en.packed
 build/lib/pack.exe voice/silero_vad.onnx build/lib/vad.packed
 make uninstall "Blip Uninstaller" "" lib/uninstall.exe
-make setup "Blip Setup" '101 RCDATA "build/next.exe"
+make setup "Blip Setup" '101 RCDATA "build/lib/Blip.exe"
 102 RCDATA "build/lib/vcruntime140.dll"
 103 RCDATA "build/lib/uninstall.exe"
 104 RCDATA "LICENSE"

@@ -237,6 +237,13 @@ static void back_close(void) {
     drop(back);
 }
 
+static void flush(void) {
+    ID3D11DeviceContext *c;
+    device->GetImmediateContext(&c);
+    c->Flush();
+    c->Release();
+}
+
 static void device_close(void) {
     media_lost();
     back_close();
@@ -798,7 +805,10 @@ extern "C" void bu_end(void) {
         if (GetCursorPos(&p) && (held || (tracking && WindowFromPoint(p) == window))) SendMessageW(window, WM_SETCURSOR, (WPARAM)window, HTCLIENT);
     }
     // With more input waiting this picture is already old. Showing each one would take a refresh of the screen per event.
-    if (SUCCEEDED(hr) && !iconic && !(shown && event_count)) hr = chain->Present(1, 0);
+    if (SUCCEEDED(hr)) {
+        if (!iconic && !(shown && event_count)) hr = chain->Present(1, 0);
+        else flush(); // without it all that was used for the picture stays: a minimized window grew by 3 MB a second
+    }
     if (FAILED(hr)) { lost = dirty = true; return; }
     if (!shown && new_mode == ~0u) {
         shown = true;
