@@ -45,6 +45,8 @@ pub struct Clip {
     /// Sorts by time.
     when: str,
     by_voice: bool,
+    /// Started and stopped by the user, not saved from the replay.
+    recording: bool,
     facts: Facts,
     /// The facts were read. This waits until the clip is on the screen.
     looked: bool,
@@ -64,8 +66,10 @@ pub fn clip_of(path: str, voices: str) -> Clip {
     if game.is_empty() || game == "Clip" { game = "Desktop" }
     // A cut one keeps the time of the whole one.
     let whole = if when.len() >= 19 { name[0..name.len() - 4 - when.len() + 19].clone() } else { "" }
-    let by_voice = !whole.is_empty() && voices.contains(whole)
-    Clip { name: path.clone(), game: game, day: day, time: time, when: when, by_voice: by_voice, facts: no_facts(), looked: false }
+    // A copy made from one has another ending, and is a clip.
+    let recording = when.ends_with(" recording")
+    let by_voice = !whole.is_empty() && !recording && voices.contains(whole)
+    Clip { name: path.clone(), game: game, day: day, time: time, when: when, by_voice: by_voice, recording: recording, facts: no_facts(), looked: false }
 }
 
 /// The names of the clips in the folder and in the folders in it. Those may have videos of other apps, which stay out.
@@ -111,6 +115,14 @@ pub fn length_name(s: u32) -> str {
 pub fn size_name(bytes: u64) -> str {
     let tenth = bytes * 10 / 1048576
     if tenth >= 10240 { "${tenth / 10240}.${tenth % 10240 / 1024} GB" } else if tenth >= 100 { "${tenth / 10} MB" } else { "${tenth / 10}.${tenth % 10} MB" }
+}
+
+/// How much is free on the disk, and how long a recording of so many kilobits per second could get.
+pub fn free_name(bytes: u64, kbps: u32) -> str {
+    let gb = bytes / 1073741824
+    let size = if gb >= 10 { "$gb GB" } else { size_name(bytes) }
+    let minutes = bytes / (kbps.to_u64() * 7500)
+    if minutes >= 120 { "$size, about ${minutes / 60} hours" } else { "$size, about $minutes min" }
 }
 
 pub fn quality_name(f: Facts) -> str {
@@ -192,6 +204,17 @@ test "a clip's name tells what it is" {
     assert inside.name == "Tom/Tom 2026-12-31 20-05-09.mp4" && inside.game == "Tom" && inside.time == "20:05" && inside.by_voice
 }
 
+test "recordings are told from clips" {
+    let c = clip_of("VALORANT/VALORANT 2027-01-01 20-05-09 recording.mp4", "VALORANT 2027-01-01 20-05-09.mp4\n")
+    assert c.recording && c.game == "VALORANT" && c.day == "2027-01-01" && c.time == "20:05" && !c.by_voice
+    let second = clip_of("Minecraft 2027-01-01 20-05-09 (2) recording.mp4", "")
+    assert second.recording && second.game == "Minecraft" && second.time == "20:05"
+    assert !clip_of("VALORANT 2027-01-01 20-05-09 recording cut.mp4", "").recording
+    assert !clip_of("VALORANT 2027-01-01 20-05-09.mp4", "").recording
+    assert !clip_of("recording 2027-01-01 20-05-09.mp4", "").recording
+    assert !clip_of("my recording.mp4", "").recording
+}
+
 test "clips are found in the folders of games too" {
     provide { std.sys.MemFs } {
         for name in ["Old 2026-12-30 10-00-00.mp4", "A/same 2026-12-31 10-00-00.mp4", "B/same 2026-12-31 10-00-00.mp4", "B/B 2027-01-01 10-00-00.mp4",
@@ -220,6 +243,10 @@ test "numbers for people" {
     assert clock(7000) == "0:07" && clock(60_000) == "1:00" && clock(3_723_000) == "1:02:03"
     assert length_name(30) == "30 s" && length_name(90) == "1 min 30 s" && length_name(120) == "2 min"
     assert size_name(120 * 1048576) == "120 MB" && size_name(1572864) == "1.5 MB" && size_name(1610612736) == "1.5 GB"
+    assert clock(3_600_000) == "1:00:00" && clock(36_061_000) == "10:01:01"
+    // 12.6 Mbit/s is 94.5 MB a minute.
+    assert free_name(212 * 1073741824, 12600) == "212 GB, about 40 hours"
+    assert free_name(5 * 1073741824, 12600) == "5.0 GB, about 56 min"
     assert key_name(121, 0) == "F10" && key_name(83, 5) == "Ctrl+Alt+S"
 }
 

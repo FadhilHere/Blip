@@ -63,10 +63,14 @@ const RELEASE_NOT_LOADED: u32 = 7
 const RELEASE_REFUSED: u32 = 8
 
 @derive(Copy, std.Eq)
-priv enum Page { Clips, Voice, Settings }
+priv enum Page { Clips, Recording, Hotkeys, Settings }
+
+/// Of the settings.
+@derive(Copy, std.Eq)
+priv enum Tab { Video, Audio, Game, General }
 
 @derive(Copy, std.Eq)
-priv enum Choice { None, Save, Open }
+priv enum Choice { None, Save, Open, Record, Panel }
 
 @derive(std.Eq)
 priv enum Job { None, Cut { name: str }, Share { path: str }, Frame { name: str }, Mix { name: str } }
@@ -124,7 +128,8 @@ priv struct App {
     voices: str,
     flyout: bool,
     page: Page,
-    /// The game whose clips are shown, or empty for all.
+    tab: Tab,
+    /// The game whose clips are shown, RECORDINGS, or empty for all.
     filter: str,
     search: str,
     /// The clip that is open, or empty.
@@ -148,8 +153,8 @@ priv struct App {
     write_at: u64,
     /// The key the user is choosing now.
     choosing: Choice,
+    /// As it is in the field, not saved yet.
     phrase: str,
-    writing_phrase: bool,
     job: Job,
     next: Next,
     /// How loud the tracks of the open clip are to be, in percent.
@@ -163,6 +168,11 @@ priv struct App {
     autostart: bool,
     saw_saved: u32,
     saw_failed: u32,
+    saw_recorded: u32,
+    saw_rec_failed: u32,
+    /// Bytes free on the disk of the clips, and when that was asked. 0 asks again.
+    free: u64,
+    free_at: u64,
     looked_at: u64,
     /// What is known of a new version, and how much of it is here.
     release: u32,
@@ -185,7 +195,6 @@ const FLY_W: f32 = 400.0
 const FLY_H: f32 = 660.0
 const WIN_W: f32 = 1180.0
 const WIN_H: f32 = 740.0
-const PANEL: f32 = 400.0
 
 priv fn no_status() -> Status {
     Status { ram: 0, ring_bytes: 0, on: 0, ring_ms: 0, width: 0, height: 0, fps: 0, codec: 0, kbps: 0, saved: 0, failed: 0, heard: 0, voice: 0, key_taken: 0, open_taken: 0, rec_taken: 0, panel_taken: 0, rec: 0, rec_ms: 0, recorded: 0, rec_failed: 0, unused: 0, rec_bytes: 0, pc_level: 0.0, mic_level: 0.0 }
@@ -277,7 +286,7 @@ priv fn App.ready(a: App) -> bool { a.running && a.set.replay && a.status.on != 
 
 priv fn App.state_line(a: App) -> str {
     if !a.running { return if a.starting != 0 { "Starting" } else { "Blip is off" } }
-    if !a.set.replay { return "Turn on to start recording" }
+    if !a.set.replay { return "Turn on to save clips" }
     if a.status.on == 0 { return "Getting ready" }
     let have = a.status.ring_ms / 1000
     if have + 2 < a.set.seconds { "${length_name(have)} of ${length_name(a.set.seconds)}" } else { "Last ${length_name(a.set.seconds)} ready" }
@@ -295,10 +304,7 @@ priv fn App.save_clip(mut a: App) needs { Recorder, Engine } {
 priv fn App.show(mut a: App, name: str) needs { Ui, Shelf, std.sys.Clock } {
     if !a.open.is_empty() { a.keep_levels() }
     a.wait_for(name)
-    if a.flyout {
-        a.flyout = false
-        Ui.mode(WINDOW, WIN_W, WIN_H)
-    }
+    a.widen()
     a.page = .Clips
     a.open = name.clone()
     a.re.on = false
@@ -318,6 +324,13 @@ priv fn App.show(mut a: App, name: str) needs { Ui, Shelf, std.sys.Clock } {
     a.p.focus = 0
     a.p.typing = 0
     a.p.again = true
+}
+
+/// The flyout becomes the window.
+priv fn App.widen(mut a: App) needs { Ui } {
+    if !a.flyout { return }
+    a.flyout = false
+    Ui.mode(WINDOW, WIN_W, WIN_H)
 }
 
 priv fn App.leave(mut a: App) needs { Ui, Shelf } {
@@ -520,7 +533,8 @@ priv fn App.follow_job(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock 
         .Cut { name } => {
             if state != 2 { a.say("Trim failed."); return }
             a.look()
-            a.show(name)
+            // Not when the user has gone to another page meanwhile.
+            if a.page == .Clips { a.show(name) }
             a.say("Saved as a new clip.")
         }
         .Share { path } => {
@@ -618,8 +632,9 @@ priv fn App.reshape(mut a: App, i: u64, wide: u32, high: u32) needs { Ui, Engine
 
 /// How a clip was made and when.
 priv fn how(c: Clip, x: f32, y: f32, w: f32, text: str, red: bool) needs { Ui } {
-    Ui.icon(if c.by_voice { I_MIC } else { I_KEYBOARD }, x, y + 2.0, 13.0, if c.by_voice && red { 0xFFFF7A7E } else { TEXT_2 })
-    put(x + 18.0, y, w - 18.0, 17.0, if text.is_empty() { if c.by_voice { "Voice" } else { "Hotkey" } } else { "${if c.by_voice { "Voice" } else { "Hotkey" }} · $text" }, 12.0, 400, TEXT_2)
+    Ui.icon(if c.recording { I_VIDEO } else if c.by_voice { I_MIC } else { I_KEYBOARD }, x, y + 2.0, 13.0, if c.by_voice && red { 0xFFFF7A7E } else { TEXT_2 })
+    let way = if c.recording { "Recording" } else if c.by_voice { "Voice" } else { "Hotkey" }
+    put(x + 18.0, y, w - 18.0, 17.0, if text.is_empty() { way } else { "$way · $text" }, 12.0, 400, TEXT_2)
 }
 
 priv fn length_mark(x: f32, y: f32, ms: u32) needs { Ui } {
@@ -663,17 +678,13 @@ priv fn App.flyout_draw(mut a: App) needs { Ui, Shelf, Recorder, Release, Engine
     if a.p.toggle(w - 56.0, 24.0, a.running && a.set.replay) { a.power() }
     a.replay_strip(16.0, 64.0, w - 32.0)
     Ui.line(0.0, 246.5, w, 246.5, 1.0, LINE)
-    let body = box4(1.0, 247.0, w - 2.0, h - 247.0 - 46.0)
-    match a.page {
-        .Clips => a.recent(body),
-        .Voice => a.voice_pane(body),
-        .Settings => a.settings_pane(body),
-    }
+    a.recent(box4(1.0, 247.0, w - 2.0, h - 247.0 - 46.0))
     // The tabs
     Ui.rect(1.0, h - 46.0, w - 2.0, 45.0, 7.0, BAR)
     Ui.line(0.0, h - 45.5, w, h - 45.5, 1.0, LINE)
     let each = (w - 16.0) / 3.0
-    let pages = [Page.Clips, Page.Voice, Page.Settings]
+    // Voice and the settings are in the window.
+    let pages = [Page.Clips, Page.Hotkeys, Page.Settings]
     let names = ["Clips", "Voice", "Settings"]
     let icons = [I_VIDEO, I_MIC, I_SETTINGS]
     for i in 0u64..3 {
@@ -687,16 +698,21 @@ priv fn App.flyout_draw(mut a: App) needs { Ui, Shelf, Recorder, Release, Engine
         if pages[i] == .Settings && a.outdated() { Ui.circle(x + 16.0, b.y + 11.0, 3.5, RED) }
         put(x + 24.0, b.y, wide, b.h, names[i], 13.0, if mine { 600 } else { 400 }, color)
         if mine { Ui.rect(b.x + b.w / 2.0 - 8.0, b.y + 32.0, 16.0, 3.0, 1.5, 0xFFE8E5E5) }
-        if a.p.click(b, 4.0) { a.turn(pages[i]) }
+        if a.p.click(b, 4.0) && !mine {
+            a.widen()
+            a.turn(pages[i])
+        }
     }
 }
 
-priv fn App.turn(mut a: App, page: Page) {
+priv fn App.turn(mut a: App, page: Page) needs { Ui, Shelf, Engine } {
+    if !a.open.is_empty() { a.leave() }
+    if a.choosing != .None { let _ = Engine.ask(ASK_KEYS_ON) }
     a.page = page
     a.pane = new_scroll()
     a.choosing = .None
     a.p.typing = 0
-    a.writing_phrase = false
+    a.phrase = a.set.phrase.clone()
 }
 
 /// How loud the last seconds were, with a grip to choose how many of them to save.
@@ -783,10 +799,7 @@ priv fn App.recent(mut a: App, b: Box4) needs { Ui, Shelf, std.sys.Fs, std.sys.C
     put(b.x + 15.0, y, 200.0, 28.0, "Recent", 12.0, 600, TEXT)
     let all = "See all (${a.clips.len()})"
     let wide = Ui.text_width(all, 13.0, 400) + 24.0
-    if a.p.button(box4(b.x + b.w - 15.0 - wide, y, wide, 28.0), 0, all, true) {
-        a.flyout = false
-        Ui.mode(WINDOW, WIN_W, WIN_H)
-    }
+    if a.p.button(box4(b.x + b.w - 15.0 - wide, y, wide, 28.0), 0, all, true) { a.widen() }
     y += 36.0
     if a.clips.is_empty() {
         put_center(b.x, y + 40.0, b.w, 20.0, "No clips yet", 14.0, 600, TEXT)
@@ -822,109 +835,113 @@ priv fn App.how_to(a: App) -> str {
     if a.set.voice && a.set.key != 0 { "Press $key or say \"${a.set.phrase}\" in game" } else if a.set.voice { "Say \"${a.set.phrase}\" in game" } else { "Press $key in game" }
 }
 
-// ---- Gallery -----------------------------------------------------------------------------------------------
+// ---- The window --------------------------------------------------------------------------------------------
+
+const TOP: f32 = 40.0
+const SIDE: f32 = 176.0
+/// The sidebar with only icons.
+const THIN: f32 = 56.0
 
 priv fn App.window_draw(mut a: App) needs { Ui, Shelf, Recorder, Release, Engine, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let w = a.p.now.width
     let h = a.p.now.height
-    Ui.rect(0.0, 0.0, w, h, 0.0, BACK)
-    let body = box4(0.0, 53.0, w, h - 53.0)
-    let panel = a.page != .Clips
-    // What is under the panel does not feel the mouse.
-    let mouse = a.p.now
-    let side = box4(w - PANEL, body.y, PANEL, body.h)
-    let covered = panel && (side.has(mouse.x, mouse.y) || side.has(a.p.down_x, a.p.down_y))
-    let down_x = a.p.down_x
-    if covered {
-        a.p.now.x = -1.0
-        a.p.now.y = -1.0
-        a.p.now.wheel = 0.0
-        a.p.now.pressed = 0
-        a.p.down_x = -9000.0
-    }
-    if a.open.is_empty() { a.gallery_draw(body) } else { a.detail(body) }
-    if covered {
-        a.p.now = mouse
-        a.p.down_x = down_x
-    }
-    if a.page != .Clips {
-        Ui.rect(side.x, side.y, side.w, side.h, 0.0, SURFACE)
-        Ui.line(side.x + 0.5, side.y, side.x + 0.5, side.y + side.h, 1.0, LINE_2)
-        put(side.x + 16.0, side.y + 10.0, 200.0, 28.0, if a.page == .Voice { "Voice" } else { "Settings" }, 20.0, 600, TEXT)
-        if a.p.icon_button(box4(side.x + side.w - 42.0, side.y + 8.0, 32.0, 32.0), I_CLOSE, true) { a.turn(.Clips) }
-        let inside = box4(side.x + 1.0, side.y + 48.0, side.w - 1.0, side.h - 48.0)
-        match a.page {
-            .Voice => a.voice_pane(inside),
-            .Settings => a.settings_pane(inside),
-            .Clips => {}
-        }
-    }
+    Ui.rect(0.0, 0.0, w, h, 0.0, SURFACE)
     a.top_bar(w)
+    // An open clip needs more room, for the player.
+    let room = w >= (if a.open.is_empty() { 1000.0f32 } else { 1100.0 })
+    let side = if room && a.set.sidebar { SIDE } else { THIN }
+    let (tip, tip_y) = a.sidebar(box4(0.0, TOP, side, h - TOP), room)
+    let body = box4(side, TOP, w - side, h - TOP)
+    match a.page {
+        .Clips => if a.open.is_empty() { a.gallery_draw(body) } else { a.detail(body) },
+        .Recording => a.recording_page(body),
+        .Hotkeys => a.hotkeys_page(body),
+        .Settings => a.settings_page(body),
+    }
+    if !tip.is_empty() {
+        let t = box4(side + 4.0, tip_y - 15.0, Ui.text_width(tip, 12.0, 400) + 20.0, 30.0)
+        Ui.rect(t.x, t.y, t.w, t.h, 4.0, CONTROL)
+        Ui.border(t.x, t.y, t.w, t.h, 4.0, 1.0, LINE_2)
+        put_center(t.x, t.y, t.w, t.h, tip, 12.0, 400, TEXT)
+    }
     if a.p.took(KEY_ESC) || a.p.took(KEY_BACK) {
-        if a.page != .Clips { a.turn(.Clips) } else if a.re.on { a.re.on = false } else if !a.open.is_empty() { a.leave() } else if !a.search.is_empty() { a.search = "" }
+        if a.re.on { a.re.on = false } else if !a.open.is_empty() { a.leave() } else if a.page == .Clips { a.search = "" } else if a.p.typing == FIELD_PHRASE {
+            a.phrase = a.set.phrase.clone()
+            a.p.typing = 0
+        }
         a.p.again = true
     }
 }
 
-priv fn App.top_bar(mut a: App, w: f32) needs { Ui, Engine } {
-    Ui.rect(0.0, 0.0, w, 52.0, 0.0, 0xFF201F1F)
-    Ui.line(0.0, 52.5, w, 52.5, 1.0, LINE)
-    Ui.title(0.0, 0.0, w, 52.0)
-    Ui.logo(14.0, 16.0, 20.0, if a.ready() { 0 } else { FAINT })
-    put(40.0, 0.0, 40.0, 52.0, "Blip", 14.0, 600, TEXT)
-    Ui.line(80.5, 18.0, 80.5, 34.0, 1.0, LINE_2)
-    Ui.hole(92.0, 10.0, 48.0, 32.0)
-    if a.p.toggle(96.0, 16.0, a.running && a.set.replay) { a.power() }
-    let state = a.state_line()
-    put(146.0, 10.0, 190.0, 16.0, state, 12.0, 400, TEXT)
-    put(146.0, 26.0, 190.0, 15.0, a.ram_line(), 12.0, 400, TEXT_3)
-    // Windows' own buttons
+priv fn App.top_bar(mut a: App, w: f32) needs { Ui } {
+    Ui.rect(0.0, 0.0, w, TOP, 0.0, BAR)
+    Ui.title(0.0, 0.0, w, TOP)
+    Ui.logo(16.0, 11.0, 18.0, if a.ready() { 0 } else { FAINT })
+    put(42.0, 0.0, 60.0, TOP, "Blip", 13.0, 600, TEXT)
     let caps = [I_MINIMIZE, if a.p.now.maximized != 0 { I_RESTORE } else { I_MAXIMIZE }, I_CLOSE]
     for i in 0u64..3 {
-        let b = box4(w - 138.0 + 46.0 * i.to_f32(), 0.0, 46.0, 52.0)
+        let b = box4(w - 138.0 + 46.0 * i.to_f32(), 0.0, 46.0, TOP)
         Ui.hole(b.x, b.y, b.w, b.h)
         let hot = a.p.hot(b)
         if hot { Ui.rect(b.x, b.y, b.w, b.h, 0.0, if i == 2 { 0xFFC42B1C } else { 0xFF3D3B3B }) }
-        Ui.icon(caps[i], b.x + 18.0, b.y + 21.0, 10.0, if hot { WHITE } else { TEXT_2 })
+        Ui.icon(caps[i], b.x + 18.0, b.y + 15.0, 10.0, if hot { WHITE } else { TEXT_2 })
         if a.p.tapped(b) {
             match i { 0 => Ui.minimize(), 1 => Ui.maximize(), _ => a.closing = true }
         }
     }
-    let x = w - 138.0 - 80.0
-    Ui.hole(x, 10.0, 72.0, 32.0)
-    let pages = [Page.Voice, Page.Settings]
-    let icons = [I_MIC, I_SETTINGS]
-    for i in 0u64..2 {
-        let b = box4(x + 36.0 * i.to_f32(), 10.0, 32.0, 32.0)
-        if a.page == pages[i] { Ui.rect(b.x, b.y, b.w, b.h, 4.0, 0xFF454343) }
-        if a.p.icon_button(b, icons[i], true) { a.turn(if a.page == pages[i] { .Clips } else { pages[i] }) }
-        if pages[i] == .Settings && a.outdated() { Ui.circle(b.x + 25.0, b.y + 8.0, 3.5, RED) }
-    }
-    if w > 760.0 && a.open.is_empty() {
-        let find = box4(x - 212.0, 10.0, 200.0, 32.0)
-        Ui.hole(find.x, find.y, find.w, find.h)
-        let _ = a.p.field(FIELD_SEARCH, find, mut a.search, "Search", 40, 34.0)
-        Ui.icon(I_SEARCH, find.x + 10.0, find.y + 8.0, 16.0, TEXT_3)
-        // The games
-        let games: Vec<str> = [""]
-        for c in a.clips {
-            if !games.contains(c.game) { games.push(c.game.clone()) }
-        }
-        let px = 344.0f32
-        for g in games {
-            let name = if g.is_empty() { "All" } else { g.clone() }
-            let mine = g == a.filter
-            let wide = std.f32.min(150.0, Ui.text_width(name, 13.0, if mine { 600 } else { 400 }) + 24.0)
-            if px + wide > find.x - 12.0 { break }
-            let b = box4(px, 11.0, wide, 30.0)
-            Ui.hole(b.x, b.y, b.w, b.h)
-            if mine { Ui.rect(b.x, b.y, b.w, b.h, 15.0, 0xFF3D3B3B); Ui.border(b.x, b.y, b.w, b.h, 15.0, 1.0, LINE_2) } else if a.p.hot(b) { Ui.rect(b.x, b.y, b.w, b.h, 15.0, CONTROL) }
-            put_center(b.x + 8.0, b.y, b.w - 16.0, b.h, name, 13.0, if mine { 600 } else { 400 }, if mine { WHITE } else { TEXT_2 })
-            if a.p.click(b, 15.0) { a.filter = g.clone(); a.gallery = new_scroll() }
-            px += wide + 2.0
-        }
-    }
 }
+
+/// `room` says whether it could show names. Returns what the icon under the mouse is called, and where that is.
+priv fn App.sidebar(mut a: App, b: Box4, room: bool) -> (str, f32) needs { Ui, Shelf, Engine } {
+    Ui.rect(b.x, b.y, b.w, b.h, 0.0, BAR)
+    let thin = b.w == THIN
+    let tip = ""
+    let tip_y = 0.0f32
+    if a.p.icon_button(box4(b.x + 8.0, b.y + 4.0, 40.0, 36.0), I_MENU, room) { a.set.sidebar = !a.set.sidebar; a.changed() }
+    let pages = [Page.Clips, Page.Recording, Page.Hotkeys, Page.Settings]
+    let names = ["Clips", "Recording", "Hotkeys", "Settings"]
+    let icons = [I_VIDEO, 0, I_KEYBOARD, I_SETTINGS]
+    for i in 0u64..4 {
+        let c = box4(b.x + 8.0, b.y + 44.0 + 44.0 * i.to_f32(), b.w - 16.0, 40.0)
+        let mine = a.page == pages[i]
+        if thin && !mine && a.p.hot(c) { tip = names[i].clone(); tip_y = c.y + 20.0 }
+        if mine || a.p.hot(c) { Ui.rect(c.x, c.y, c.w, c.h, 4.0, if mine { CONTROL } else { 0xFF262525 }) }
+        if mine { Ui.rect(c.x, c.y + 12.0, 3.0, 16.0, 1.5, RED) }
+        let color = if mine { WHITE } else { TEXT_2 }
+        let timed = pages[i] == .Recording && a.status.rec != 0
+        let y = c.y + (if thin && timed { 5.0 } else { 12.0 })
+        if pages[i] == .Recording {
+            Ui.border(c.x + 13.0, y + 1.0, 14.0, 14.0, 7.0, 1.3, color)
+            Ui.circle(c.x + 20.0, y + 8.0, 3.0, if timed { RED } else { color })
+        } else { Ui.icon(icons[i], c.x + 12.0, y, 16.0, color) }
+        if pages[i] == .Settings && a.outdated() { Ui.circle(c.x + 29.0, c.y + 12.0, 3.5, RED) }
+        if !thin { put(c.x + 40.0, c.y, c.w - 44.0, c.h, names[i], 13.0, if mine { 600 } else { 400 }, color) }
+        if timed {
+            let time = clock(a.status.rec_ms)
+            if thin { put_center(c.x, c.y + 24.0, c.w, 12.0, time, 10.0, 600, 0xFFFF7A7E) } else { put_right(c.x, c.y, c.w - 8.0, c.h, time, 12.0, 600, 0xFFFF7A7E) }
+        }
+        if a.p.click(c, 4.0) { a.turn(pages[i]) }
+    }
+    let on = a.running && a.set.replay
+    let y = b.y + b.h - 76.0
+    Ui.line(b.x + 8.0, y + 0.5, b.x + b.w - 8.0, y + 0.5, 1.0, LINE)
+    if thin {
+        if a.p.toggle(b.x + 8.0, y + 16.0, on) { a.power() }
+        if a.running && a.status.ram > 0 { put_center(b.x, y + 44.0, b.w, 14.0, "${a.status.ram / 1048576} MB", 11.0, 400, TEXT_3) }
+        if a.p.hot(box4(b.x, y, b.w, 76.0)) { tip = a.state_line(); tip_y = y + 26.0 }
+        return (tip, tip_y)
+    }
+    put(b.x + 12.0, y + 10.0, 100.0, 20.0, if on { "Replay on" } else { "Replay off" }, 13.0, 400, TEXT)
+    if a.p.toggle(b.x + b.w - 52.0, y + 10.0, on) { a.power() }
+    put(b.x + 12.0, y + 34.0, b.w - 20.0, 16.0, a.state_line(), 12.0, 400, TEXT_2)
+    put(b.x + 12.0, y + 50.0, b.w - 20.0, 16.0, a.ram_line(), 12.0, 400, TEXT_3)
+    (tip, tip_y)
+}
+
+// ---- Gallery -----------------------------------------------------------------------------------------------
+
+/// The filter for recordings. No game is called this, because no file can be.
+const RECORDINGS: str = "*"
 
 /// The clips that fit the chosen game and the search.
 priv fn App.shown(a: App) -> Vec<u64> {
@@ -933,72 +950,88 @@ priv fn App.shown(a: App) -> Vec<u64> {
     let i = 0u64
     while i < a.clips.len() {
         let c = a.clips[i]
-        let right = a.filter.is_empty() || c.game == a.filter
+        let right = a.filter.is_empty() || c.game == a.filter || (c.recording && a.filter == RECORDINGS)
         if right && (wanted.is_empty() || std.text.lower("${c.name} ${day_name(c.day, a.today)}").contains(wanted)) { result.push(i) }
         i += 1
     }
     result
 }
 
+/// All, the games and the recordings, over as many lines as they need.
+priv fn App.filters(mut a: App, x: f32, mut y: f32, w: f32) needs { Ui } {
+    let names: Vec<str> = [""]
+    let recordings = false
+    for c in a.clips {
+        if !names.contains(c.game) { names.push(c.game.clone()) }
+        if c.recording { recordings = true }
+    }
+    if recordings { names.push(RECORDINGS.clone()) }
+    let at = x
+    for n in names {
+        let name = if n.is_empty() { "All" } else if n == RECORDINGS { "Recordings" } else { n.clone() }
+        let mine = n == a.filter
+        let wide = std.f32.min(180.0, Ui.text_width(name, 13.0, 600) + 24.0)
+        if at > x && at + wide > x + w { at = x; y += 32.0 }
+        let b = box4(at, y, wide, 28.0)
+        if mine { Ui.rect(b.x, b.y, b.w, b.h, 14.0, 0xFF454343) } else if a.p.hot(b) { Ui.rect(b.x, b.y, b.w, b.h, 14.0, LAYER) }
+        put_center(b.x + 8.0, b.y, b.w - 16.0, b.h, name, 13.0, if mine { 600 } else { 400 }, if mine { WHITE } else { TEXT_2 })
+        if a.p.click(b, 14.0) { a.filter = n.clone(); a.gallery = new_scroll() }
+        at += wide + 4.0
+    }
+    y += 40.0
+}
+
 priv fn App.gallery_draw(mut a: App, b: Box4) needs { Ui, Shelf, Engine, Recorder, std.sys.Fs, std.sys.Clock } {
-    let shown = a.shown()
     a.gallery.begin(mut a.p, b)
-    let y = b.y - a.gallery.at
+    let x = b.x + 20.0
+    let w = b.w - 40.0
+    let y = b.y + 16.0 - a.gallery.at
+    put(x, y, 200.0, 32.0, "Clips", 20.0, 600, TEXT)
+    let find = box4(x + w - 308.0, y, 200.0, 32.0)
+    let _ = a.p.field(FIELD_SEARCH, find, mut a.search, "Search", 40, 34.0)
+    Ui.icon(I_SEARCH, find.x + 10.0, find.y + 8.0, 16.0, TEXT_3)
+    let on = a.ready()
+    let save = box4(x + w - 100.0, y, 100.0, 32.0)
+    if a.p.main_button(save, on) { a.take = 0; a.save_clip() }
+    put_center(save.x, save.y, save.w, save.h, "Save clip", 13.0, 600, if on { WHITE } else { 0xFF8B8787 })
+    y += 44.0
+    if !a.clips.is_empty() { a.filters(x, mut y, w) }
+
+    let shown = a.shown()
     let show = ""
     let copy = ""
     let gone = ""
-    let gap = 3.0f32
-    let columns = std.num.max(2u64, (b.w / 294.0 + 0.4).to_u64())
-    let cw = (b.w - gap * (columns - 1).to_f32()) / columns.to_f32()
+    let gap = 8.0f32
+    let columns = ((w + gap) / (220.0 + gap)).to_u64()
+    let cw = (w - gap * (columns - 1).to_f32()) / columns.to_f32()
     let ch = cw * 9.0 / 16.0
     if shown.is_empty() {
         let title = if a.clips.is_empty() { "No clips yet" } else { "No matches" }
-        put_center(b.x, b.y + 160.0, b.w, 28.0, title, 18.0, 600, TEXT)
-        put_center(b.x, b.y + 190.0, b.w, 20.0, if a.clips.is_empty() { a.how_to() } else { "Try another word or game." }, 13.0, 400, TEXT_2)
+        put_center(x, y + 90.0, w, 28.0, title, 18.0, 600, TEXT)
+        put_center(x, y + 120.0, w, 20.0, if a.clips.is_empty() { a.how_to() } else { "Try another word or game." }, 13.0, 400, TEXT_2)
     }
     let i = 0u64
     while i < shown.len() {
         let day = a.clips[shown[i]].day.clone()
         let end = i
         while end < shown.len() && a.clips[shown[end]].day == day { end += 1 }
-        // The day
         let name = day_name(day, a.today)
-        put(b.x + 16.0, y, 400.0, 44.0, name, 14.0, 600, TEXT)
-        put(b.x + 26.0 + Ui.text_width(name, 14.0, 600), y, 100.0, 44.0, if end - i == 1 { "1 clip" } else { "${end - i} clips" }, 12.0, 400, TEXT_3)
-        if i == 0 {
-            let on = a.ready()
-            let save = box4(b.x + b.w - 116.0, y + 6.0, 100.0, 32.0)
-            if a.p.main_button(save, on) { a.take = 0; a.save_clip() }
-            put_center(save.x, save.y, save.w, save.h, "Save clip", 13.0, 600, if on { WHITE } else { 0xFF8B8787 })
-            if b.w > 700.0 { put_right(b.x, y, b.w - 128.0, 44.0, a.how_to(), 12.0, 400, TEXT_3) }
-        }
-        y += 44.0
-        // The newest is large when there are enough others to fill the place next to it.
-        let hero = i == 0 && columns >= 3 && end - i >= 3
-        let cell = 0u64
-        let k = i
-        let rows = 0u64
-        while k < end {
-            let column = cell % columns
-            let row = cell / columns
-            if hero && k > i && column < 2 && row < 2 { cell += 1; continue }
-            let large = hero && k == i
-            let x = b.x + (cw + gap) * column.to_f32()
-            let ty = y + (ch + gap) * row.to_f32()
-            let t = if large { box4(x, ty, cw * 2.0 + gap, ch * 2.0 + gap) } else { box4(x, ty, cw, ch) }
-            rows = std.num.max(rows, if large { row + 2 } else { row + 1 })
+        put(x, y, 400.0, 18.0, name, 13.0, 600, TEXT_2)
+        put(x + 8.0 + Ui.text_width(name, 13.0, 600), y, 100.0, 18.0, if end - i == 1 { "1 video" } else { "${end - i} videos" }, 12.0, 400, TEXT_3)
+        y += 26.0
+        for k in i..end {
+            let cell = k - i
+            let t = box4(x + (cw + gap) * (cell % columns).to_f32(), y + (ch + gap) * (cell / columns).to_f32(), cw, ch)
             if t.y < b.y + b.h && t.y + t.h > b.y {
-                match a.tile(shown[k], t, large) {
+                match a.tile(shown[k], t) {
                     1 => show = a.clips[shown[k]].name.clone(),
                     2 => copy = a.clips[shown[k]].name.clone(),
                     3 => gone = a.clips[shown[k]].name.clone(),
                     _ => {}
                 }
             }
-            cell += 1
-            k += 1
         }
-        y += (ch + gap) * rows.to_f32()
+        y += (ch + gap) * ((end - i + columns - 1) / columns).to_f32() + 12.0
         i = end
     }
     a.gallery.end(mut a.p, b, y + a.gallery.at - b.y)
@@ -1008,41 +1041,35 @@ priv fn App.gallery_draw(mut a: App, b: Box4) needs { Ui, Shelf, Engine, Recorde
 }
 
 /// One clip in the gallery. Returns 1 to open, 2 to copy and 3 to delete it.
-priv fn App.tile(mut a: App, i: u64, t: Box4, large: bool) -> u32 needs { Ui, Shelf } {
+priv fn App.tile(mut a: App, i: u64, t: Box4) -> u32 needs { Ui, Shelf } {
     a.know(i)
     let f = a.clips[i].facts
     let path = a.path(a.clips[i].name)
-    Ui.rect(t.x, t.y, t.w, t.h, 0.0, 0xFF222121)
-    let _ = Ui.thumb(path, best_moment(f), t.x, t.y, t.w, t.h, 0.0)
-    let shade = if large { 110.0f32 } else { 76.0 }
-    Ui.gradient(t.x, t.y + t.h - shade, t.w, shade, 0.0, 0x00000000, 0xE0000000)
-    let hot = a.p.hot(t)
-    let name = if large { 18.0f32 } else { 13.0 }
-    let x = t.x + (if large { 16.0 } else { 12.0 })
-    let bottom = t.y + t.h - (if large { 12.0 } else { 8.0 })
-    put(x, bottom - 17.0 - name * 1.4, t.w - 80.0, name * 1.4, a.clips[i].game, name, 600, WHITE)
-    how(a.clips[i], x, bottom - 17.0, t.w - 90.0, a.clips[i].time, true)
-    length_mark(t.x + t.w - (if large { 14.0 } else { 10.0 }), bottom, f.duration_ms)
+    Ui.rect(t.x, t.y, t.w, t.h, 4.0, 0xFF141313)
+    let _ = Ui.thumb(path, best_moment(f), t.x, t.y, t.w, t.h, 4.0)
+    Ui.gradient(t.x, t.y + t.h - 76.0, t.w, 76.0, 4.0, 0x00000000, 0xE0000000)
+    let bottom = t.y + t.h - 8.0
+    put(t.x + 10.0, bottom - 35.0, t.w - 20.0, 18.0, a.clips[i].game, 13.0, 600, WHITE)
+    length_mark(t.x + t.w - 8.0, bottom, f.duration_ms)
+    if !a.clips[i].recording { how(a.clips[i], t.x + 10.0, bottom - 17.0, t.w - 80.0, a.clips[i].time, true) } else {
+        put(t.x + 10.0, bottom - 17.0, t.w - 80.0, 17.0, a.clips[i].time, 12.0, 400, TEXT_2)
+        Ui.rect(t.x + 8.0, t.y + 8.0, Ui.text_width("Recording", 11.0, 400) + 12.0, 18.0, 3.0, 0xB8000000)
+        put(t.x + 14.0, t.y + 8.0, 80.0, 18.0, "Recording", 11.0, 400, WHITE)
+    }
     let result = 0u32
-    if hot || a.job_is_for(a.clips[i].name) {
+    if a.p.hot(t) {
         let copy = box4(t.x + t.w - 72.0, t.y + 8.0, 30.0, 30.0)
         let gone = box4(t.x + t.w - 38.0, t.y + 8.0, 30.0, 30.0)
-        if hot {
-            Ui.border(t.x + 1.0, t.y + 1.0, t.w - 2.0, t.h - 2.0, 0.0, 2.0, PALE)
-            for b in [copy, gone] {
-                Ui.rect(b.x, b.y, b.w, b.h, 4.0, 0xFF141213)
-                Ui.border(b.x, b.y, b.w, b.h, 4.0, 1.0, LINE_2)
-            }
-            if a.p.icon_button(copy, I_COPY, true) { result = 2 }
-            if a.p.icon_button(gone, I_DELETE, true) { result = 3 }
+        Ui.border(t.x, t.y, t.w, t.h, 4.0, 2.0, PALE)
+        for b in [copy, gone] {
+            Ui.rect(b.x, b.y, b.w, b.h, 4.0, 0xFF141213)
+            Ui.border(b.x, b.y, b.w, b.h, 4.0, 1.0, LINE_2)
         }
+        if a.p.icon_button(copy, I_COPY, true) { result = 2 }
+        if a.p.icon_button(gone, I_DELETE, true) { result = 3 }
     }
-    if a.p.click(box4(t.x + 2.0, t.y + 2.0, t.w - 4.0, t.h - 4.0), 0.0) { result = 1 }
+    if a.p.click(box4(t.x + 2.0, t.y + 2.0, t.w - 4.0, t.h - 4.0), 4.0) { result = 1 }
     result
-}
-
-priv fn App.job_is_for(a: App, name: str) -> bool {
-    match a.job { .Share { path } => path == "${a.temp}/$name", _ => false }
 }
 
 // ---- One clip ----------------------------------------------------------------------------------------------
@@ -1143,8 +1170,6 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
     }
     if mixing { put_center(screen.x, screen.y, screen.w, screen.h, "Saving sound", 14.0, 400, TEXT_2) }
     let bw = side - 32.0
-    // With the panel open the keys are for what is in there.
-    let keys = a.page == .Clips
     let busy = a.job != .None
     let cutting = match a.job { .Cut { .. } => true, _ => false }
     if a.p.button(box4(sx + 16.0, buttons, bw, 32.0), I_CUT, if cutting { "Trimming ${a.percent}%" } else { "Trim" }, cut && !busy) { a.cut() }
@@ -1160,7 +1185,7 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
         let name = a.open.clone()
         a.share(name, if cut { a.from } else { 0 }, if cut { a.to } else { 0 })
     }
-    if a.p.button(box4(sx + 16.0, buttons + 120.0, bw, 32.0), I_DELETE, "Delete", !busy) || (keys && !busy && a.p.took(KEY_DELETE)) {
+    if a.p.button(box4(sx + 16.0, buttons + 120.0, bw, 32.0), I_DELETE, "Delete", !busy) || (!busy && a.p.took(KEY_DELETE)) {
         let name = a.open.clone()
         a.throw_away(name)
         return
@@ -1192,11 +1217,9 @@ priv fn App.foot(mut a: App, i: u64, b: Box4, long: u32, v: Video) -> bool needs
 
 /// The keys for playing, and what `toggle` asks for.
 priv fn App.play(mut a: App, v: Video, long: u32, toggle: bool) needs { Ui } {
-    // With the panel open the keys are for what is in there.
-    let keys = a.page == .Clips
-    if keys && a.p.took(KEY_LEFT) { Ui.video_seek(if v.position_ms > 5000 { v.position_ms - 5000 } else { 0 }); a.p.again = true }
-    if keys && a.p.took(KEY_RIGHT) { Ui.video_seek(std.num.min(v.position_ms + 5000, long)); a.p.again = true }
-    if !toggle && !(keys && a.p.took(KEY_SPACE)) { return }
+    if a.p.took(KEY_LEFT) { Ui.video_seek(if v.position_ms > 5000 { v.position_ms - 5000 } else { 0 }); a.p.again = true }
+    if a.p.took(KEY_RIGHT) { Ui.video_seek(std.num.min(v.position_ms + 5000, long)); a.p.again = true }
+    if !toggle && !a.p.took(KEY_SPACE) { return }
     if v.playing != 0 { Ui.video_play(0) } else {
         if v.ended != 0 || v.position_ms < a.from || v.position_ms + 50 >= a.to { Ui.video_seek(a.from) }
         Ui.video_play(1)
@@ -1392,12 +1415,7 @@ priv fn App.reframe_draw(mut a: App, i: u64, b: Box4) needs { Ui, Shelf, std.sys
     } else {
         let made = a.re.made.clone()
         if a.p.button(box4(x, by + 56.0, each, 32.0), I_PLAY, "View", true) { a.show(made); return }
-        if a.p.button(box4(x + each + 8.0, by + 56.0, each, 32.0), I_FOLDER, "Open folder", true) {
-            let path = a.path(made)
-            provide { std.mem.Arena } {
-                if (try std.ffi.CStr.from_str(path)) is .Ok(c) { let _ = Shelf.reveal(c) }
-            }
-        }
+        if a.p.button(box4(x + each + 8.0, by + 56.0, each, 32.0), I_FOLDER, "Open folder", true) { reveal(a.path(made)) }
     }
     a.play(v, long, toggle)
 }
@@ -1459,90 +1477,246 @@ priv fn App.trim_strip(mut a: App, i: u64, b: Box4, long: u32, v: Video) needs {
     a.p.again = true
 }
 
-// ---- Voice -------------------------------------------------------------------------------------------------
+// ---- Pages -------------------------------------------------------------------------------------------------
+
+const ROW: f32 = 52.0
+const WARN: u32 = 0xFFFF7A7E
+
+/// The rows of a card, drawn one after the other. Each has its name on the left and what it changes on the right.
+@derive(Copy)
+priv struct Rows { x: f32, y: f32, w: f32, first: bool }
+
+/// A card that is `h` high.
+priv fn card(x: f32, mut y: f32, w: f32, h: f32) -> Rows needs { Ui } {
+    Ui.rect(x, y, w, h, 6.0, LAYER)
+    Ui.border(x, y, w, h, 6.0, 1.0, LINE)
+    let r = Rows { x: x, y: y, w: w, first: true }
+    y += h
+    r
+}
+
+/// The next row. Returns the place on its right, `wide` and as high as the row.
+priv fn Rows.row(mut r: Rows, title: str, about: str, color: u32, wide: f32, h: f32) -> Box4 needs { Ui } {
+    if !r.first { Ui.line(r.x + 1.0, r.y + 0.5, r.x + r.w - 1.0, r.y + 0.5, 1.0, LINE) }
+    r.first = false
+    let room = r.w - wide - 40.0
+    if about.is_empty() {
+        put(r.x + 14.0, r.y, room, h, title, 13.0, 400, TEXT)
+    } else {
+        let y = r.y + (h - 34.0) / 2.0
+        put(r.x + 14.0, y, room, 18.0, title, 13.0, 400, TEXT)
+        put(r.x + 14.0, y + 18.0, room, 16.0, about, 12.0, 400, color)
+    }
+    let place = box4(r.x + r.w - 14.0 - wide, r.y, wide, h)
+    r.y += h
+    place
+}
+
+/// Returns true when it was switched.
+priv fn App.switch_row(mut a: App, mut r: Rows, title: str, about: str, on: bool) -> bool needs { Ui } {
+    let b = r.row(title, about, TEXT_3, 40.0, ROW)
+    a.p.toggle(b.x, b.y + 16.0, on)
+}
+
+/// Returns true when the button was pressed.
+priv fn App.button_row(mut a: App, mut r: Rows, title: str, about: str, text: str, on: bool) -> bool needs { Ui } {
+    let b = r.row(title, about, TEXT_3, std.f32.max(78.0, Ui.text_width(text, 13.0, 400) + 28.0), ROW)
+    a.p.button(box4(b.x, b.y + 10.0, b.w, 32.0), 0, text, on)
+}
+
+/// Returns the one just chosen, or -1.
+priv fn App.choice_row(mut a: App, mut r: Rows, title: str, about: str, names: Vec<str>, chosen: i64) -> i64 needs { Ui } {
+    let most = 0.0f32
+    for n in names { most = std.f32.max(most, Ui.text_width(n, 13.0, 600)) }
+    let b = r.row(title, about, TEXT_3, (most + 22.0) * names.len().to_f32() + 6.0, ROW)
+    a.p.choice(box4(b.x, b.y + 10.0, b.w, 32.0), names, chosen)
+}
+
+/// Up to 200 percent, in steps of 5. Returns what it is now. `button` is the room for one before the slider.
+priv fn App.volume_row(mut a: App, mut r: Rows, title: str, value: u32, button: f32) -> (u32, Box4) needs { Ui } {
+    let b = r.row(title, "", TEXT_3, 250.0 + button, ROW)
+    let at = a.p.slider(b.x + button + 9.0, b.y + 14.0, 190.0, value.to_f32() / 200.0)
+    let new = (at * 40.0 + 0.5).to_u32() * 5
+    put_right(b.x, b.y, b.w, b.h, "$new%", 12.0, 400, TEXT_2)
+    (new, b)
+}
 
 priv fn head(x: f32, mut y: f32, text: str) needs { Ui } {
-    y += 10.0
-    put(x, y, 300.0, 20.0, text, 13.0, 600, TEXT)
+    y += 20.0
+    put(x, y, 300.0, 18.0, text, 13.0, 600, TEXT)
     y += 26.0
 }
 
-/// A setting with a switch. Returns true when it was switched.
-priv fn App.switch_row(mut a: App, x: f32, mut y: f32, w: f32, title: str, about: str, on: bool) -> bool needs { Ui } {
-    put(x, y, w - 60.0, 18.0, title, 13.0, 400, TEXT)
-    let result = a.p.toggle(x + w - 40.0, if about.is_empty() { y - 1.0 } else { y + 6.0 }, on)
-    let h = if about.is_empty() { 0.0f32 } else { put_lines(x, y + 18.0, w - 64.0, about, 12.0, TEXT_3) }
-    y += std.f32.max(32.0, 18.0 + h) + 12.0
-    result
+/// Begins a page with its name. Returns where its content goes; end it with `page_end`.
+priv fn App.page_begin(mut a: App, b: Box4, title: str) -> Box4 needs { Ui } {
+    a.pane.begin(mut a.p, b)
+    let y = b.y + 16.0 - a.pane.at
+    put(b.x + 20.0, y, 300.0, 32.0, title, 20.0, 600, TEXT)
+    box4(b.x + 20.0, y + 44.0, std.f32.min(b.w - 40.0, 1100.0), 0.0)
 }
 
-priv fn App.voice_pane(mut a: App, b: Box4) needs { Ui, Recorder, Engine } {
-    a.pane.begin(mut a.p, b)
-    let x = b.x + 15.0
-    let w = b.w - 32.0
-    let y = b.y + 12.0 - a.pane.at
-    let on = a.set.voice
-    if a.switch_row(x, mut y, w, "Voice clips", if on { "Say \"${a.set.phrase}\" to save a clip." } else { "Blip isn't listening." }, on) {
-        a.set.voice = !on
+priv fn App.page_end(mut a: App, b: Box4, y: f32) needs { Ui } { a.pane.end(mut a.p, b, y + a.pane.at - b.y + 20.0) }
+
+// ---- Recording ---------------------------------------------------------------------------------------------
+
+/// Kilobits per second of a recording, with its sound.
+priv fn App.kbps(a: App) -> u32 needs { Recorder } { (if a.running && a.status.kbps > 0 { a.status.kbps } else { a.rate() * 1000 }) + 600 }
+
+priv fn App.recording_page(mut a: App, b: Box4) needs { Ui, Recorder, Engine, Shelf } {
+    let p = a.page_begin(b, "Recording")
+    let y = p.y
+    let rec = a.status.rec
+    let _ = card(p.x, mut y, p.w, 112.0)
+    let big = box4(p.x + 20.0, p.y + 20.0, 72.0, 72.0)
+    let on = a.running && rec != 2
+    let fill = if !on { 0xFF454343u32 } else if a.p.hot(big) { RED_HOT } else { RED_FILL }
+    Ui.border(big.x, big.y, 72.0, 72.0, 36.0, 2.0, if on { PALE } else { FAINT })
+    if rec == 1 { Ui.rect(big.x + 23.0, big.y + 23.0, 26.0, 26.0, 5.0, fill) } else { Ui.circle(big.x + 36.0, big.y + 36.0, 26.0, fill) }
+    if on && a.p.click(big, 36.0) {
+        if Engine.ask(ASK_RECORD) == 0 { a.say("Blip is off.") }
+        Ui.wake(150)
+    }
+    let key = if a.set.rec_key == 0 { "" } else { " or ${key_name(a.set.rec_key, a.set.rec_mods)}" }
+    let state = if !a.running { "Blip is off" } else {
+        match rec { 0 => "Press the button$key", 1 => "Recording, ${size_name(a.status.rec_bytes)}", _ => "Finishing" }
+    }
+    put(big.x + 92.0, p.y + 27.0, 300.0, 36.0, clock(if rec != 0 { a.status.rec_ms } else { 0 }), 28.0, 600, TEXT)
+    put(big.x + 92.0, p.y + 65.0, 400.0, 20.0, state, 13.0, 400, TEXT_2)
+    if rec == 1 && a.p.button(box4(p.x + p.w - 110.0, p.y + 40.0, 90.0, 32.0), 0, "Save clip", a.ready()) { a.take = 0; a.save_clip() }
+
+    head(p.x, mut y, "Options")
+    let now = a.p.now.time_ms
+    if a.free_at == 0 || now > a.free_at + 10000 {
+        a.free_at = now
+        a.free = provide { std.mem.Arena } {
+            match try std.ffi.CStr.from_str(a.folder) { .Ok(c) => Recorder.disk_free(c), .Err(_) => 0 }
+        }
+    }
+    let kbps = a.kbps()
+    let r = card(p.x, mut y, p.w, ROW * 4.0)
+    if a.button_row(mut r, "Quality", "Same as clips. About ${kbps.to_u64() * 7500 / 1048576} MB a minute.", "Change", true) { a.tab = .Video; a.turn(.Settings) }
+    if a.switch_row(mut r, "Separate game, chat and mic", "Change each volume later.", a.set.tracks) { a.set.tracks = !a.set.tracks; a.changed() }
+    if a.switch_row(mut r, "Stop when the game closes", "", a.set.rec_stop) { a.set.rec_stop = !a.set.rec_stop; a.changed() }
+    if a.button_row(mut r, "Free space", if a.free > 0 { free_name(a.free, kbps) } else { "" }, "Open folder", true) { a.open_folder() }
+    a.page_end(b, y)
+}
+
+// ---- Hotkeys and voice -------------------------------------------------------------------------------------
+
+priv fn App.key_row(mut a: App, mut r: Rows, title: str, about: str, which: Choice, key: u32, mods: u32, taken: bool) needs { Ui, Engine } {
+    let mine = a.choosing == which
+    let name = if mine { "Press a key" } else if key == 0 { "Not set" } else { key_name(key, mods) }
+    let weight = if mine || key == 0 { 400u32 } else { 600 }
+    let note = if mine { if which.can_be_none() { "Esc to cancel, Backspace for none" } else { "Esc to cancel" } } else if taken && key != 0 { "Taken by another program." } else { about }
+    let b = r.row(title, note, if taken && key != 0 && !mine { WARN } else { TEXT_3 }, std.f32.max(96.0, Ui.text_width(name, 13.0, weight) + 28.0), ROW)
+    let button = box4(b.x, b.y + 10.0, b.w, 32.0)
+    let pressed = a.p.button(button, 0, "", true)
+    if mine { Ui.border(button.x, button.y, button.w, button.h, 4.0, 1.0, WHITE) }
+    put_center(button.x, button.y, button.w, button.h, name, 13.0, weight, if key == 0 && !mine { TEXT_3 } else { TEXT })
+    if pressed {
+        a.choosing = if mine { .None } else { which }
+        a.p.focus = 0
+        let _ = Engine.ask(if mine { ASK_KEYS_ON } else { ASK_KEYS_OFF })
+    }
+}
+
+priv fn App.hotkeys_page(mut a: App, b: Box4) needs { Ui, Recorder, Engine } {
+    let p = a.page_begin(b, "Hotkeys")
+    let y = p.y
+    let s = a.status
+    let r = card(p.x, mut y, p.w, ROW * 4.0)
+    a.key_row(mut r, "Save clip", "Saves what just happened", .Save, a.set.key, a.set.key_mods, s.key_taken != 0)
+    a.key_row(mut r, "Start or stop recording", "", .Record, a.set.rec_key, a.set.rec_mods, s.rec_taken != 0)
+    a.key_row(mut r, "Open Blip", "", .Open, a.set.open_key, a.set.open_mods, s.open_taken != 0)
+    a.key_row(mut r, "Open the quick panel", "", .Panel, a.set.panel_key, a.set.panel_mods, s.panel_taken != 0)
+
+    head(p.x, mut y, "Voice")
+    let r = card(p.x, mut y, p.w, ROW * 3.0)
+    if a.switch_row(mut r, "Save clips by voice", "Works offline. Your voice never leaves this PC.", a.set.voice) { a.set.voice = !a.set.voice; a.changed() }
+    let good = good_phrase(a.phrase.trim())
+    let new = std.text.lower(a.phrase.trim()) != a.set.phrase
+    let c = r.row("Phrase", "2 to 5 English words", if good || a.phrase.is_empty() { TEXT_3 } else { WARN }, 308.0, ROW)
+    let writing = a.p.field(FIELD_PHRASE, box4(c.x + 88.0, c.y + 10.0, 220.0, 32.0), mut a.phrase, "clip that", 32, 10.0)
+    let enter = writing && a.p.took(KEY_ENTER)
+    if new && (a.p.button(box4(c.x, c.y + 10.0, 80.0, 32.0), 0, "Save", good) || (enter && good)) {
+        a.set.phrase = std.text.lower(a.phrase.trim())
+        a.phrase = a.set.phrase.clone()
+        a.p.typing = 0
         a.changed()
     }
     // The microphone, live
+    let on = a.running && a.set.replay && (a.set.voice || a.set.mic)
+    let level = if on { std.f32.sqrt(a.status.mic_level) } else { 0.0f32 }
+    let m = r.row("Microphone", if !a.running || !a.set.replay { "Turn on replay to test your mic." } else if level > 0.05 { "Mic works." } else { "Say something." }, TEXT_3, 220.0, ROW)
     let bars = 40u64
-    let level = if a.running && (a.set.voice || a.set.mic) { std.f32.sqrt(a.status.mic_level) } else { 0.0f32 }
-    Ui.rect(x, y, w, 40.0, 6.0, LAYER)
-    Ui.icon(I_MIC, x + 10.0, y + 12.0, 16.0, if level > 0.1 { RED } else { TEXT_3 })
-    let each = (w - 48.0) / bars.to_f32()
+    let each = m.w / bars.to_f32()
     for i in 0u64..bars {
         let lit = (i.to_f32() + 0.5) / bars.to_f32() < level
-        Ui.rect(x + 36.0 + each * i.to_f32(), y + 12.0, each * 0.6, 16.0, 1.0, if lit { if i > 34 { RED } else { PALE } } else { 0xFF454242 })
+        Ui.rect(m.x + each * i.to_f32(), m.y + 18.0, each * 0.6, 16.0, 1.0, if lit { if i > 34 { RED } else { PALE } } else { 0xFF454242 })
     }
-    y += 48.0
-    put(x, y, w, 16.0, if !a.running || !a.set.replay { "Turn on replay to test your mic." } else if level > 0.05 { "Mic works." } else { "Say something." }, 12.0, 400, TEXT_3)
-    y += 24.0
-    head(x, mut y, "Phrase")
-    if a.writing_phrase {
-        let writing = a.p.field(FIELD_PHRASE, box4(x, y, w - 88.0, 32.0), mut a.phrase, "clip that", 32, 10.0)
-        let enter = writing && a.p.took(KEY_ENTER)
-        let good = good_phrase(a.phrase.trim())
-        if a.p.button(box4(x + w - 80.0, y, 80.0, 32.0), 0, "Save", good) || (enter && good) {
-            a.set.phrase = std.text.lower(a.phrase.trim())
-            a.writing_phrase = false
-            a.changed()
-        }
-        y += 38.0
-        y += put_lines(x, y, w, "2 to 5 English words.", 12.0, if good || a.phrase.is_empty() { TEXT_3 } else { 0xFFFF7A7E }) + 8.0
-    } else {
-        put(x, y, w - 90.0, 32.0, "\"${a.set.phrase}\"", 16.0, 600, TEXT)
-        if a.p.button(box4(x + w - 80.0, y, 80.0, 32.0), 0, "Change", true) {
-            a.writing_phrase = true
-            a.phrase = a.set.phrase.clone()
-            a.p.typing = FIELD_PHRASE
-        }
-        y += 42.0
-    }
-    head(x, mut y, "Last heard")
+    if on && m.y < b.y + b.h && m.y + m.h > b.y { Ui.wake(100) }
+
+    head(p.x, mut y, "Last heard")
     let buffer: Vec<u8> = std.Vec.filled(64, 0u8)
-    let any = false
+    let heard: Vec<(str, u32)> = []
     for i in 1u32..7 {
         let verdict = 0u32
         let n = Recorder.status_text(i, mut verdict, mut buffer).to_u64()
-        if n > 0 {
-            any = true
-            let words = std.text.from_utf8_lossy(buffer[0..n])
-            let result = match verdict { HEARD_TAKEN => "Clip saved", HEARD_FROM_PC => "Ignored, came from the PC", _ => "Not the phrase" }
-            Ui.icon(I_MIC, x, y + 3.0, 16.0, if verdict == HEARD_TAKEN { RED } else { TEXT_3 })
-            put(x + 26.0, y, w - 26.0, 18.0, "\"$words\"", 13.0, 600, TEXT)
-            put(x + 26.0, y + 18.0, w - 26.0, 16.0, result, 12.0, 400, TEXT_2)
-            y += 42.0
-        }
+        if n > 0 { heard.push((std.text.from_utf8_lossy(buffer[0..n]), verdict)) }
     }
-    if !any {
-        put(x, y, w, 18.0, "Nothing yet.", 12.0, 400, TEXT_3)
-        y += 26.0
+    let r = card(p.x, mut y, p.w, ROW * std.num.max(1u64, heard.len()).to_f32())
+    if heard.is_empty() { let _ = r.row("Nothing yet.", "", TEXT_3, 0.0, ROW) }
+    for h in heard {
+        let result = match h.1 { HEARD_TAKEN => "Clip saved", HEARD_FROM_PC => "Ignored, came from the PC", _ => "Not the phrase" }
+        let m = r.row("\"${h.0}\"", result, TEXT_3, 16.0, ROW)
+        if h.1 == HEARD_TAKEN { Ui.icon(I_MIC, m.x, m.y + 18.0, 16.0, RED) }
     }
-    y += put_lines(x, y, w, "Your voice never leaves this PC.", 12.0, TEXT_3) + 16.0
-    a.pane.end(mut a.p, b, y + a.pane.at - b.y)
-    if a.running { Ui.wake(60) }
+    a.page_end(b, y)
+}
+
+priv fn Choice.can_be_none(c: Choice) -> bool { c == .Record || c == .Panel }
+
+/// While the user chooses a key every key is a candidate.
+priv fn App.choose_key(mut a: App) needs { Engine } {
+    if a.choosing == .None { return }
+    let vk = a.p.now.vk
+    // Ctrl, Shift, Alt and the Windows key alone are not enough.
+    if vk == 0 || (vk >= 16 && vk <= 18) || vk == 91 || vk == 92 || (vk >= 160 && vk <= 165) || vk < 8 { return }
+    let which = a.choosing
+    a.choosing = .None
+    a.p.used = true
+    a.p.now.key = 0
+    a.p.now.character = 0
+    let mods = a.p.now.mods & 7
+    if vk == 27 {} else if which.can_be_none() && mods == 0 && (vk == 8 || vk == 46) {
+        a.set_key(which, 0, 0)
+    } else if which != .Save && (mods & 5) == 0 && !(vk >= 112 && vk <= 135) {
+        // Or the letter could not be typed anywhere any more.
+        a.say("Add Ctrl or Alt, or use F1 to F12.")
+    } else if a.has_key(which, vk, mods) {
+        a.say("Blip uses this key already.")
+    } else {
+        a.set_key(which, vk, mods)
+    }
+    let _ = Engine.ask(ASK_KEYS_ON)
+}
+
+priv fn App.set_key(mut a: App, which: Choice, key: u32, mods: u32) {
+    match which {
+        .Save => { a.set.key = key; a.set.key_mods = mods }
+        .Open => { a.set.open_key = key; a.set.open_mods = mods }
+        .Record => { a.set.rec_key = key; a.set.rec_mods = mods }
+        .Panel => { a.set.panel_key = key; a.set.panel_mods = mods }
+        .None => {}
+    }
+    a.changed()
+}
+
+/// Something other than `which` has this key.
+priv fn App.has_key(a: App, which: Choice, key: u32, mods: u32) -> bool {
+    let s = a.set
+    (which != .Save && s.key == key && s.key_mods == mods) || (which != .Open && s.open_key == key && s.open_mods == mods)
+        || (which != .Record && s.rec_key == key && s.rec_mods == mods) || (which != .Panel && s.panel_key == key && s.panel_mods == mods)
 }
 
 // ---- Settings ----------------------------------------------------------------------------------------------
@@ -1557,29 +1731,6 @@ priv fn place(values: Vec<u32>, value: u32) -> i64 {
     -1
 }
 
-priv fn App.volume_row(mut a: App, x: f32, mut y: f32, w: f32, title: str, value: u32) -> u32 needs { Ui } {
-    put(x, y, 150.0, 24.0, title, 13.0, 400, TEXT)
-    // Up to 200 percent, in steps of 5.
-    let at = a.p.slider(x + 150.0, y, w - 210.0, value.to_f32() / 200.0)
-    let new = (at * 40.0 + 0.5).to_u32() * 5
-    put_right(x, y, w, 24.0, "$new%", 12.0, 400, TEXT_2)
-    y += 34.0
-    new
-}
-
-priv fn App.key_row(mut a: App, x: f32, mut y: f32, w: f32, title: str, which: Choice, name: str, taken: bool) needs { Ui, Engine } {
-    let mine = a.choosing == which
-    put(x, y, w - 100.0, 18.0, title, 13.0, 400, TEXT)
-    put(x, y + 18.0, w - 90.0, 20.0, if mine { "Press a key, Esc to cancel" } else { name }, if mine { 12.0 } else { 14.0 }, 600, if mine { 0xFFFF7A7E } else { TEXT })
-    if a.p.button(box4(x + w - 80.0, y + 3.0, 80.0, 32.0), 0, if mine { "Cancel" } else { "Change" }, true) {
-        a.choosing = if mine { .None } else { which }
-        a.p.focus = 0
-        let _ = Engine.ask(if mine { ASK_KEYS_ON } else { ASK_KEYS_OFF })
-    }
-    y += 44.0
-    if taken && !mine { y += put_lines(x, y, w, "Another app uses this key.", 12.0, 0xFFFF7A7E) + 8.0 }
-}
-
 /// Megabits per second of what the settings ask for.
 priv fn App.rate(a: App) -> u32 needs { Recorder } {
     if a.set.mbps > 0 { return a.set.mbps }
@@ -1587,209 +1738,171 @@ priv fn App.rate(a: App) -> u32 needs { Recorder } {
     Recorder.auto_mbps(h * 16 / 9, h, a.set.fps, codec_number(a.set.codec))
 }
 
-priv fn App.settings_pane(mut a: App, b: Box4) needs { Ui, Recorder, Release, Engine, Shelf, std.sys.Fs, std.sys.Clock, std.sys.Env } {
-    a.pane.begin(mut a.p, b)
-    let x = b.x + 15.0
-    let w = b.w - 32.0
-    let y = b.y + 4.0 - a.pane.at
+priv fn App.settings_page(mut a: App, b: Box4) needs { Ui, Recorder, Release, Engine, Shelf, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let p = a.page_begin(b, "Settings")
+    let tabs = [Tab.Video, Tab.Audio, Tab.Game, Tab.General]
+    let names = ["Video", "Audio", "In game", "General"]
+    let y = p.y - 4.0
+    let x = p.x
+    Ui.line(p.x, y + 36.5, p.x + p.w, y + 36.5, 1.0, LINE)
+    for i in 0u64..4 {
+        let mine = a.tab == tabs[i]
+        let t = box4(x, y, Ui.text_width(names[i], 13.0, 600) + 24.0, 36.0)
+        put_center(t.x, t.y, t.w, t.h, names[i], 13.0, if mine { 600 } else { 400 }, if mine || a.p.hot(t) { WHITE } else { TEXT_2 })
+        if mine { Ui.rect(t.x + 12.0, t.y + 34.0, t.w - 24.0, 3.0, 1.5, RED) }
+        if tabs[i] == .General && a.outdated() { Ui.circle(t.x + t.w - 6.0, t.y + 11.0, 3.5, RED) }
+        if a.p.click(t, 4.0) { a.tab = tabs[i]; a.pane = new_scroll() }
+        x += t.w + 4.0
+    }
+    if a.tab == .Video && a.status.rec != 0 { put_right(p.x, y, p.w, 36.0, "Applies after the recording.", 12.0, 400, WARN) }
+    y += 52.0
+    match a.tab {
+        .Video => a.video_tab(p.x, mut y, p.w),
+        .Audio => a.audio_tab(p.x, mut y, p.w),
+        .Game => a.game_tab(p.x, mut y, p.w),
+        .General => a.general_tab(p.x, mut y, p.w),
+    }
+    a.page_end(b, y)
+}
 
-    head(x, mut y, "Quality")
-    let titles = ["Light", "Balanced", "Sharp"]
-    let abouts = ["720p, 30 FPS", "1080p, 60 FPS", "Screen, 120 FPS"]
+priv fn App.video_tab(mut a: App, x: f32, mut y: f32, w: f32) needs { Ui, Recorder } {
+    let own = a.set.mbps > 0
+    let r = card(x, mut y, w, ROW * (if own { 8.0 } else { 7.0 }))
     let heights = [720u32, 1080, 0]
     let rates = [30u32, 60, 120]
-    let each = (w - 16.0) / 3.0
+    let preset = -1i64
     for i in 0u64..3 {
-        let c = box4(x + (each + 8.0) * i.to_f32(), y, each, 54.0)
         // On a 1080p screen "Screen" is the same as 1080p.
         let same = a.set.height == heights[i] || (i == 1 && a.set.height == 0)
-        let mine = same && a.set.fps == rates[i] && a.set.mbps == 0
-        Ui.rect(c.x, c.y, c.w, c.h, 6.0, if mine || a.p.hot(c) { CONTROL } else { LAYER })
-        Ui.border(c.x, c.y, c.w, c.h, 6.0, if mine { 2.0 } else { 1.0 }, if mine { PALE } else { LINE_2 })
-        put(c.x + 10.0, c.y + 9.0, c.w - 12.0, 18.0, titles[i], 13.0, 600, TEXT)
-        put(c.x + 10.0, c.y + 27.0, c.w - 12.0, 18.0, abouts[i], 12.0, 400, TEXT_2)
-        if a.p.click(c, 6.0) && !mine {
-            a.set.height = heights[i]
-            a.set.fps = rates[i]
-            a.set.mbps = 0
-            a.changed()
-        }
+        if same && a.set.fps == rates[i] && !own { preset = i.to_i64() }
     }
-    y += 66.0
-    put(x, y, w, 18.0, "Resolution", 13.0, 400, TEXT)
-    y += 24.0
+    let about = "${if a.set.height == 0 { "Screen" } else { "${a.set.height}p" }}, ${a.set.fps} FPS"
+    let n = a.choice_row(mut r, "Quality", about, ["Light", "Balanced", "Sharp"], preset)
+    if n >= 0 {
+        a.set.height = heights[n.to_u64()]
+        a.set.fps = rates[n.to_u64()]
+        a.set.mbps = 0
+        a.changed()
+    }
     let sizes: Vec<u32> = [0, 1440, 1080, 720, 480]
-    let r = a.p.choice(box4(x, y, w, 32.0), ["Screen", "1440p", "1080p", "720p", "480p"], place(sizes, a.set.height))
-    if r >= 0 { a.set.height = sizes[r.to_u64()]; a.changed() }
-    y += 44.0
-    put(x, y, w, 18.0, "FPS", 13.0, 400, TEXT)
-    y += 24.0
+    let n = a.choice_row(mut r, "Resolution", "", ["Screen", "1440p", "1080p", "720p", "480p"], place(sizes, a.set.height))
+    if n >= 0 { a.set.height = sizes[n.to_u64()]; a.changed() }
     let fps: Vec<u32> = [30, 60, 90, 120, 144]
-    let r = a.p.choice(box4(x, y, w, 32.0), ["30", "60", "90", "120", "144"], place(fps, a.set.fps))
-    if r >= 0 { a.set.fps = fps[r.to_u64()]; a.changed() }
-    y += 44.0
-    put(x, y, w, 18.0, "Bitrate", 13.0, 400, TEXT)
-    put_right(x, y, w, 18.0, "${a.rate()} Mbps", 12.0, 400, TEXT_2)
-    y += 24.0
-    let own = a.set.mbps > 0
-    let r = a.p.choice(box4(x, y, w, 32.0), ["Auto", "Custom"], if own { 1 } else { 0 })
-    if r == 0 { a.set.mbps = 0; a.changed() }
-    if r == 1 { a.set.mbps = a.rate(); a.changed() }
-    y += 40.0
+    let n = a.choice_row(mut r, "FPS", "", ["30", "60", "90", "120", "144"], place(fps, a.set.fps))
+    if n >= 0 { a.set.fps = fps[n.to_u64()]; a.changed() }
+    let n = a.choice_row(mut r, "Bitrate", "${a.rate()} Mbps", ["Auto", "Custom"], if own { 1 } else { 0 })
     if own {
-        let at = a.p.slider(x + 9.0, y, w - 18.0, (a.set.mbps.to_f32() - 2.0) / 98.0)
+        let s = r.row("Custom bitrate", "", TEXT_3, 320.0, ROW)
+        let at = a.p.slider(s.x + 9.0, s.y + 14.0, 240.0, (a.set.mbps.to_f32() - 2.0) / 98.0)
         let new = (at * 98.0 + 2.5).to_u32()
+        put_right(s.x, s.y, s.w, s.h, "$new Mbps", 12.0, 400, TEXT_2)
         if new != a.set.mbps { a.set.mbps = new; a.changed() }
-        y += 32.0
     }
-    y += 4.0
-    put(x, y, w, 18.0, "Codec", 13.0, 400, TEXT)
-    y += 24.0
-    let r = a.p.choice(box4(x, y, w, 32.0), ["H.264", "HEVC", "AV1"], codec_number(a.set.codec).to_i64())
-    if r >= 0 { a.set.codec = match r { 0 => .H264, 1 => .Hevc, _ => .Av1 }; a.changed() }
-    y += 38.0
-    y += put_lines(x, y, w, match a.set.codec { .H264 => "Plays anywhere, largest files.", .Hevc => "Smaller files, same quality.", .Av1 => "Smallest files, needs a newer GPU." }, 12.0, TEXT_3) + 8.0
-
-    head(x, mut y, "Replay length")
+    if n == 0 { a.set.mbps = 0; a.changed() }
+    if n == 1 { a.set.mbps = a.rate(); a.changed() }
+    let about = match a.set.codec { .H264 => "Plays anywhere, largest files", .Hevc => "Smaller files, same quality", .Av1 => "Smallest files, needs a newer GPU" }
+    let n = a.choice_row(mut r, "Codec", about, ["H.264", "HEVC", "AV1"], codec_number(a.set.codec).to_i64())
+    if n >= 0 { a.set.codec = match n { 0 => .H264, 1 => .Hevc, _ => .Av1 }; a.changed() }
     let lengths: Vec<u32> = [30, 60, 120, 300, 600, 1200]
-    let r = a.p.choice(box4(x, y, w, 32.0), ["30 s", "1 min", "2 min", "5 min", "10 min", "20 min"], place(lengths, a.set.seconds))
-    if r >= 0 { a.set.seconds = lengths[r.to_u64()]; a.take = 0; a.changed() }
-    y += 40.0
+    let n = a.choice_row(mut r, "Replay length", "", ["30 s", "1 min", "2 min", "5 min", "10 min", "20 min"], place(lengths, a.set.seconds))
+    if n >= 0 { a.set.seconds = lengths[n.to_u64()]; a.take = 0; a.changed() }
     let mb = a.rate().to_u64() * a.set.seconds.to_u64() / 8
-    put(x, y, w - 90.0, 28.0, "${length_name(a.set.seconds)}, up to $mb MB RAM", 12.0, 400, TEXT_2)
-    if a.p.button(box4(x + w - 64.0, y, 28.0, 28.0), 0, "-", a.set.seconds > 15) { a.set.seconds = std.num.max(15u32, a.set.seconds - 15); a.take = 0; a.changed() }
-    if a.p.button(box4(x + w - 28.0, y, 28.0, 28.0), 0, "+", a.set.seconds < 1200) { a.set.seconds = std.num.min(1200u32, a.set.seconds + 15); a.take = 0; a.changed() }
-    y += 34.0
-    y += put_lines(x, y, w, "Changing quality or length restarts the replay.", 12.0, TEXT_3) + 8.0
+    let s = r.row(length_name(a.set.seconds), "Up to $mb MB RAM", TEXT_3, 72.0, ROW)
+    if a.p.button(box4(s.x, s.y + 10.0, 32.0, 32.0), 0, "-", a.set.seconds > 15) { a.set.seconds = std.num.max(15u32, a.set.seconds - 15); a.take = 0; a.changed() }
+    if a.p.button(box4(s.x + 40.0, s.y + 10.0, 32.0, 32.0), 0, "+", a.set.seconds < 1200) { a.set.seconds = std.num.min(1200u32, a.set.seconds + 15); a.take = 0; a.changed() }
+    put(x, y + 8.0, w, 16.0, "Changing quality or length restarts the replay.", 12.0, 400, TEXT_3)
+    y += 24.0
+}
 
-    head(x, mut y, "Hotkeys")
-    a.key_row(x, mut y, w, "Save clip", .Save, key_name(a.set.key, a.set.key_mods), a.status.key_taken != 0)
-    a.key_row(x, mut y, w, "Open Blip", .Open, key_name(a.set.open_key, a.set.open_mods), a.status.open_taken != 0)
-
-    head(x, mut y, "Audio")
-    if a.switch_row(x, mut y, w, "Record mic", "", a.set.mic) { a.set.mic = !a.set.mic; a.changed() }
-    if a.set.mic {
-        if a.switch_row(x, mut y, w, "Reduce noise", "", a.set.clean_mic) { a.set.clean_mic = !a.set.clean_mic; a.changed() }
-        let v = a.volume_row(x, mut y, w, "Mic volume", a.set.mic_volume)
+priv fn App.audio_tab(mut a: App, x: f32, mut y: f32, w: f32) needs { Ui } {
+    let r = card(x, mut y, w, ROW * (if a.set.mic { 5.0 } else { 3.0 }))
+    let mic = a.set.mic
+    if a.switch_row(mut r, "Record mic", "", mic) { a.set.mic = !mic; a.changed() }
+    if mic {
+        if a.switch_row(mut r, "Reduce noise", "", a.set.clean_mic) { a.set.clean_mic = !a.set.clean_mic; a.changed() }
+        let (v, _) = a.volume_row(mut r, "Mic volume", a.set.mic_volume, 0.0)
         if v != a.set.mic_volume { a.set.mic_volume = v; a.changed() }
     }
-    let v = a.volume_row(x, mut y, w, "Game volume", a.set.pc_volume)
+    let (v, _) = a.volume_row(mut r, "Game volume", a.set.pc_volume, 0.0)
     if v != a.set.pc_volume { a.set.pc_volume = v; a.changed() }
-    if a.switch_row(x, mut y, w, "Separate game, chat and mic", "Change each volume later, in the clip.", a.set.tracks) { a.set.tracks = !a.set.tracks; a.changed() }
+    if a.switch_row(mut r, "Separate game, chat and mic", "Change each volume later, in the clip", a.set.tracks) { a.set.tracks = !a.set.tracks; a.changed() }
+}
 
-    head(x, mut y, "In-game logo")
-    let r = a.p.choice(box4(x, y, w, 32.0), ["Always", "On save", "Off"], match a.set.sign { .Always => 0, .OnSave => 1, .Never => 2 })
-    if r >= 0 { a.set.sign = match r { 0 => .Always, 1 => .OnSave, _ => .Never }; a.changed() }
-    y += 44.0
-    if a.set.sign != .Never {
-        let screen = box4(x, y, 112.0, 64.0)
+priv fn App.game_tab(mut a: App, x: f32, mut y: f32, w: f32) needs { Ui, Engine } {
+    let sign = a.set.sign != .Never
+    let sound = a.set.sound != .Never
+    let r = card(x, mut y, w, ROW * (if sound { 4.0 } else { 3.0 }) + (if sign { 88.0 } else { 0.0 }))
+    let n = a.choice_row(mut r, "Logo in game", "Never shows in clips", ["Always", "On save", "Off"], match a.set.sign { .Always => 0, .OnSave => 1, .Never => 2 })
+    if n >= 0 { a.set.sign = match n { 0 => .Always, 1 => .OnSave, _ => .Never }; a.changed() }
+    if sign {
+        let s = r.row("Corner and size", "", TEXT_3, 302.0, 88.0)
+        let size = a.p.choice(box4(s.x, s.y + 28.0, 174.0, 32.0), ["Small", "Medium"], a.set.sign_size.to_i64())
+        if size >= 0 { a.set.sign_size = size.to_u32(); a.changed() }
+        let screen = box4(s.x + 190.0, s.y + 12.0, 112.0, 64.0)
         Ui.rect(screen.x, screen.y, screen.w, screen.h, 5.0, 0xFF141313)
         Ui.border(screen.x, screen.y, screen.w, screen.h, 5.0, 1.0, 0xFF6B6767)
         for i in 0u32..4 {
-            let c = box4(x + (if i % 2 == 0 { 2.0 } else { 74.0 }), y + (if i < 2 { 2.0 } else { 34.0 }), 36.0, 28.0)
+            let c = box4(screen.x + (if i % 2 == 0 { 2.0 } else { 74.0 }), screen.y + (if i < 2 { 2.0 } else { 34.0 }), 36.0, 28.0)
             if a.p.hot(c) { Ui.rect(c.x, c.y, c.w, c.h, 4.0, CONTROL) }
             if a.set.corner == i { Ui.logo(c.x + 11.0, c.y + 7.0, 14.0, 0) } else { Ui.circle(c.x + 18.0, c.y + 14.0, 3.0, 0xFF6B6767) }
             if a.p.click(c, 4.0) && a.set.corner != i { a.set.corner = i; a.changed() }
         }
-        let r = a.p.choice(box4(x + 128.0, y, w - 128.0, 32.0), ["Small", "Medium"], a.set.sign_size.to_i64())
-        if r >= 0 { a.set.sign_size = r.to_u32(); a.changed() }
-        let _ = put_lines(x + 128.0, y + 38.0, w - 128.0, "Never shows in clips.", 12.0, TEXT_3)
-        y += 76.0
     }
-    put(x, y, w, 18.0, "Sound", 13.0, 400, TEXT)
-    y += 24.0
-    let r = a.p.choice(box4(x, y, w, 32.0), ["Auto", "Always", "Off"], match a.set.sound { .Auto => 0, .Always => 1, .Never => 2 })
-    if r >= 0 { a.set.sound = match r { 0 => .Auto, 1 => .Always, _ => .Never }; a.changed() }
-    y += 38.0
-    y += put_lines(x, y, w, "Auto: only in fullscreen games, where the logo can't show.", 12.0, TEXT_3) + 8.0
-    if a.set.sound != .Never {
-        let v = a.volume_row(x, mut y, w, "Sound volume", a.set.chime)
+    let n = a.choice_row(mut r, "Blip sound", "Auto: only in fullscreen games, where the logo can't show", ["Auto", "Always", "Off"], match a.set.sound { .Auto => 0, .Always => 1, .Never => 2 })
+    if n >= 0 { a.set.sound = match n { 0 => .Auto, 1 => .Always, _ => .Never }; a.changed() }
+    if sound {
+        let (v, s) = a.volume_row(mut r, "Blip sound volume", a.set.chime, 72.0)
         if v != a.set.chime { a.set.chime = v; a.try_chime = true; a.changed() }
+        if a.p.button(box4(s.x, s.y + 10.0, 60.0, 32.0), 0, "Play", true) { a.try_chime = true }
         if a.try_chime && a.p.now.down == 0 { a.try_chime = false; Engine.chime_try(v) }
     }
+    let n = a.choice_row(mut r, "New clip shape", "4:3 undoes stretched. You can change it per clip.", ["Screen", "4:3"], if a.set.wide == 0 { 0 } else if a.set.wide == 4 { 1 } else { -1 })
+    if n == 0 { a.set.wide = 0; a.set.high = 0; a.changed() }
+    if n == 1 { a.set.wide = 4; a.set.high = 3; a.changed() }
+}
 
-    head(x, mut y, "New clip shape")
-    let r = a.p.choice(box4(x, y, w, 32.0), ["Same as screen", "4:3"], if a.set.wide == 0 { 0 } else if a.set.wide == 4 { 1 } else { -1 })
-    if r == 0 { a.set.wide = 0; a.set.high = 0; a.changed() }
-    if r == 1 { a.set.wide = 4; a.set.high = 3; a.changed() }
-    y += 38.0
-    y += put_lines(x, y, w, "4:3 undoes stretched. You can change it per clip.", 12.0, TEXT_3) + 8.0
-
-    head(x, mut y, "Discord file limit")
+priv fn App.general_tab(mut a: App, x: f32, mut y: f32, w: f32) needs { Ui, Recorder, Release, Engine, Shelf, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let new = a.outdated() || a.release == RELEASE_STARTED
+    let r = card(x, mut y, w, ROW * (if new { 9.0 } else { 8.0 }))
+    if a.switch_row(mut r, "Start with Windows", "", a.autostart) { a.autostart = Recorder.autostart(if a.autostart { 0 } else { 1 }) != 0 }
+    let b = r.row("Clips folder", a.folder.replace("/", "\\"), TEXT_3, 164.0, ROW)
+    if a.p.button(box4(b.x, b.y + 10.0, 78.0, 32.0), 0, "Open", true) { a.open_folder() }
+    let pick = a.p.button(box4(b.x + 86.0, b.y + 10.0, 78.0, 32.0), 0, "Change", true)
+    if a.switch_row(mut r, "One folder per game", "For new clips. The others stay where they are.", a.set.game_folders) { a.set.game_folders = !a.set.game_folders; a.changed() }
     let limits: Vec<u32> = [10, 25, 50, 500]
-    let r = a.p.choice(box4(x, y, w, 32.0), ["10 MB", "25 MB", "50 MB", "500 MB"], place(limits, a.set.discord))
-    if r >= 0 { a.set.discord = limits[r.to_u64()]; a.changed() }
-    y += 38.0
-    y += put_lines(x, y, w, "Free 10, Nitro Basic 50, Nitro 500.", 12.0, TEXT_3) + 8.0
-
-    head(x, mut y, "General")
-    if a.switch_row(x, mut y, w, "Start with Windows", "", a.autostart) { a.autostart = Recorder.autostart(if a.autostart { 0 } else { 1 }) != 0 }
-    put(x, y, w, 18.0, "Clips folder", 13.0, 400, TEXT)
-    put(x, y + 18.0, w - 172.0, 18.0, a.folder.replace("/", "\\"), 12.0, 400, TEXT_3)
-    if a.p.button(box4(x + w - 164.0, y + 2.0, 78.0, 32.0), 0, "Open", true) {
-        // The newest clip, or the folder of its game, is selected there.
-        provide { std.mem.Arena } {
-            if (try std.ffi.CStr.from_str(if a.clips.is_empty() { a.folder.clone() } else { a.path(a.clips[0].name.split("/")[0]) })) is .Ok(c) { let _ = Shelf.reveal(c) }
-        }
+    let n = a.choice_row(mut r, "Discord file limit", "Free 10, Nitro Basic 50, Nitro 500", ["10 MB", "25 MB", "50 MB", "500 MB"], place(limits, a.set.discord))
+    if n >= 0 { a.set.discord = limits[n.to_u64()]; a.changed() }
+    a.version_rows(mut r, new)
+    if a.switch_row(mut r, "Check for updates", "", a.set.updates) { a.set.updates = !a.set.updates; a.changed() }
+    if a.button_row(mut r, "Something wrong?", "", "Copy log", true) { a.report() }
+    if a.button_row(mut r, "Quit Blip", "", "Quit", a.running) {
+        if a.write_at != 0 { a.write() }
+        let _ = Engine.ask(ASK_QUIT)
+        a.closing = true
     }
-    let pick = a.p.button(box4(x + w - 78.0, y + 2.0, 78.0, 32.0), 0, "Change", true)
-    y += 52.0
-    if a.switch_row(x, mut y, w, "One folder per game", "For new clips. The others stay where they are.", a.set.game_folders) { a.set.game_folders = !a.set.game_folders; a.changed() }
-    a.version_row(x, mut y, w)
-    if a.switch_row(x, mut y, w, "Check for updates", "", a.set.updates) { a.set.updates = !a.set.updates; a.changed() }
-    put(x, y, w - 110.0, 32.0, "Something wrong?", 13.0, 400, TEXT)
-    if a.p.button(box4(x + w - 100.0, y, 100.0, 32.0), 0, "Copy log", true) { a.report() }
-    y += 48.0
-    let quit = a.p.button(box4(x, y, w, 32.0), 0, "Quit Blip", a.running)
-    y += 48.0
-    a.pane.end(mut a.p, b, y + a.pane.at - b.y)
-
-    // The flyout goes away when another window opens, so only the window can ask.
-    if pick && a.flyout {
-        a.flyout = false
-        Ui.mode(WINDOW, WIN_W, WIN_H)
-    } else if pick {
+    if pick {
         let buffer: Vec<u8> = std.Vec.filled(1024, 0u8)
         let n = Recorder.pick_folder(mut buffer).to_u64()
         if n > 0 {
             a.set.folder = std.text.from_utf8_lossy(buffer[0..n])
             a.folder = clips_folder(a.set)
+            a.free_at = 0
             a.changed()
             a.look()
         }
     }
-    if quit {
-        if a.write_at != 0 { a.write() }
-        let _ = Engine.ask(ASK_QUIT)
-        a.closing = true
+}
+
+/// Selects a file or folder in Explorer.
+priv fn reveal(path: str) needs { Shelf } {
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(path)) is .Ok(c) { let _ = Shelf.reveal(c) }
     }
 }
 
-/// While the user chooses a key every key is a candidate.
-priv fn App.choose_key(mut a: App) needs { Engine } {
-    if a.choosing == .None { return }
-    let vk = a.p.now.vk
-    // Ctrl, Shift, Alt and the Windows key alone are not enough.
-    if vk == 0 || (vk >= 16 && vk <= 18) || vk == 91 || vk == 92 || (vk >= 160 && vk <= 165) || vk < 8 { return }
-    let which = a.choosing
-    a.choosing = .None
-    a.p.used = true
-    a.p.now.key = 0
-    a.p.now.character = 0
-    let mods = a.p.now.mods & 7
-    if vk == 27 {} else if which == .Save {
-        a.set.key = vk
-        a.set.key_mods = mods
-        a.changed()
-    } else if (mods & 5) == 0 && !(vk >= 112 && vk <= 135) {
-        // Or the letter could not be typed anywhere any more.
-        a.say("Add Ctrl or Alt, or use F1 to F12.")
-    } else {
-        a.set.open_key = vk
-        a.set.open_mods = mods
-        a.changed()
-    }
-    let _ = Engine.ask(ASK_KEYS_ON)
+/// The newest clip, or the folder of its game, is selected there.
+priv fn App.open_folder(a: App) needs { Shelf } {
+    reveal(if a.clips.is_empty() { a.folder.clone() } else { a.path(a.clips[0].name.split("/")[0]) })
 }
 
 // ---- The loop ----------------------------------------------------------------------------------------------
@@ -1804,7 +1917,7 @@ priv fn App.follow_release(mut a: App) needs { Ui, Release } {
     a.release = state
     a.fresh = "$major.$minor.$patch"
     a.p.again = true
-    if state == RELEASE_FOUND && a.page != .Settings { a.say("Blip ${a.fresh} is out. Update in Settings.") }
+    if state == RELEASE_FOUND && !(a.page == .Settings && a.tab == .General) { a.say("Blip ${a.fresh} is out. Update in Settings.") }
     // The installer waits for this to be closed.
     if state == RELEASE_STARTED { a.closing = true }
 }
@@ -1815,50 +1928,36 @@ priv fn App.outdated(a: App) -> bool { a.release == RELEASE_FOUND || a.release =
 priv fn App.update(mut a: App) needs { Ui, Release } {
     if a.release == RELEASE_REFUSED { Release.page(); return }
     if a.job != .None { a.say("Still working on the last one."); return }
-    // The flyout would go away with the first click elsewhere, and the download with it.
-    if a.flyout {
-        a.flyout = false
-        Ui.mode(WINDOW, WIN_W, WIN_H)
-    }
     Release.get()
     a.p.again = true
 }
 
-/// The version, or what to do about a new one.
 /// This version with a button to check, and the new one right below it.
-priv fn App.version_row(mut a: App, x: f32, mut y: f32, w: f32) needs { Ui, Release } {
-    let new = a.outdated() || a.release == RELEASE_STARTED
+priv fn App.version_rows(mut a: App, mut r: Rows, new: bool) needs { Ui, Release } {
     let about = match a.release {
         RELEASE_CHECKING => "Checking",
         RELEASE_CURRENT => "Up to date",
         RELEASE_NO_ANSWER => "Couldn't check. Are you online?",
         _ => if new { "Update available" } else { "" },
     }
-    put(x, y, w - 110.0, 18.0, "Blip ${a.version}", 13.0, 400, TEXT)
-    put(x, y + 18.0, w - 110.0, 18.0, about, 12.0, 400, TEXT_3)
-    if a.p.button(box4(x + w - 100.0, y + 2.0, 100.0, 32.0), 0, "Check", !new && a.release != RELEASE_CHECKING) {
+    if a.button_row(mut r, "Blip ${a.version}", about, "Check", !new && a.release != RELEASE_CHECKING) {
         Release.check(1)
         a.p.again = true
     }
-    y += 44.0
-    if new {
-        let state = match a.release {
-            RELEASE_LOADING => "Downloading ${a.release_percent}%",
-            RELEASE_STARTED => "Installing",
-            RELEASE_NOT_LOADED => "Download failed",
-            RELEASE_REFUSED => "Windows blocked it. Download it yourself.",
-            _ => "New version",
-        }
-        put(x, y, w - 110.0, 18.0, "Blip ${a.fresh}", 13.0, 400, TEXT)
-        put(x, y + 18.0, w - 110.0, 18.0, state, 12.0, 400, TEXT_3)
-        let b = box4(x + w - 100.0, y + 2.0, 100.0, 32.0)
-        let busy = a.release == RELEASE_LOADING || a.release == RELEASE_STARTED
-        let pressed = a.p.main_button(b, !busy)
-        put_center(b.x, b.y, b.w, b.h, match a.release { RELEASE_NOT_LOADED => "Try again", RELEASE_REFUSED => "Open page", _ => "Update" }, 13.0, 600, if busy { FAINT } else { WHITE })
-        if pressed { a.update() }
-        y += 44.0
+    if !new { return }
+    let state = match a.release {
+        RELEASE_LOADING => "Downloading ${a.release_percent}%",
+        RELEASE_STARTED => "Installing",
+        RELEASE_NOT_LOADED => "Download failed",
+        RELEASE_REFUSED => "Windows blocked it. Download it yourself.",
+        _ => "New version",
     }
-    y += 4.0
+    let row = r.row("Blip ${a.fresh}", state, TEXT_3, 100.0, ROW)
+    let b = box4(row.x, row.y + 10.0, 100.0, 32.0)
+    let busy = a.release == RELEASE_LOADING || a.release == RELEASE_STARTED
+    let pressed = a.p.main_button(b, !busy)
+    put_center(b.x, b.y, b.w, b.h, match a.release { RELEASE_NOT_LOADED => "Try again", RELEASE_REFUSED => "Open page", _ => "Update" }, 13.0, 600, if busy { FAINT } else { WHITE })
+    if pressed { a.update() }
 }
 
 /// Puts a file on the clipboard that helps to find a problem.
@@ -1890,6 +1989,14 @@ priv fn App.refresh(mut a: App) needs { Ui, Shelf, Recorder, Release, Engine, st
         if s.failed > a.saw_failed { a.say("Couldn't save the clip.") }
         a.saw_failed = s.failed
     }
+    if s.recorded != a.saw_recorded {
+        if s.recorded > a.saw_recorded { a.say("Recording saved."); a.look(); a.free_at = 0 }
+        a.saw_recorded = s.recorded
+    }
+    if s.rec_failed != a.saw_rec_failed {
+        if s.rec_failed > a.saw_rec_failed { a.say("Couldn't save the recording.") }
+        a.saw_rec_failed = s.rec_failed
+    }
     // Files that came or went without Blip.
     if now > a.looked_at + 10000 && a.p.now.active != 0 { a.look() }
     if a.write_at != 0 && now >= a.write_at && a.p.now.down == 0 { a.write() }
@@ -1905,15 +2012,17 @@ pub fn show_app(role: Role, set: Settings) -> u8 needs { Ui, Shelf, Recorder, Re
     let today = std.time.local(std.sys.Clock.wall()) catch { _ => std.time.DateTime { date: std.time.Date { year: 2000, month: 1, day: 1 }, time: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 } } }
     let a = App {
         p: new_pen(), set: set.clone(), status: no_status(), running: false, starting: 0, clips: [], today: today.date, folder: clips_folder(set),
-        data: data_folder(), temp: "${std.sys.Env.var("TEMP") ?? "."}/Blip", voices: "", flyout: flyout, page: .Clips, filter: "", search: "", open: "",
+        data: data_folder(), temp: "${std.sys.Env.var("TEMP") ?? "."}/Blip", voices: "", flyout: flyout, page: .Clips, tab: .Video, filter: "", search: "", open: "",
         from: 0, to: 0, volume: 1.0, grab: .Head, resume: false, dragged: 0, list: new_scroll(), gallery: new_scroll(), pane: new_scroll(), take: 0, toast: "", toast_until: 0,
-        write_at: 0, choosing: .None, phrase: "", writing_phrase: false, job: .None, next: .None, game: 100, chat: 100, mic: 100, try_chime: false, re: new_reframe(), percent: 0, autostart: Recorder.autostart(2) != 0,
-        saw_saved: 0, saw_failed: 0, looked_at: 0, release: 0, release_percent: 0, fresh: "", version: "", closing: false,
+        write_at: 0, choosing: .None, phrase: set.phrase.clone(), job: .None, next: .None, game: 100, chat: 100, mic: 100, try_chime: false, re: new_reframe(), percent: 0, autostart: Recorder.autostart(2) != 0,
+        saw_saved: 0, saw_failed: 0, saw_recorded: 0, saw_rec_failed: 0, free: 0, free_at: 0, looked_at: 0, release: 0, release_percent: 0, fresh: "", version: "", closing: false,
     }
     let s = no_status()
     let _ = Recorder.status(mut s)
     a.saw_saved = s.saved
     a.saw_failed = s.failed
+    a.saw_recorded = s.recorded
+    a.saw_rec_failed = s.rec_failed
     a.look()
     let buffer: Vec<u8> = std.Vec.filled(16, 0u8)
     a.version = std.text.from_utf8_lossy(buffer[0..Release.version(mut buffer).to_u64()])
@@ -1928,7 +2037,6 @@ pub fn show_app(role: Role, set: Settings) -> u8 needs { Ui, Shelf, Recorder, Re
         if a.p.now.message != 0 {
             let fly = a.p.now.message == 1
             if fly != a.flyout {
-                if !a.open.is_empty() { a.leave() }
                 a.flyout = fly
                 a.turn(.Clips)
                 if fly { Ui.mode(FLYOUT, FLY_W, FLY_H) } else { Ui.mode(WINDOW, WIN_W, WIN_H) }
@@ -1939,12 +2047,12 @@ pub fn show_app(role: Role, set: Settings) -> u8 needs { Ui, Shelf, Recorder, Re
         a.choose_key()
         if a.flyout {
             a.flyout_draw()
-            if a.p.took(KEY_ESC) { if a.page != .Clips { a.turn(.Clips); a.p.again = true } else { a.closing = true } }
+            if a.p.took(KEY_ESC) { a.closing = true }
         } else { a.window_draw() }
         a.toast_draw()
         if a.p.again { Ui.wake(1) }
         if a.write_at != 0 { Ui.wake(200) }
-        Ui.wake(if a.running && a.set.replay { 500 } else { 1000 })
+        Ui.wake(if a.running && (a.set.replay || a.status.rec != 0) { 500 } else { 1000 })
         Ui.end()
     }
     if a.choosing != .None { let _ = Engine.ask(ASK_KEYS_ON) }
