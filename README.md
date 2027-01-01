@@ -1,29 +1,62 @@
 <p align="center"><img src="icon/logo.png" width="112" alt="Blip logo"></p>
 
-# Blip
+<h1 align="center">Blip</h1>
 
-A lightweight game clipper for Windows. Press a key or say **"clip that"**, and the last minute is saved.
+<p align="center">
+A very light instant-replay clipper for Windows 11.<br>
+Press a key or say <b>"clip that"</b>, and the last minute is saved.
+</p>
 
-**[Download Blip-Setup.exe](https://github.com/FadhilHere/Blip/releases/latest/download/Blip-Setup.exe)** (Windows 11, 64-bit, NVIDIA, AMD or Intel graphics)
+<p align="center">
+<a href="https://github.com/FadhilHere/Blip/releases/latest/download/Blip-Setup.exe"><b>Download Blip-Setup.exe</b></a><br>
+Windows 11, 64-bit. NVIDIA, AMD or Intel graphics. 42 MB.
+</p>
+
+<p align="center">Free and open source. No account, no ads, no watermark.</p>
 
 ## Get started
 
 1. Run the installer. If Windows says **"Windows protected your PC"**, click **More info**, then **Run anyway**. Blip is not code-signed yet.
 2. Play. Press **F10** or say **"clip that"** to save a clip.
-3. Press **Alt+B** to see your clips.
+3. Watch it. **Left-click the Blip icon** near the clock for a small panel with your latest clips, or press **Alt+B** for the full window.
 
-Blip keeps running near the clock. Right-click its icon to quit. Clips are saved in `Videos\Blip`.
+Blip keeps running near the clock. Right-click its icon to quit. You can change both keys in Settings.
 
-## Features
+Your clips are in `Videos\Blip`, with one folder per game.
 
-- **Instant replay**, from 15 seconds to 20 minutes
-- **Voice trigger**, processed on your PC, with a phrase you choose
+**Older versions** are on the [releases page](https://github.com/FadhilHere/Blip/releases). To go back, run the older installer over the current one.
+
+## What you can do
+
+- **Save what just happened**, from the last 15 seconds to the last 20 minutes
+- **Clip with your voice.** It works offline, with a phrase you choose
+- **Fix the sound later.** Game, voice chat and mic each have their own volume
 - **Trim** without losing quality
-- **Copy for Discord**: fits the file limit, just paste
+- **Copy for Discord.** The clip fits the file limit, just paste
 - **Reframe** for TikTok, Reels, Stories, Shorts, feed posts and more
-- **Noise reduction** for your mic
-- H.264, HEVC and AV1, up to 144 FPS
-- **Updates** in one click, from Settings
+- **Undo stretched 4:3** in one click
+- **Reduce noise** from your mic
+- Record in H.264, HEVC or AV1, up to 144 FPS
+- **Update** in one click, from Settings
+
+### How light is it?
+
+On our test PC, with an NVIDIA card:
+
+- About 4% of one CPU core while recording at 60 FPS
+- About 220 to 280 MB of memory with a 2 minute replay
+- Less than a second to save a clip
+- No FPS difference we could notice in VALORANT
+
+Your PC may give other numbers. Blip does not inject anything into your games.
+
+## Game, chat and mic, each with its own volume
+
+Friend too loud? Mic too quiet? Open the clip and move the **Game**, **Chat** and **Mic** sliders. No need to record again, and the video quality stays the same.
+
+- **Chat** works with the Discord desktop app, TeamSpeak, Mumble and Vesktop.
+- Discord in a browser and a game's own voice chat, like in VALORANT, stay part of the **Game** sound.
+- You can turn this off in Settings. New clips then have one mixed sound.
 
 ## In-game logo
 
@@ -34,11 +67,43 @@ Blip keeps running near the clock. Right-click its icon to quit. Clips are saved
 | <img src="icon/sign-saved.png" width="48" alt="Logo with a green check"> | Saved |
 | <img src="icon/sign-failed.png" width="48" alt="Logo with an orange cross"> | Failed |
 
-The logo never shows in clips. Exclusive fullscreen games hide it, so Blip plays a soft sound instead: one note for ready, two rising notes for saved, two low notes for failed. The sound is removed from clips.
+The logo never shows in clips.
+
+Exclusive fullscreen games hide the logo, so Blip plays a soft sound instead: one note for ready, two rising notes for saved, two low notes for failed. The sound is removed from clips. Set its volume in Settings.
 
 ## Playing stretched 4:3?
 
 Open a clip and set **Shape** to **Original 4:3**. It is instant, loses no quality, and can be undone. To do this for every new clip, use **New clip shape** in Settings.
+
+## How Blip compares
+
+Blip does one job: it saves the moment that just happened. Other apps do more.
+
+| | Blip | NVIDIA App | OBS Studio | Medal | Outplayed |
+| --- | --- | --- | --- | --- | --- |
+| **Price** | **Free** | Free | Free | Free with ads, or paid | Free with ads, or paid |
+| **Account** | **Not needed** | Only for rewards | Not needed | Needed | Needed |
+| **Open source** | **Yes** | No | Yes | No | No |
+| **Graphics card** | **NVIDIA, AMD, Intel** | NVIDIA only | Any with DirectX 10.1 | NVIDIA, AMD, Intel | NVIDIA, AMD, Intel |
+| **Clip with your voice** | **Your own phrase, offline** | – | – | Needs Windows in English (US) | – |
+| **Game, chat and mic volume after recording** | **Yes** | Mic only | You set it up yourself | Yes | – |
+| **Automatic highlights** | No | In some games | No | In some games | In some games |
+| **Share with a link** | No | No | No | Yes | Yes |
+| **Record a full session** | Planned for 0.4 | Yes | Yes | Yes | Yes |
+| **Works on** | Windows 11 | Windows 10, 11 | Windows, Mac, Linux | Windows 10 and later, phone app | Windows 10, 11 |
+
+<sub>Checked January 2027. "–" means we found nothing about it on their official pages. Apps change, so look there too: [NVIDIA App](https://www.nvidia.com/en-us/software/nvidia-app/), [OBS Studio](https://obsproject.com/), [Medal](https://medal.tv/features), [Outplayed](https://outplayed.tv/premium).</sub>
+
+**Choose something else if…**
+
+- you want highlights saved for you: **Medal** or **Outplayed**
+- you want to share with a link, or watch clips on your phone: **Medal**
+- you stream, or use a Mac or Linux: **OBS Studio**
+- you want to record whole matches today: any of the four above
+- you play on a Steam Deck: **Steam Game Recording**
+- you play in HDR: we have not tested Blip with HDR yet
+
+AMD Adrenalin (for AMD cards) and Xbox Game Bar (part of Windows) can save replays too, and you may already have them.
 
 ## Troubleshooting
 
@@ -55,7 +120,14 @@ To uninstall, use **Installed apps** in Windows Settings. Your clips and setting
 
 Clips and voice stay on your PC. Blip only contacts GitHub to check for updates, and you can turn that off in Settings.
 
-## Build
+## Credits
+
+Made by [FadhilHere](https://github.com/FadhilHere). Speech recognition by [TinyASR](https://github.com/dkaraush/tinyasr) and Silero VAD, see [voice/LICENSES.txt](voice/LICENSES.txt).
+
+[MIT License](LICENSE)
+
+<details>
+<summary>For programmers: build Blip yourself</summary>
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.28, LLVM and Visual Studio Build Tools. In Git Bash:
 
@@ -66,8 +138,4 @@ You need [Blood](https://github.com/anomalyco/blood) 0.0.28, LLVM and Visual Stu
 
 `voice/bloodvoice.lib` is included. To rebuild it, put [TinyASR](https://github.com/dkaraush/tinyasr) in `tinyasr` and run `cargo build --release` in `voice`.
 
-## Credits
-
-Inspired by [Crust](https://github.com/kleo6647/Crust). Speech recognition by [TinyASR](https://github.com/dkaraush/tinyasr) and Silero VAD, see [voice/LICENSES.txt](voice/LICENSES.txt).
-
-[MIT License](LICENSE)
+</details>
