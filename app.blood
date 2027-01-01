@@ -414,9 +414,9 @@ priv fn App.share(mut a: App, name: str, start: u32, end: u32) needs { Ui, Shelf
         a.next = .Share { name: name.clone(), start: start, end: end }
         return
     }
-    let _ = try std.sys.Fs.make_dir_all(a.temp)
     let path = a.path(name)
     let to = "${a.temp}/$name"
+    let _ = try std.sys.Fs.make_dir_all(to[0..last_slash(to)])
     // The copy from last time; a job never writes over a file.
     let _ = try std.sys.Fs.remove(to)
     // A little less than the limit, which counts more than the file.
@@ -987,7 +987,7 @@ priv fn App.tile(mut a: App, i: u64, t: Box4, large: bool) -> u32 needs { Ui, Sh
     how(a.clips[i], x, bottom - 17.0, t.w - 90.0, a.clips[i].time, true)
     length_mark(t.x + t.w - (if large { 14.0 } else { 10.0 }), bottom, f.duration_ms)
     let result = 0u32
-    if hot || a.job_is_for(path) {
+    if hot || a.job_is_for(a.clips[i].name) {
         let copy = box4(t.x + t.w - 72.0, t.y + 8.0, 30.0, 30.0)
         let gone = box4(t.x + t.w - 38.0, t.y + 8.0, 30.0, 30.0)
         if hot {
@@ -1004,8 +1004,8 @@ priv fn App.tile(mut a: App, i: u64, t: Box4, large: bool) -> u32 needs { Ui, Sh
     result
 }
 
-priv fn App.job_is_for(a: App, path: str) -> bool {
-    match a.job { .Share { path: p } => p.ends_with(path[last_slash(path)..path.len()]), _ => false }
+priv fn App.job_is_for(a: App, name: str) -> bool {
+    match a.job { .Share { path } => path == "${a.temp}/$name", _ => false }
 }
 
 // ---- One clip ----------------------------------------------------------------------------------------------
@@ -1694,12 +1694,14 @@ priv fn App.settings_pane(mut a: App, b: Box4) needs { Ui, Recorder, Release, En
     put(x, y, w, 18.0, "Clips folder", 13.0, 400, TEXT)
     put(x, y + 18.0, w - 172.0, 18.0, a.folder.replace("/", "\\"), 12.0, 400, TEXT_3)
     if a.p.button(box4(x + w - 164.0, y + 2.0, 78.0, 32.0), 0, "Open", true) {
+        // The newest clip, or the folder of its game, is selected there.
         provide { std.mem.Arena } {
-            if (try std.ffi.CStr.from_str(if a.clips.is_empty() { a.folder.clone() } else { a.path(a.clips[0].name) })) is .Ok(c) { let _ = Shelf.reveal(c) }
+            if (try std.ffi.CStr.from_str(if a.clips.is_empty() { a.folder.clone() } else { a.path(a.clips[0].name.split("/")[0]) })) is .Ok(c) { let _ = Shelf.reveal(c) }
         }
     }
     let pick = a.p.button(box4(x + w - 78.0, y + 2.0, 78.0, 32.0), 0, "Change", true)
     y += 52.0
+    if a.switch_row(x, mut y, w, "One folder per game", "For new clips. The others stay where they are.", a.set.game_folders) { a.set.game_folders = !a.set.game_folders; a.changed() }
     if !a.outdated() { a.version_row(x, mut y, w) }
     if a.switch_row(x, mut y, w, "Check for updates", "", a.set.updates) { a.set.updates = !a.set.updates; a.changed() }
     put(x, y, w - 110.0, 32.0, "Something wrong?", 13.0, 400, TEXT)

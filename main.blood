@@ -161,6 +161,18 @@ pub fn name_part(title: str) -> str {
     if name.is_empty() { "Desktop" } else { name }
 }
 
+/// The folder for a game's clips. Windows keeps some names for devices, also with an ending.
+pub fn game_folder(game: str) -> str {
+    let end = game.find(".") catch { std.NotFound => game.len() }
+    let stem = std.text.lower(game[0..end].trim())
+    let port = (stem.starts_with("com") || stem.starts_with("lpt")) && match stem[3..stem.len()] {
+        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => true,
+        _ => false,
+    }
+    let device = match stem { "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" => true, _ => port }
+    if device { "_$game" } else { game.clone() }
+}
+
 /// The name of a clip. `taken` is how many clips of this second exist already.
 pub fn clip_name(game: str, at: std.time.DateTime, taken: u64) -> str {
     let name = "$game ${std.time.format_civil(at, "%Y-%m-%d %H-%M-%S")}"
@@ -206,9 +218,10 @@ pub fn clips_folder(s: Settings) -> str needs { std.sys.Env } {
 }
 
 /// Starts to save a clip. Says whether there was something to save.
-priv fn save(folder: str, seconds: u32, by_voice: bool) -> bool needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+priv fn save(folder: str, game_folders: bool, seconds: u32, by_voice: bool) -> bool needs { Engine, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
     let title: Vec<u8> = std.Vec.filled(64, 0u8)
-    let path = new_path(folder, name_part(text_of(title, Engine.game(mut title))))?
+    let game = name_part(text_of(title, Engine.game(mut title)))
+    let path = new_path(if game_folders { "$folder/${game_folder(game)}" } else { folder.clone() }, game)?
     if by_voice { remember_voice(path) }
     provide { std.mem.Arena } {
         match try std.ffi.CStr.from_str(path) {
@@ -233,7 +246,7 @@ pub fn is_clip(name: str) -> bool { name.ends_with(".mp4") && !name.contains(".u
 
 /// The date and time in a clip's name, which sorts by time. Empty in names that are not from Blip.
 pub fn when_made(name: str) -> str {
-    let i = 0u64
+    let i = last_slash(name)
     while i + 19 <= name.len() {
         let k = 0u64
         while k < 19 {
@@ -252,10 +265,8 @@ pub fn when_made(name: str) -> str {
 /// The newest clip.
 priv fn last_clip(folder: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let best = ""
-    for entry in std.sys.Fs.list(folder)? {
-        if is_clip(entry.name) && when_made(entry.name) > when_made(best) {
-            best = entry.name.clone()
-        }
+    for name in clip_names(folder)? {
+        if when_made(name) > when_made(best) { best = name.clone() }
     }
     if best.is_empty() { .None } else { .Some("$folder/$best") }
 }
@@ -354,7 +365,7 @@ priv fn record(o: Options) -> u8 needs { Engine, std.sys.Fs, std.sys.Clock, std.
                 last_save = .Some(now)
                 let wanted = if asked { 0 } else { Engine.wanted() }
                 let length = if wanted > 0 && wanted < set.seconds { wanted } else { set.seconds }
-                let started = save(folder, length, asked) catch { std.sys.IoError { .. } => false }
+                let started = save(folder, set.game_folders, length, asked) catch { std.sys.IoError { .. } => false }
                 Engine.sign(if started { SIGN_SAVING } else { SIGN_FAILED })
                 if !started {
                     log("Nothing to save yet, or the clips folder can't be used.")
@@ -437,6 +448,13 @@ test "game titles become file names" {
     assert name_part("") == "Desktop"
     assert name_part("...") == "Desktop"
     assert name_part("ゲーム") == "ゲーム"
+}
+
+test "games become folders" {
+    assert game_folder("VALORANT") == "VALORANT" && game_folder("Desktop") == "Desktop"
+    assert game_folder("CON") == "_CON" && game_folder("nul.old") == "_nul.old" && game_folder("Com1") == "_Com1" && game_folder("LPT²") == "_LPT²"
+    assert game_folder("Control") == "Control" && game_folder("Com") == "Com" && game_folder("COM10") == "COM10" && game_folder("ゲーム") == "ゲーム"
+    assert name_part("Game. . ") == "Game"
 }
 
 test "clips are known by the time in their names" {
