@@ -142,6 +142,13 @@ priv struct App {
     resume: bool,
     /// Where the drag last went to.
     dragged: u32,
+    /// The open clip covers the whole screen.
+    full: bool,
+    /// Where the mouse was last, and since when it is there. The controls over the video go away after a while.
+    mouse: (f32, f32),
+    still_at: u64,
+    /// When the video was clicked last.
+    tapped_at: u64,
     list: Scroll,
     gallery: Scroll,
     pane: Scroll,
@@ -338,9 +345,20 @@ priv fn App.leave(mut a: App) needs { Ui, Shelf } {
     Ui.video_close()
     a.open = ""
     a.re.on = false
+    if a.full { a.fill_screen(false) }
     a.resume = false
     a.p.focus = 0
     a.p.typing = 0
+    a.p.again = true
+}
+
+priv fn App.fill_screen(mut a: App, on: bool) needs { Ui } {
+    a.full = on
+    a.still_at = a.p.now.time_ms
+    a.p.focus = 0
+    // What is let go now went down on something that is not there any more.
+    a.p.down_x = -9000.0
+    Ui.full(if on { 1 } else { 0 })
     a.p.again = true
 }
 
@@ -657,7 +675,7 @@ priv fn App.toast_draw(mut a: App) needs { Ui } {
     let left = a.toast_until - now
     let w = Ui.text_width(a.toast, 13.0, 600) + 40.0
     let x = (a.p.now.width - w) / 2.0
-    let y = a.p.now.height - (if a.flyout { 100.0 } else { 88.0 })
+    let y = a.p.now.height - (if a.full { 150.0 } else if a.flyout { 100.0 } else { 88.0 })
     Ui.rect(x, y, w, 40.0, 8.0, 0xFF3A3838)
     Ui.border(x, y, w, 40.0, 8.0, 1.0, 0xFF5A5757)
     put_center(x, y, w, 40.0, a.toast, 13.0, 600, WHITE)
@@ -845,6 +863,11 @@ const THIN: f32 = 56.0
 priv fn App.window_draw(mut a: App) needs { Ui, Shelf, Recorder, Release, Engine, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let w = a.p.now.width
     let h = a.p.now.height
+    if a.full {
+        a.full_draw(box4(0.0, 0.0, w, h))
+        if a.p.took(KEY_ESC) || a.p.took(KEY_BACK) { a.fill_screen(false) }
+        return
+    }
     Ui.rect(0.0, 0.0, w, h, 0.0, SURFACE)
     a.top_bar(w)
     // An open clip needs more room, for the player.
@@ -1110,7 +1133,7 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
         Ui.circle(cx, cy, 26.0, if a.p.hot(screen) { 0xFF2C2A2A } else { 0xD6000000 })
         Ui.icon(I_PLAY, cx - 9.0, cy - 10.0, 20.0, WHITE)
     }
-    let toggle = a.p.tapped(screen)
+    let toggle = a.screen_tapped(screen)
 
     if a.foot(i, box4(b.x, b.y + b.h - foot, b.w, foot), long, v) { toggle = true }
     let cut = a.from > 0 || a.to < long
@@ -1192,6 +1215,7 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
     }
 
     a.play(v, long, toggle)
+    a.full_keys()
     if !next.is_empty() { a.show(next) }
 }
 
@@ -1201,18 +1225,94 @@ priv fn App.foot(mut a: App, i: u64, b: Box4, long: u32, v: Video) -> bool needs
     Ui.line(b.x, b.y + 0.5, b.x + b.w, b.y + 0.5, 1.0, LINE)
     let toggle = a.p.icon_button(box4(b.x + 12.0, b.y + 6.0, 32.0, 32.0), if v.playing != 0 { I_PAUSE } else { I_PLAY }, true)
     put(b.x + 50.0, b.y + 6.0, 200.0, 32.0, "${clock(v.position_ms)} / ${clock(long)}", 13.0, 400, TEXT)
-    if a.p.icon_button(box4(b.x + b.w - 44.0, b.y + 6.0, 32.0, 32.0), if a.volume > 0.0 { I_VOLUME } else { I_MUTE }, true) {
-        a.volume = if a.volume > 0.0 { 0.0 } else { 1.0 }
-        Ui.video_volume(a.volume)
-    }
-    let loud = a.p.slider(b.x + b.w - 150.0, b.y + 10.0, 96.0, a.volume)
-    if loud != a.volume { a.volume = loud; Ui.video_volume(loud) }
+    // Reframe has no full screen.
+    let right = b.x + b.w - (if a.re.on { 12.0 } else { 48.0 })
+    a.volume_control(right, b.y + 6.0)
+    if !a.re.on && a.p.icon_button(box4(right + 4.0, b.y + 6.0, 32.0, 32.0), I_FULL, true) { a.fill_screen(true) }
     a.trim_strip(i, box4(b.x + 22.0, b.y + 42.0, b.w - 44.0, 44.0), long, v)
     put(b.x + 22.0, b.y + 92.0, 200.0, 16.0, "Start ${clock(a.from)}", 12.0, 400, TEXT_2)
     put_right(b.x + 22.0, b.y + 92.0, b.w - 44.0, 16.0, "End ${clock(a.to)}", 12.0, 400, TEXT_2)
     let cut = a.from > 0 || a.to < long
     put_center(b.x + 150.0, b.y + 92.0, b.w - 300.0, 16.0, if cut { "${clock(a.to - a.from)} selected" } else { "Drag the ends to trim" }, 12.0, 400, if cut { TEXT } else { TEXT_2 })
     toggle
+}
+
+/// The button that mutes, left of `right`, and how loud the player is.
+priv fn App.volume_control(mut a: App, right: f32, y: f32) needs { Ui } {
+    if a.p.icon_button(box4(right - 32.0, y, 32.0, 32.0), if a.volume > 0.0 { I_VOLUME } else { I_MUTE }, true) {
+        a.volume = if a.volume > 0.0 { 0.0 } else { 1.0 }
+        Ui.video_volume(a.volume)
+    }
+    let loud = a.p.slider(right - 138.0, y + 4.0, 96.0, a.volume)
+    if loud != a.volume { a.volume = loud; Ui.video_volume(loud) }
+}
+
+/// Whether a click on the video asks to play or pause. A double click is for the full screen.
+priv fn App.screen_tapped(mut a: App, screen: Box4) -> bool needs { Ui } {
+    let now = a.p.now.time_ms
+    // Both clicks: the first of them may have opened the clip.
+    if a.p.now.double_click != 0 && a.p.held(screen) && now < a.tapped_at + 1000 {
+        a.fill_screen(!a.full)
+        // The first click has played or paused, so this takes it back.
+        return true
+    }
+    let yes = a.p.tapped(screen)
+    if yes { a.tapped_at = now }
+    yes
+}
+
+priv fn App.full_keys(mut a: App) needs { Ui } {
+    let vk = a.p.now.vk
+    // F or F11
+    if (vk == 70 || vk == 122) && a.p.now.mods == 0 && !a.p.used { a.p.used = true; a.fill_screen(!a.full) }
+}
+
+/// The open clip on the whole screen, with the controls over it while the mouse moves or nothing plays.
+priv fn App.full_draw(mut a: App, b: Box4) needs { Ui, Shelf } {
+    let .Some(i) = a.find(a.open) else { a.leave(); return }
+    let (v, long) = a.playing(i)
+    Ui.video_draw(b.x, b.y, b.w, b.h, 0.0)
+    if v.failed != 0 { put_center(b.x, b.y, b.w, b.h, "Can't play this clip.", 14.0, 400, TEXT_2) }
+    let now = a.p.now
+    if now.x != a.mouse.0 || now.y != a.mouse.1 || now.down != 0 || now.key != 0 || v.playing == 0 { a.still_at = now.time_ms }
+    a.mouse = (now.x, now.y)
+    let hidden = now.time_ms >= a.still_at + 2000
+    let bar = box4(b.x, b.y + b.h - 88.0, b.w, 88.0)
+    let toggle = a.screen_tapped(if hidden { b } else { box4(b.x, b.y, b.w, b.h - bar.h) })
+    if hidden { Ui.cursor(NO_CURSOR) } else {
+        if v.playing != 0 { Ui.wake((a.still_at + 2000 - now.time_ms).to_u32()) }
+        Ui.gradient(b.x, bar.y - 40.0, b.w, bar.h + 40.0, 0.0, 0x00000000, 0xE0000000)
+        let y = bar.y + 44.0
+        if a.p.icon_button(box4(b.x + 20.0, y, 32.0, 32.0), if v.playing != 0 { I_PAUSE } else { I_PLAY }, true) { toggle = true }
+        put(b.x + 60.0, y, 200.0, 32.0, "${clock(v.position_ms)} / ${clock(long)}", 13.0, 400, WHITE)
+        a.volume_control(b.x + b.w - 56.0, y)
+        if a.p.icon_button(box4(b.x + b.w - 52.0, y, 32.0, 32.0), I_NOT_FULL, true) { a.fill_screen(false) }
+    }
+    // Before the seek bar, so that the arrows go as far as they do in the window.
+    a.play(v, long, toggle)
+    if !hidden { a.seek_bar(b.x + 28.0, bar.y + 12.0, b.w - 56.0, long, v) }
+    a.full_keys()
+}
+
+priv fn App.seek_bar(mut a: App, x: f32, y: f32, w: f32, long: u32, v: Video) needs { Ui } {
+    if long == 0 { return }
+    let at = std.f32.min(1.0, v.position_ms.to_f32() / long.to_f32())
+    let new = a.p.slider(x, y, w, at)
+    if !a.p.held(box4(x - 8.0, y, w + 16.0, 24.0)) { return }
+    if a.p.now.pressed != 0 { a.hold_still(v.playing != 0) }
+    a.drag_to((new * long.to_f32()).to_u32())
+}
+
+/// Silent while it is held: playing the same moment again and again is a beep. `resume` plays it after that.
+priv fn App.hold_still(mut a: App, resume: bool) needs { Ui } {
+    a.resume = resume
+    a.dragged = 0xFFFFFFFF
+    Ui.video_play(0)
+}
+
+priv fn App.drag_to(mut a: App, ms: u32) needs { Ui } {
+    if ms != a.dragged { a.dragged = ms; Ui.video_seek(ms) }
+    a.p.again = true
 }
 
 /// The keys for playing, and what `toggle` asks for.
@@ -1234,6 +1334,11 @@ priv fn App.playing(mut a: App, i: u64) -> (Video, u32) needs { Ui } {
     let long = if v.duration_ms > 0 { v.duration_ms } else { a.clips[i].facts.duration_ms }
     // The file and the player disagree by a few milliseconds about the length.
     if a.to == 0 || a.to + 100 > long { a.to = long }
+    if a.resume && a.p.now.down == 0 {
+        a.resume = false
+        Ui.video_play(1)
+        a.p.again = true
+    }
     // The cut plays as it will be.
     if v.playing != 0 && a.to < long && v.position_ms >= a.to {
         Ui.video_play(0)
@@ -1447,21 +1552,13 @@ priv fn App.trim_strip(mut a: App, i: u64, b: Box4, long: u32, v: Video) needs {
     Ui.rect(head - 2.0, b.y - 4.0, 4.0, b.h + 8.0, 1.0, 0x99000000)
     Ui.rect(head - 1.0, b.y - 3.0, 2.0, b.h + 6.0, 1.0, WHITE)
     let all = box4(b.x - 14.0, b.y - 4.0, b.w + 28.0, b.h + 8.0)
-    if a.resume && a.p.now.down == 0 {
-        a.resume = false
-        Ui.video_play(1)
-        a.p.again = true
-    }
     if !a.p.hot(all) && !a.p.held(all) { return }
     let near_start = a.p.now.x < left + 4.0 && a.p.now.x > left - 16.0
     let near_end = a.p.now.x > right - 4.0 && a.p.now.x < right + 16.0
     Ui.cursor(if near_start || near_end { SIZE_WE } else { HAND })
     if a.p.now.pressed != 0 && a.p.held(all) {
         a.grab = if near_start { .Start } else if near_end { .End } else { .Head }
-        // Silent while it is held: playing the same moment again and again is a beep.
-        a.resume = v.playing != 0 && a.grab == .Head
-        a.dragged = 0xFFFFFFFF
-        if v.playing != 0 { Ui.video_play(0) }
+        a.hold_still(v.playing != 0 && a.grab == .Head)
     }
     if !a.p.held(all) { return }
     let ms = (std.f32.clamp((a.p.now.x - b.x) / b.w, 0.0, 1.0) * long.to_f32()).to_u32()
@@ -1472,9 +1569,7 @@ priv fn App.trim_strip(mut a: App, i: u64, b: Box4, long: u32, v: Video) needs {
         .End => a.to = std.num.max(ms, a.from + least),
         .Head => {}
     }
-    let goal = match a.grab { .Start => a.from, .End => a.to, .Head => ms }
-    if goal != a.dragged { a.dragged = goal; Ui.video_seek(goal) }
-    a.p.again = true
+    a.drag_to(match a.grab { .Start => a.from, .End => a.to, .Head => ms })
 }
 
 // ---- Pages -------------------------------------------------------------------------------------------------
@@ -2013,7 +2108,7 @@ pub fn show_app(role: Role, set: Settings) -> u8 needs { Ui, Shelf, Recorder, Re
     let a = App {
         p: new_pen(), set: set.clone(), status: no_status(), running: false, starting: 0, clips: [], today: today.date, folder: clips_folder(set),
         data: data_folder(), temp: "${std.sys.Env.var("TEMP") ?? "."}/Blip", voices: "", flyout: flyout, page: .Clips, tab: .Video, filter: "", search: "", open: "",
-        from: 0, to: 0, volume: 1.0, grab: .Head, resume: false, dragged: 0, list: new_scroll(), gallery: new_scroll(), pane: new_scroll(), take: 0, toast: "", toast_until: 0,
+        from: 0, to: 0, volume: 1.0, grab: .Head, resume: false, dragged: 0, full: false, mouse: (0.0, 0.0), still_at: 0, tapped_at: 0, list: new_scroll(), gallery: new_scroll(), pane: new_scroll(), take: 0, toast: "", toast_until: 0,
         write_at: 0, choosing: .None, phrase: set.phrase.clone(), job: .None, next: .None, game: 100, chat: 100, mic: 100, try_chime: false, re: new_reframe(), percent: 0, autostart: Recorder.autostart(2) != 0,
         saw_saved: 0, saw_failed: 0, saw_recorded: 0, saw_rec_failed: 0, free: 0, free_at: 0, looked_at: 0, release: 0, release_percent: 0, fresh: "", version: "", closing: false,
     }

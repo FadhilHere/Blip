@@ -15,7 +15,7 @@ enum { BU_KEY_NONE = 0, BU_KEY_ESC, BU_KEY_ENTER, BU_KEY_TAB, BU_KEY_LEFT, BU_KE
        BU_KEY_END, BU_KEY_PAGE_UP, BU_KEY_PAGE_DOWN, BU_KEY_DELETE, BU_KEY_BACKSPACE, BU_KEY_SPACE, BU_KEY_BACK /* mouse back button or Alt+Left */ };
 enum { BU_CTRL = 1, BU_SHIFT = 2, BU_ALT = 4 };
 enum { BU_LEFT = 0, BU_CENTER = 1, BU_RIGHT = 2, BU_WRAP = 4 }; // text flags; without WRAP one line that ends in "..."
-enum { BU_ARROW = 0, BU_HAND = 1, BU_TEXT = 2, BU_SIZE_WE = 3 };
+enum { BU_ARROW = 0, BU_HAND = 1, BU_TEXT = 2, BU_SIZE_WE = 3, BU_NO_CURSOR = 4 };
 
 typedef struct BuInput { // for one frame; "pressed" and the like are 1 only in the frame it happened
     float width, height;     // of the drawing area
@@ -47,6 +47,7 @@ void bu_title(float x, float y, float w, float h); // this area moves the window
 void bu_hole(float x, float y, float w, float h);
 void bu_minimize(void);
 void bu_maximize(void);                  // or restore
+void bu_full(uint32_t on);               // the window covers its whole screen, or goes back to how it was
 void bu_cursor(uint32_t cursor);         // for this frame
 int32_t bu_post(uint32_t message);       // to a running app of the user, 1 if there was one (it also comes to the front)
 

@@ -47,6 +47,7 @@ extern service Ui {
     fn hole(x: f32, y: f32, w: f32, h: f32) = "bu_hole"
     fn minimize() = "bu_minimize"
     fn maximize() = "bu_maximize"
+    fn full(on: u32) = "bu_full"
     fn cursor(cursor: u32) = "bu_cursor"
     fn post(message: u32) -> i32 = "bu_post"
     fn rect(x: f32, y: f32, w: f32, h: f32, radius: f32, color: u32) = "bu_rect"
@@ -96,6 +97,7 @@ pub const WRAP: u32 = 4
 pub const HAND: u32 = 1
 pub const TEXT_CURSOR: u32 = 2
 pub const SIZE_WE: u32 = 3
+pub const NO_CURSOR: u32 = 4
 
 // The colors of the mockup in design/mockup-final.html.
 pub const BACK: u32 = 0xFF171616
@@ -141,6 +143,8 @@ pub const I_RESTORE: u32 = 0xE923
 pub const I_VIDEO: u32 = 0xE714
 pub const I_FOLDER: u32 = 0xE8B7
 pub const I_CROP: u32 = 0xE7A8
+pub const I_FULL: u32 = 0xE740
+pub const I_NOT_FULL: u32 = 0xE73F
 
 @derive(Copy)
 pub struct Box4 { x: f32, y: f32, w: f32, h: f32 }
