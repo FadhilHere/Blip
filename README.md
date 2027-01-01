@@ -56,6 +56,7 @@ Friend too loud? Mic too quiet? Open the clip and move the **Game**, **Chat** an
 
 - **Chat** works with the Discord desktop app, TeamSpeak, Mumble and Vesktop.
 - Discord in a browser and a game's own voice chat, like in VALORANT, stay part of the **Game** sound.
+- With a virtual mixer like VoiceMeeter or SteelSeries Sonar, chat stays in the **Game** sound too.
 - You can turn this off in Settings. New clips then have one mixed sound.
 
 ## In-game logo

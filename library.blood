@@ -68,7 +68,7 @@ pub fn clip_of(path: str, voices: str) -> Clip {
     Clip { name: path.clone(), game: game, day: day, time: time, when: when, by_voice: by_voice, facts: no_facts(), looked: false }
 }
 
-/// The names of the clips in the folder and in the folders in it.
+/// The names of the clips in the folder and in the folders in it. Those may have videos of other apps, which stay out.
 pub fn clip_names(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let names: Vec<str> = []
     for e in std.sys.Fs.list(folder)? {
@@ -78,7 +78,7 @@ pub fn clip_names(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.
         }
         let inside = std.sys.Fs.list("$folder/${e.name}") catch { _ => continue }
         for c in inside {
-            if c.kind != .Dir && is_clip(c.name) { names.push("${e.name}/${c.name}") }
+            if c.kind != .Dir && is_clip(c.name) && !when_made(c.name).is_empty() { names.push("${e.name}/${c.name}") }
         }
     }
     names
@@ -195,7 +195,7 @@ test "a clip's name tells what it is" {
 test "clips are found in the folders of games too" {
     provide { std.sys.MemFs } {
         for name in ["Old 2026-12-30 10-00-00.mp4", "A/same 2026-12-31 10-00-00.mp4", "B/same 2026-12-31 10-00-00.mp4", "B/B 2027-01-01 10-00-00.mp4",
-            "B/B 2027-01-02 10-00-00.mp4.unfinished.mp4", "B/deep/B 2027-01-03 10-00-00.mp4", "notes.txt"] {
+            "B/B 2027-01-02 10-00-00.mp4.unfinished.mp4", "B/deep/B 2027-01-03 10-00-00.mp4", "B/holiday.mp4", "notes.txt"] {
             std.sys.Fs.make_dir_all("clips/${name[0..last_slash(name)]}")?
             std.sys.Fs.write("clips/$name", [])?
         }

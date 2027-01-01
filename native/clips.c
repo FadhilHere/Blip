@@ -122,6 +122,7 @@ typedef struct {
     uint32_t edits;       // more than one part that is shown can't be cut
     Span udta;
     int stem;             // 0 game, 1 voice chat, 2 microphone, or -1: see finish_clip
+    BOOL mix;             // of those
     uint32_t volume;      // 256 is as recorded
 } Track;
 
@@ -140,6 +141,7 @@ static BOOL read_track(Span trak, uint32_t movie_scale, Track *t) {
     t->stem = -1;
     static const char *const stems[] = {BC_GAME, BC_CHAT, BC_MIC};
     Span name = child(t->udta, "name");
+    t->mix = name.n == 3 && !memcmp(name.p, "All", 3);
     for (int i = 0; i < 3 && name.p; i++) if (name.n == strlen(stems[i]) && !memcmp(name.p, stems[i], name.n)) t->stem = i;
     const uint8_t *volume = t->tkhd.p + t->tkhd.n - 48;
     t->volume = (uint32_t)volume[0] << 8 | volume[1];
@@ -176,6 +178,7 @@ typedef struct {
     uint32_t scale, count;
     Track tracks[8];
     const Track *video;
+    uint32_t all; // tracks, also those that are not in here
 } Movie;
 
 static BOOL read_movie(Span b, Movie *m) {
@@ -187,13 +190,26 @@ static BOOL read_movie(Span b, Movie *m) {
     for (;;) {
         Span box = next_box(&b, type);
         if (!box.p) break;
-        if (memcmp(type, "trak", 4) || m->count == 8) continue;
+        if (memcmp(type, "trak", 4)) continue;
+        if (++m->all > 8) continue;
         Track *t = &m->tracks[m->count];
         if (!read_track(box, m->scale, t) || (t->video && m->video)) continue;
         if (t->video) m->video = t;
         m->count++;
     }
     return m->video != NULL;
+}
+
+// The stems of a clip that is from Blip, with nothing in it that is not. Only such a one can be mixed again.
+static uint32_t stems_of(const Movie *m) {
+    uint32_t stems = 0, mixes = 0;
+    for (uint32_t i = 0; i < m->count; i++) {
+        const Track *t = &m->tracks[i];
+        if (t->video) continue;
+        if (t->stem < 0 ? !t->mix || mixes++ : stems & 1u << t->stem) return 0;
+        if (t->stem >= 0) stems |= 1u << t->stem;
+    }
+    return mixes && m->count == m->all ? stems : 0;
 }
 
 // Frames a second as most of them come, whatever gaps there are.
@@ -242,11 +258,10 @@ static BOOL facts_of(HANDLE f, BcClip *out) {
     int64_t ms = (v->empty + v->shown + MS / 2) / MS;
     out->duration_ms = ms < 0 || ms > UINT32_MAX ? 0 : (uint32_t)ms;
     out->fps = usual_rate(v);
+    out->stems = stems_of(&m);
     for (uint32_t i = 0; i < m.count; i++) {
         const Track *t = &m.tracks[i];
-        if (t->video || t->stem < 0 || out->stems & 1u << t->stem) continue;
-        out->stems |= 1u << t->stem;
-        out->levels[t->stem] = min((t->volume * 100 + 128) / 256, 200);
+        if (!t->video && t->stem >= 0) out->levels[t->stem] = min((t->volume * 100 + 128) / 256, 200);
     }
 
     Span entries = {v->stsd.p + 8, v->stsd.n - 8};
@@ -1711,12 +1726,11 @@ static BOOL remix(Work *w) {
     BOOL media = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE));
     if (in == INVALID_HANDLE_VALUE || !plan || !fresh || !media || !GetFileSizeEx(in, &file) || !GetFileTime(in, &made, NULL, &written)) goto done;
     b = load_movie(in, (uint64_t)file.QuadPart, 256 << 20, &movie, &ftyp);
-    if (!b || !read_movie(movie, &plan->m)) goto done;
+    if (!b || !read_movie(movie, &plan->m) || !stems_of(&plan->m)) goto done;
     for (uint32_t i = 0; i < plan->m.count; i++) {
         const Track *t = &plan->m.tracks[i];
         if (t->video) continue;
-        if (t->stem < 0 && !mix) mix = t;
-        if (t->stem < 0 || count == 3) continue;
+        if (t->stem < 0) { mix = t; continue; }
         stems[count] = t->stem;
         levels[count++] = w->levels[t->stem];
     }
@@ -1747,16 +1761,18 @@ static BOOL remix(Work *w) {
     if (!plan_chunks(plan) || plan->bytes > (uint64_t)(file.QuadPart + file2.QuadPart)) goto done;
     Cut all = {.from_percent = 50, .to_percent = 100};
     if (!write_plan(plan, ftyp, whole, &all, &problem)) goto done;
-    HANDLE f = CreateFileW(whole, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    if (f != INVALID_HANDLE_VALUE) { // it is still the clip of that day
-        SetFileTime(f, &made, NULL, &written);
-        CloseHandle(f);
-    }
+    HANDLE f = CreateFileW(whole, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) goto done;
+    SetFileTime(f, &made, NULL, &written); // it is still the clip of that day
+    BOOL safe = FlushFileBuffers(f);       // a power cut must not take both
+    CloseHandle(f);
+    if (!safe) goto done;
     problem = "The clip is in use";
     CloseHandle(in);
     in = INVALID_HANDLE_VALUE;
     for (int i = 0; i < 100 && !good; i++) { // a small picture of it may be in the making
-        good = MoveFileExW(whole, w->path, MOVEFILE_REPLACE_EXISTING);
+        if (GetFileAttributesW(w->path) == INVALID_FILE_ATTRIBUTES) break; // deleted in the meantime
+        good = MoveFileExW(whole, w->path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
         if (!good) Sleep(50);
     }
 done:

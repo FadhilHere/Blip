@@ -528,20 +528,43 @@ done:
 }
 
 // ---- Voice chat on its own ---------------------------------------------------------------------------------
-// Windows can record one program, or all but one. The game is never touched: it is in "all but the chat". Windows keeps
+// Windows can record one program with those it started, or all but them. The game is never touched: it is in the second. Windows keeps
 // only 10 ms of these, so a thread of its own fetches them as they come, at the priority for sound. Even with a busy CPU
 // nothing was lost that way.
 
 enum { TOGETHER = 0, ASKED = 1, APART = 2 };
 static volatile LONG split; // who records the PC: audio_main, or chat_main once audio_main has let go
 static HANDLE chat_thread;
+static volatile LONG chat_id; // the chat program, looked for by audio_main because chat_main has no time for it
 
-// The first process of a running chat program, or 0. Its children make the sound.
+// Whether the default output only exists in software, like that of VoiceMeeter or Sonar. Such a mixer plays everything a second
+// time to the real one, and "all but the chat" would have both.
+static BOOL mixer_output(void) {
+    static const PROPERTYKEY enumerator = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 24};
+    IMMDeviceEnumerator *devices = NULL;
+    IMMDevice *device = NULL;
+    IPropertyStore *store = NULL;
+    PROPVARIANT name = {0};
+    if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&devices)) &&
+        SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(devices, eRender, eConsole, &device)) &&
+        SUCCEEDED(IMMDevice_OpenPropertyStore(device, STGM_READ, &store))) IPropertyStore_GetValue(store, &enumerator, &name);
+    BOOL soft = name.vt == VT_LPWSTR && !_wcsicmp(name.pwszVal, L"ROOT");
+    PropVariantClear(&name);
+    RELEASE(store);
+    RELEASE(device);
+    RELEASE(devices);
+    return soft;
+}
+
+// The first process of a running chat program, or 0 if it can't be told apart. Its children make the sound.
 static DWORD chat_program(void) {
+    static DWORD stray; // a game the chat program has started, which would count as chat
     static const wchar_t *const names[] = {L"Discord.exe", L"DiscordPTB.exe", L"DiscordCanary.exe", L"Vesktop.exe", L"TeamSpeak.exe", L"ts3client_win64.exe", L"mumble.exe"};
     enum { MOST = 64 };
     struct { DWORD id, parent; } seen[MOST];
     int count = 0;
+    DWORD front = 0;
+    if (game_monitor()) GetWindowThreadProcessId(GetForegroundWindow(), &front);
     HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (all == INVALID_HANDLE_VALUE) return 0;
     PROCESSENTRY32W p = {.dwSize = sizeof p};
@@ -553,7 +576,16 @@ static DWORD chat_program(void) {
             break;
         }
     }
+    for (int i = 0; i < count; i++) if (seen[i].id == front) front = 0; // the chat itself
+    if (front) stray = front;
+    for (DWORD id = stray, steps = 0; count && id && steps < 16; steps++) {
+        DWORD parent = 0;
+        for (BOOL more = Process32FirstW(all, &p); more && !parent; more = Process32NextW(all, &p)) if (p.th32ProcessID == id) parent = p.th32ParentProcessID;
+        for (int i = 0; i < count; i++) if (seen[i].id == parent) count = 0;
+        id = parent;
+    }
     CloseHandle(all);
+    if (!count || mixer_output()) return 0;
     for (int i = 0; i < count; i++) {
         BOOL child = FALSE;
         for (int k = 0; k < count; k++) child |= k != i && seen[k].id == seen[i].parent;
@@ -580,7 +612,10 @@ static HRESULT STDMETHODCALLTYPE waiter_done(IActivateAudioInterfaceCompletionHa
 // Gets a track ready to record what a program and its children play, or all but that.
 static HRESULT track_open_program(Track *t, DWORD program, BOOL only, HANDLE ready) {
     static IActivateAudioInterfaceCompletionHandlerVtbl table = {waiter_query, waiter_ref, waiter_ref, waiter_done};
-    static Waiter waiter = {.handler.lpVtbl = &table};
+    Waiter *waiter = calloc(1, sizeof *waiter); // stays, because a late answer may still use it
+    if (!waiter) return E_OUTOFMEMORY;
+    waiter->handler.lpVtbl = &table;
+    waiter->done = CreateEventW(NULL, FALSE, FALSE, NULL);
     HRESULT hr, result = E_FAIL;
     int where = 0;
     IActivateAudioInterfaceAsyncOperation *operation = NULL;
@@ -589,10 +624,8 @@ static HRESULT track_open_program(Track *t, DWORD program, BOOL only, HANDLE rea
     wish.ProcessLoopbackParams.TargetProcessId = program;
     wish.ProcessLoopbackParams.ProcessLoopbackMode = only ? PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE : PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
     PROPVARIANT packed = {.vt = VT_BLOB, .blob = {sizeof wish, (BYTE *)&wish}};
-    if (!waiter.done) waiter.done = CreateEventW(NULL, FALSE, FALSE, NULL);
-    TRY(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IID_IAudioClient, &packed, &waiter.handler, &operation));
-    if (WaitForSingleObject(waiter.done, 5000) != WAIT_OBJECT_0) {
-        waiter.done = NULL; // a late answer must not count for the next one
+    TRY(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IID_IAudioClient, &packed, &waiter->handler, &operation));
+    if (WaitForSingleObject(waiter->done, 5000) != WAIT_OBJECT_0) {
         operation = NULL;
         TRY(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
     }
@@ -616,7 +649,9 @@ done:
 
 // Room for the chat only while there is one: a clip of its silence is not worth the memory.
 static BOOL chat_room(BOOL wanted) {
-    BOOL old = chat.data && to_frame(now()) - chat.next > chat.size;
+    static int64_t last; // when there was one
+    if (wanted) last = to_frame(now());
+    BOOL old = chat.data && to_frame(now()) - last > chat.size;
     if (!wanted && old) {
         AcquireSRWLockExclusive(&sound_lock);
         VirtualFree(chat.data, 0, MEM_RELEASE);
@@ -658,7 +693,9 @@ static HRESULT chat_record(DWORD id, HANDLE program, HANDLE heard, HANDLE rest) 
         if (what == WAIT_OBJECT_0 || what == WAIT_OBJECT_0 + 1 || what == WAIT_FAILED) break;
         TRY(track_read(&pc));
         TRY(track_read(&chat));
+        if ((DWORD)chat_id != id) break;
     }
+    chat_room(TRUE);
 done:
     (void)where;
     if (split == APART) track_close(&pc);
@@ -673,10 +710,10 @@ static DWORD WINAPI chat_main(void *unused) {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     HANDLE heard = CreateEventW(NULL, FALSE, FALSE, NULL), rest = CreateEventW(NULL, FALSE, FALSE, NULL);
     HRESULT last = S_OK;
-    DWORD pause = 500;
+    DWORD pause = 1000;
     while (WaitForSingleObject(stop_event, pause) == WAIT_TIMEOUT) {
-        pause = 3000;
-        DWORD id = chat_program(), task = 0;
+        pause = 1000;
+        DWORD id = (DWORD)chat_id, task = 0;
         HANDLE program = id ? OpenProcess(SYNCHRONIZE, FALSE, id) : NULL;
         if (!program || !chat_room(TRUE)) {
             chat_room(FALSE);
@@ -687,6 +724,7 @@ static DWORD WINAPI chat_main(void *unused) {
             if (FAILED(hr) && hr != last) logf_("Voice chat: error 0x%08lx, trying again", hr);
             if (FAILED(hr)) pause = 10000;
             last = hr;
+            if (WaitForSingleObject(program, 0) == WAIT_OBJECT_0) InterlockedCompareExchange(&chat_id, 0, (LONG)id);
         }
         if (program) CloseHandle(program);
     }
@@ -709,6 +747,7 @@ static DWORD WINAPI audio_main(void *unused) {
     }
     // Windows keeps a second of sound, so ten looks a second lose nothing and cost next to no CPU.
     for (uint32_t turn = 0; WaitForSingleObject(stop_event, 100) == WAIT_TIMEOUT; turn++) {
+        if (chat_thread && turn % 30 == 0) InterlockedExchange(&chat_id, (LONG)chat_program());
         if (!devices) CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&devices);
         for (int i = 0; i < 2; i++) {
             Track *t = tracks[i];

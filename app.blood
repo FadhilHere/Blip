@@ -63,7 +63,7 @@ priv enum Choice { None, Save, Open }
 priv enum Job { None, Cut { name: str }, Share { path: str }, Frame { name: str }, Mix { name: str } }
 
 /// What waits until the new sound is in the clip.
-priv enum Next { None, Cut, Share { name: str, start: u32, end: u32 }, Frame { frame: Frame, kind: str } }
+priv enum Next { None, Cut { name: str, start: u32, end: u32 }, Share { name: str, start: u32, end: u32 }, Frame { name: str, start: u32, end: u32, frame: Frame, kind: str } }
 
 /// What is dragged on the strip under a clip.
 @derive(Copy, std.Eq)
@@ -322,6 +322,8 @@ priv fn App.leave(mut a: App) needs { Ui, Shelf } {
 }
 
 priv fn App.throw_away(mut a: App, name: str) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    a.wait_for(name)
+    a.next = .None
     let path = a.path(name)
     if a.open == name {
         a.reset_levels()
@@ -397,7 +399,10 @@ priv fn App.wait_for(mut a: App, name: str) needs { Shelf, std.sys.Clock } {
 }
 
 priv fn App.mixed(mut a: App, name: str, good: bool) needs { Shelf } {
-    if !good { a.say("Couldn't save the sound.") }
+    if !good {
+        a.next = .None
+        a.say("Couldn't save the sound.")
+    }
     if a.find(name) is .Some(i) {
         a.clips[i].looked = false
         a.know(i)
@@ -436,13 +441,18 @@ priv fn App.cut(mut a: App) needs { Ui, Shelf, std.sys.Fs } {
         a.say("Still working on the last one.")
         return
     }
-    if a.keep_levels() { a.next = .Cut; return }
-    let name = made_name(a.folder, a.open, "cut")
-    let path = a.path(a.open)
+    if a.keep_levels() { a.next = .Cut { name: a.open.clone(), start: a.from, end: a.to }; return }
+    let open = a.open.clone()
+    a.cut_clip(open, a.from, a.to)
+}
+
+priv fn App.cut_clip(mut a: App, of: str, start: u32, end: u32) needs { Ui, Shelf, std.sys.Fs } {
+    let name = made_name(a.folder, of, "cut")
+    let path = a.path(of)
     let to = a.path(name)
     let began = provide { std.mem.Arena } {
         match (try std.ffi.CStr.from_str(path), try std.ffi.CStr.from_str(to)) {
-            (.Ok(c), .Ok(d)) => Shelf.cut(c, a.from, a.to, d) != 0,
+            (.Ok(c), .Ok(d)) => Shelf.cut(c, start, end, d) != 0,
             _ => false,
         }
     }
@@ -455,14 +465,19 @@ priv fn App.reframe(mut a: App, frame: Frame, kind: str) needs { Ui, Shelf, std.
         a.say("Still working on the last one.")
         return
     }
-    if a.keep_levels() { a.next = .Frame { frame: frame, kind: kind.clone() }; return }
-    let name = made_name(a.folder, a.open, kind)
-    let path = a.path(a.open)
+    if a.keep_levels() { a.next = .Frame { name: a.open.clone(), start: a.from, end: a.to, frame: frame, kind: kind.clone() }; return }
+    let open = a.open.clone()
+    a.reframe_clip(open, a.from, a.to, frame, kind)
+}
+
+priv fn App.reframe_clip(mut a: App, of: str, start: u32, end: u32, frame: Frame, kind: str) needs { Ui, Shelf, std.sys.Fs } {
+    let name = made_name(a.folder, of, kind)
+    let path = a.path(of)
     let to = a.path(name)
     let f = frame
     let began = provide { std.mem.Arena } {
         match (try std.ffi.CStr.from_str(path), try std.ffi.CStr.from_str(to)) {
-            (.Ok(c), .Ok(d)) => Shelf.reframe(c, a.from, a.to, mut f, d) != 0,
+            (.Ok(c), .Ok(d)) => Shelf.reframe(c, start, end, mut f, d) != 0,
             _ => false,
         }
     }
@@ -472,7 +487,18 @@ priv fn App.reframe(mut a: App, frame: Frame, kind: str) needs { Ui, Shelf, std.
     a.p.again = true
 }
 
+/// What was asked for before the new sound was in the clip.
+priv fn App.go_on(mut a: App) needs { Ui, Shelf, std.sys.Fs } {
+    match std.mem.replace(mut a.next, .None) {
+        .Cut { name, start, end } => a.cut_clip(name, start, end),
+        .Share { name, start, end } => a.share(name, start, end),
+        .Frame { name, start, end, frame, kind } => a.reframe_clip(name, start, end, frame, kind),
+        .None => {}
+    }
+}
+
 priv fn App.follow_job(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
+    if a.job == .None { a.go_on() }
     if a.job == .None { return }
     let percent = 0u32
     let state = Shelf.job(mut percent)
@@ -501,7 +527,6 @@ priv fn App.follow_job(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock 
         }
         .Mix { name } => {
             a.mixed(name, state == 2)
-            let next = std.mem.replace(mut a.next, .None)
             if a.open == name {
                 // Back to where it was.
                 let from = a.from
@@ -523,12 +548,7 @@ priv fn App.follow_job(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock 
                     return
                 }
             }
-            match next {
-                .Cut => a.cut(),
-                .Share { name: n, start, end } => a.share(n, start, end),
-                .Frame { frame, kind } => a.reframe(frame, kind),
-                .None => {}
-            }
+            a.go_on()
         }
         .None => {}
     }
@@ -539,8 +559,8 @@ priv fn App.finish(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
     let mixing = match a.job { .Mix { name } => name.clone(), _ => "" }
     if !mixing.is_empty() {
         a.wait_for(mixing)
-        if std.mem.replace(mut a.next, .None) is .Share { name: n, start, end } { a.share(n, start, end) }
     }
+    if a.job == .None { a.go_on() }
     if a.job == .None { return }
     let percent = 0u32
     let state = Shelf.job(mut percent)
@@ -559,9 +579,12 @@ priv fn App.finish(mut a: App) needs { Ui, Shelf, std.sys.Fs, std.sys.Clock } {
 /// Shows a clip stretched as in the game or in the shape of the screen, without touching its video.
 priv fn App.reshape(mut a: App, i: u64, wide: u32, high: u32) needs { Ui, Engine, Shelf, std.sys.Clock } {
     let name = a.clips[i].name.clone()
+    a.wait_for(name)
     let path = a.path(name)
     let from = a.from
     let to = a.to
+    let levels = (a.game, a.chat, a.mic)
+    a.reset_levels()
     Ui.video_close()
     Ui.forget(path)
     let done = provide { std.mem.Arena } {
@@ -571,6 +594,10 @@ priv fn App.reshape(mut a: App, i: u64, wide: u32, high: u32) needs { Ui, Engine
     a.show(name)
     a.from = from
     a.to = to
+    a.game = levels.0
+    a.chat = levels.1
+    a.mic = levels.2
+    a.play_levels()
     if !done { a.say("Couldn't change the shape.") }
 }
 
@@ -1095,7 +1122,8 @@ priv fn App.detail(mut a: App, b: Box4) needs { Ui, Shelf, Engine, std.sys.Fs, s
             let new = (at * 40.0 + 0.5).to_u32() * 5
             put_right(sx + 16.0, ry, side - 32.0, 28.0, "${levels[k]}%", 12.0, 400, TEXT)
             // The slider says where it stands also when nobody touches it, and that may be between its steps.
-            if new != levels[k] && a.p.now.down != 0 && a.job == .None {
+            let old = (levels[k].to_f32() / 5.0 + 0.5).to_u32() * 5
+            if new != old && a.job == .None {
                 match k { 0 => a.game = new, 1 => a.chat = new, _ => a.mic = new }
                 a.play_levels()
                 a.p.again = true
