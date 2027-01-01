@@ -4,7 +4,8 @@
 
 <p align="center">
 A very light instant-replay clipper for Windows 11.<br>
-Press a key or say <b>"clip that"</b>, and the last minute is saved.
+Press a key or say <b>"clip that"</b>, and the last minute is saved.<br>
+Or record the whole match.
 </p>
 
 <p align="center">
@@ -17,21 +18,22 @@ Windows 11, 64-bit. NVIDIA, AMD or Intel graphics. 42 MB.
 ## Get started
 
 1. Run the installer. If Windows says **"Windows protected your PC"**, click **More info**, then **Run anyway**.
-2. Play. Press **F10** or say **"clip that"** to save a clip.
+2. Play. Press **F10** or say **"clip that"** to save a clip. Press **F9** to record everything, and **F9** again to stop.
 3. Watch it. **Left-click the Blip icon** near the clock for a small panel with your latest clips, or press **Alt+B** for the full window.
 
-Blip keeps running near the clock. Right-click its icon to quit. You can change both keys in Settings.
+Blip keeps running near the clock. Right-click its icon to quit. You can change every key under **Hotkeys**.
 
-Your clips are in `Videos\Blip`, with one folder per game.
+Your clips and recordings are in `Videos\Blip`, with one folder per game.
 
 **Older versions** are on the [releases page](https://github.com/FadhilHere/Blip/releases). To go back, run the older installer over the current one.
 
 ## What you can do
 
 - **Save what just happened**, from the last 15 seconds to the last 20 minutes
+- **Record whole matches** with one key, and still save clips while it runs
 - **Clip with your voice.** It works offline, with a phrase you choose
 - **Fix the sound later.** Game, voice chat and mic each have their own volume
-- **Trim** without losing quality
+- **Watch in full screen**, and **trim** without losing quality
 - **Copy for Discord.** The clip fits the file limit, just paste
 - **Reframe** for TikTok, Reels, Stories, Shorts, feed posts and more
 - **Undo stretched 4:3** in one click
@@ -50,6 +52,14 @@ On our test PC, with an NVIDIA card:
 
 Your PC may give other numbers. Blip does not inject anything into your games.
 
+## Record the whole match
+
+Press **F9** to start and **F9** to stop. A red dot on the logo shows that Blip is recording.
+
+- It stops by itself when you close the game.
+- **F10** and "clip that" keep working, so you get your highlights and the full match.
+- If your PC crashes or loses power, the recording is still there when Blip starts again.
+
 ## Game, chat and mic, each with its own volume
 
 Friend too loud? Mic too quiet? Open the clip and move the **Game**, **Chat** and **Mic** sliders. No need to record again, and the video quality stays the same.
@@ -62,6 +72,7 @@ Friend too loud? Mic too quiet? Open the clip and move the **Game**, **Chat** an
 | Logo | Meaning |
 | :---: | --- |
 | <img src="icon/sign-ready.png" width="48" alt="Dim logo"> | Ready |
+| <img src="icon/sign-recording.png" width="48" alt="Logo with a red dot"> | Recording |
 | <img src="icon/sign-saving.png" width="48" alt="Logo with a white triangle"> | Saving |
 | <img src="icon/sign-saved.png" width="48" alt="Logo with a green check"> | Saved |
 | <img src="icon/sign-failed.png" width="48" alt="Logo with an orange cross"> | Failed |
@@ -76,7 +87,7 @@ Open a clip and set **Shape** to **Original 4:3**. It is instant, loses no quali
 
 ## How Blip compares
 
-Blip does one job, and keeps it light: it saves the moment that just happened.
+Blip keeps it light: it saves the moment that just happened, or the whole match.
 
 | | Blip | NVIDIA App | OBS Studio | Medal | Outplayed |
 | --- | --- | --- | --- | --- | --- |
@@ -84,6 +95,7 @@ Blip does one job, and keeps it light: it saves the moment that just happened.
 | **Account** | **Not needed** | Only for rewards | Not needed | Needed | Needed |
 | **Open source** | **Yes** | No | Yes | No | No |
 | **Graphics card** | **NVIDIA, AMD, Intel** | NVIDIA only | Any with DirectX 10.1 | NVIDIA, AMD, Intel | NVIDIA, AMD, Intel |
+| **Record the whole match** | **Yes** | Yes | Yes | Yes | Yes |
 | **Clip with your voice** | **Your own phrase, offline** | – | – | Needs Windows in English (US) | – |
 | **Game, chat and mic volume after recording** | **Yes** | Mic only | You set it up yourself | Yes | – |
 
@@ -94,7 +106,8 @@ Blip does one job, and keeps it light: it saves the moment that just happened.
 | Problem | Try this |
 | --- | --- |
 | No mic, or "clip that" does nothing | In Windows Settings, open **Privacy & security > Microphone** and allow desktop apps. Then check **Voice** in Blip. |
-| F10 does nothing | Another app may use it. Pick another key in Settings. |
+| F9 or F10 does nothing | Another app may use it. Pick another key under **Hotkeys**. |
+| A recording is in two files | The game changed its resolution while recording. Both files are complete. |
 | Clips won't play | Switch the codec to **H.264** in Settings. It applies to new clips. |
 | No **Chat** slider | Use the Discord desktop app. Discord in a browser, a game's own voice chat, and chat through VoiceMeeter or Sonar are in the **Game** sound. |
 | Anything else | In Settings, click **Copy log** and paste it in an [issue](https://github.com/FadhilHere/Blip/issues). Your user name is removed, but have a look before you share it. |
