@@ -97,7 +97,8 @@ BcConfig cfg;
 static volatile LONG stopping;
 HANDLE stop_event;
 static HANDLE video_thread, audio_thread, reel_thread;
-static uint32_t keep; // seconds of replay in memory
+static uint32_t keep; // seconds there is room for in memory
+static volatile LONG reel_state; // BC_REC_...
 static volatile LONG saves_running;
 
 int64_t now(void) {
@@ -238,7 +239,7 @@ static void ring_push(const Format *format, int64_t pts, BOOL key, const uint8_t
     AcquireSRWLockExclusive(&ring_lock);
     if (key) {
         // Playback starts on a keyframe, so only whole groups go.
-        int64_t oldest = pts - (int64_t)keep * SECOND;
+        int64_t oldest = pts - (int64_t)(reel_state ? keep : min(cfg.seconds, keep)) * SECOND;
         for (;;) {
             uint32_t next = 1;
             while (next < ring_count && !ring_at(next)->key) next++;
@@ -1764,11 +1765,18 @@ int32_t bc_save(const char *path, uint32_t seconds) {
 #define LAG (2 * SECOND) // behind the present: by then the sound is there and our own chime is out of it
 #define GAP (10 * SECOND) // the PC slept; the recording goes on in another file
 
-static volatile LONG reel_state, reel_ending; // BC_REC_..., and the wish to end
+static volatile LONG reel_ending; // the wish to end
 static volatile int64_t reel_began, reel_ended, reel_length;
 static volatile uint64_t reel_bytes;
 static volatile LONG count_recorded, count_rec_failed;
 static wchar_t reel_path[1024];
+
+typedef struct Ended {
+    wchar_t final[1040], path[1080];
+    BcMark marks[1 + STEMS];
+    int count;
+    uint32_t drop;
+} Ended;
 
 typedef struct {
     Tape *tape;
@@ -1780,7 +1788,10 @@ typedef struct {
     BOOL any[STEMS];              // there was something to hear
     uint32_t volumes[STEMS];
     int64_t base, from, heard;    // time of the first frame; that as a sound frame; frames written since
-    int64_t learned;              // when the noise of the microphone was learned
+    int64_t tried, learned;       // when the noise of the microphone was last learned
+    uint64_t bytes;
+    struct Ended *ended;          // files that only need their end
+    int ended_count;
     Cleaner *cleaner;
     int16_t *sound;
     float *clean;
@@ -1812,7 +1823,8 @@ static HRESULT reel_open(Reel *r, const Packet *first) {
     r->format = f;
     r->base = base;
     r->from = to_frame(base);
-    r->heard = r->learned = 0;
+    r->heard = r->learned = r->tried = 0;
+    r->bytes = 0;
     memset(r->any, 0, sizeof r->any);
     // "… recording.mp4", then "… part 2 recording.mp4"
     const wchar_t *tail = wcsstr(reel_path, L" recording.mp4");
@@ -1918,9 +1930,9 @@ static HRESULT reel_sound(Reel *r, int64_t until) {
         int64_t at = r->from + r->heard;
         if (r->cleaner) {
             // What was heard in the last minute tells best what is noise now.
-            if (!r->learned || at - r->learned > 30 * RATE) {
-                clean_learn(r->cleaner, at - (int64_t)min(keep, 60) * RATE, at + RATE);
-                r->learned = at;
+            if (at - r->tried > RATE && (!r->learned || at - r->learned > 30 * RATE)) {
+                r->tried = at;
+                if (clean_learn(r->cleaner, max(mic.first, at - (int64_t)min(keep, 60) * RATE), at + RATE)) r->learned = at;
             }
             clean_next(r->cleaner, r->clean, n);
         }
@@ -1947,28 +1959,46 @@ static HRESULT reel_video(Reel *r, const Packet *p, int64_t until) {
     return good ? S_OK : HRESULT_FROM_WIN32(GetLastError() ? GetLastError() : ERROR_WRITE_FAULT);
 }
 
-// Ends a file. FALSE if nothing of it could be kept.
-static BOOL reel_close(Reel *r) {
-    if (!r->tape) return FALSE;
+// Ends a file. Its last touches have to wait, because meanwhile the replay goes on and would forget what comes next.
+static void reel_close(Reel *r) {
+    if (!r->tape) return;
     for (int i = 0; i <= r->stem_count; i++) reel_aac(r, i, NULL, 0);
     if (!reel_release(r)) logf_("The end of the recording could not be written."); // the rest is good
-    BcMark marks[1 + STEMS] = {{"All", 256}};
+    Ended *more = realloc(r->ended, (r->ended_count + 1) * sizeof *more);
+    if (!more) return; // the next start mends it
+    r->ended = more;
+    Ended *e = &more[r->ended_count++];
+    *e = (Ended){.marks = {{"All", 256}}};
+    wcscpy_s(e->final, 1040, r->final);
+    wcscpy_s(e->path, 1080, r->path);
     int count = 1;
     uint32_t drop = 0;
     for (int i = 0; i < r->stem_count; i++) {
         int k = r->stems[i];
-        if (r->any[k]) marks[count++] = (BcMark){stem_names[k], r->volumes[k] * 256 / 100};
+        if (r->any[k]) e->marks[count++] = (BcMark){stem_names[k], r->volumes[k] * 256 / 100};
         else drop |= 2u << i;
     }
     if (count < 3) { // one source is the same as the mix
         for (int i = 0; i < r->stem_count; i++) drop |= 2u << i;
         count = 0;
     }
-    if (!mend(r->path, drop)) return FALSE;
-    if (!finish_clip(r->path, cfg.shape_wide, cfg.shape_high, marks, count)) logf_("The recording could not get its shape and track names.");
-    if (MoveFileExW(r->path, r->final, MOVEFILE_REPLACE_EXISTING)) return TRUE;
+    e->count = count;
+    e->drop = drop;
+}
+
+static BOOL reel_mend(const Ended *e) {
+    if (!mend(e->path, e->drop)) return FALSE;
+    if (!finish_clip(e->path, cfg.shape_wide, cfg.shape_high, e->marks, e->count)) logf_("The recording could not get its shape and track names.");
+    if (MoveFileExW(e->path, e->final, MOVEFILE_REPLACE_EXISTING)) return TRUE;
     logf_("The recording could not get its name: %lu", GetLastError());
     return FALSE;
+}
+
+// Memory cards and old disks take 4 GB in one file.
+static uint64_t most_bytes(void) {
+    wchar_t root[1024], kind[32];
+    BOOL fat = GetVolumePathNameW(reel_path, root, 1024) && GetVolumeInformationW(root, NULL, 0, NULL, NULL, NULL, kind, 32) && !wcsncmp(kind, L"FAT", 3);
+    return fat ? 3900000000 : UINT64_MAX; // with room for the tables at the end
 }
 
 static BOOL disk_low(void) {
@@ -1987,11 +2017,12 @@ static DWORD WINAPI reel_main(void *unused) {
               .volumes = {cfg.pc_volume, cfg.pc_volume, cfg.mic_volume}};
     Packet *got = malloc(MOST * sizeof *got), held = {0}; // a packet waits for the next one, which tells how long it shows
     int good = 0, bad = 0;
+    uint64_t most = most_bytes();
     int64_t last = 0, step = SECOND / cfg.fps;
     for (int k = 0; cfg.tracks && k < STEMS; k++) if (r.volumes[k]) r.stems[r.stem_count++] = k;
     if (r.stem_count < 2) r.stem_count = 0;
+    // Not below the others: it takes locks that the capture waits for.
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     BOOL over = !r.sound || !r.clean || !got, broken = over;
     for (uint32_t turn = 1; !over; turn++) {
         Sleep(200);
@@ -2012,8 +2043,8 @@ static DWORD WINAPI reel_main(void *unused) {
             count = 0;
             AcquireSRWLockExclusive(&ring_lock);
             if (!last && ring_count) { // from the keyframe before the key was pressed
-                for (uint32_t i = 0; i < ring_count && ring_at(i)->pts <= reel_began; i++) if (ring_at(i)->key) last = ring_at(i)->pts - 1;
-                if (!last && ring_at(0)->key) last = ring_at(0)->pts - 1;
+                for (uint32_t i = 0; i < ring_count && (!last || ring_at(i)->pts <= reel_began); i++)
+                    if (ring_at(i)->key && ring_at(i)->pts > reel_began - 3 * SECOND) last = ring_at(i)->pts - 1;
             }
             uint32_t low = 0, high = ring_count;
             while (low < high) { // the first one that is new
@@ -2031,18 +2062,22 @@ static DWORD WINAPI reel_main(void *unused) {
                 last = p.pts;
                 if (held.chunk) {
                     BOOL cut = p.format != r.format || p.pts - held.pts > GAP;
+                    // The next file begins where this one ends. Hours in one would need much memory at the end.
+                    BOOL turn_page = !cut && p.key && (p.pts - r.base > 4 * 3600 * SECOND || r.bytes > most);
+                    if (p.pts - held.pts > SECOND) logf_("The recording misses %.1f s.", (p.pts - held.pts) / 1e7);
                     hr = reel_video(&r, &held, cut ? held.pts + step : p.pts);
-                    if (SUCCEEDED(hr)) hr = reel_sound(&r, cut ? held.pts + step : held.pts);
-                    reel_bytes += held.size + (p.pts - held.pts) * (r.stem_count ? 76 : 24) / 10000;
+                    if (SUCCEEDED(hr)) hr = reel_sound(&r, cut ? held.pts + step : turn_page ? p.pts : held.pts);
+                    uint64_t bytes = held.size + (cut ? step : p.pts - held.pts) * (r.stem_count ? 76 : 24) / 10000;
+                    reel_bytes += bytes;
+                    r.bytes += bytes;
                     AcquireSRWLockExclusive(&ring_lock);
                     chunk_release(held.chunk);
                     ReleaseSRWLockExclusive(&ring_lock);
                     held.chunk = NULL;
-                    if (cut || FAILED(hr)) {
-                        if (FAILED(hr)) logf_("Recording failed: 0x%08lx", hr);
-                        reel_close(&r) ? good++ : bad++;
-                        // A memory card takes 4 GB in one file, so there it goes on in another.
-                        if (FAILED(hr) && reel_bytes < 0xE0000000) broken = over = TRUE;
+                    if (cut || turn_page || FAILED(hr)) reel_close(&r);
+                    if (FAILED(hr)) {
+                        logf_("Recording failed: 0x%08lx", hr);
+                        broken = over = TRUE;
                     }
                 }
                 if (!broken && !r.tape && p.key) {
@@ -2068,8 +2103,10 @@ static DWORD WINAPI reel_main(void *unused) {
         ReleaseSRWLockExclusive(&ring_lock);
     }
     int64_t began = now();
-    if (good + bad || r.tape) reel_length = reel_ended - reel_began;
-    if (r.tape) reel_close(&r) ? good++ : bad++;
+    reel_close(&r);
+    if (r.ended_count && reel_ending) reel_length = reel_ended - reel_began;
+    for (int i = 0; i < r.ended_count; i++) reel_mend(&r.ended[i]) ? good++ : bad++;
+    free(r.ended);
     logf_("Recorded %.1f s in %d files, %.1f MB, closed in %lld ms%s", reel_length / 1e7, good, reel_bytes / 1e6, (now() - began) / 10000, bad ? ", with errors" : "");
     free(r.sound);
     free(r.clean);
@@ -2095,7 +2132,7 @@ int32_t bc_record(const char *path) {
     if (reel_thread) CloseHandle(reel_thread);
     reel_thread = NULL;
     // With the replay off nothing is captured yet.
-    if (ring || capture_start(20)) reel_thread = CreateThread(NULL, 0, reel_main, NULL, 0, NULL);
+    if (ring || capture_start(30)) reel_thread = CreateThread(NULL, 0, reel_main, NULL, 0, NULL);
     if (!reel_thread) InterlockedExchange(&reel_state, BC_REC_NONE);
     else {
         overlay_rec(TRUE);
@@ -2122,7 +2159,9 @@ static void recover(const wchar_t *broken) {
     wcscpy_s(final, 1024, broken);
     final[wcslen(final) - wcslen(CUT_OFF)] = 0;
     if (!mend(broken, 0)) return;
-    for (int count = 4; count >= 3 && !finish_clip(broken, cfg.shape_wide, cfg.shape_high, all, count); count--) {} // no Mic if it was off
+    int count = 4;
+    for (; count >= 3 && !finish_clip(broken, cfg.shape_wide, cfg.shape_high, all, count); count--) {} // no Mic if it was off
+    if (count < 3) finish_clip(broken, cfg.shape_wide, cfg.shape_high, NULL, 0); // or nothing apart
     logf_(MoveFileExW(broken, final, 0) ? "A recording that was cut off is whole again." : "A recording that was cut off could not get its name.");
 }
 
@@ -2160,7 +2199,7 @@ void bc_recover(const char *folder) {
 // ---- Control ---------------------------------------------------------------------------------------------
 
 static BOOL capture_start(uint32_t seconds) {
-    keep = seconds;
+    keep = max(seconds, 30); // a recording has to survive a disk that is busy for a while
     ring_size = (keep + 5) * cfg.fps;
     ring = VirtualAlloc(NULL, ring_size * sizeof(Packet), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (!ring || !track_alloc(&pc) || (cfg.mic && !track_alloc(&mic))) return FALSE;

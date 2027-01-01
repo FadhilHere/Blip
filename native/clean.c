@@ -69,10 +69,11 @@ Cleaner *clean_open(int64_t at) {
     return c;
 }
 
-// Learns the noise from the sound between two frames. If there is too little of it, all stays as it was.
-void clean_learn(Cleaner *c, int64_t from, int64_t to) {
+// Learns the noise from the sound between two frames. FALSE if there is too little of it; then all stays as it was.
+BOOL clean_learn(Cleaner *c, int64_t from, int64_t to) {
     float *seen = malloc(LOOKS * BINS * sizeof(float));
     int count = 0;
+    BOOL good = FALSE;
     if (!c || !seen || to - from < SIZE * 20) goto done;
     for (int i = 0; i < LOOKS; i++) {
         look(c, from + (to - from - SIZE) * i / LOOKS);
@@ -89,9 +90,10 @@ void clean_learn(Cleaner *c, int64_t from, int64_t to) {
         float varies = min((quarter / tenth - 1) / 1.73f, 1);
         c->noise[b] = quarter * (1 + 2.47f * varies);
     }
-    c->learned = TRUE;
+    c->learned = good = TRUE;
 done:
     free(seen);
+    return good;
 }
 
 void clean_close(Cleaner *c) { free(c); }

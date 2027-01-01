@@ -41,7 +41,7 @@ BOOL finish_clip(const wchar_t *path, uint32_t wide, uint32_t high, const BcMark
 // The microphone without its noise.
 typedef struct Cleaner Cleaner;
 Cleaner *clean_open(int64_t at);
-void clean_learn(Cleaner *c, int64_t from, int64_t to);
+BOOL clean_learn(Cleaner *c, int64_t from, int64_t to);
 void clean_next(Cleaner *c, float *out, int frames);
 void clean_close(Cleaner *c);
 

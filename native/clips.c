@@ -806,7 +806,7 @@ typedef struct {
 #define NOT_KEY 0x10000u
 
 // Adds the samples of one fragment to the plan. They lie in the file already, so their places there are the final ones.
-static BOOL add_fragment(Plan *plan, Fragments *all, Span moof, uint64_t moof_at, uint64_t file, uint32_t *room) {
+static BOOL add_fragment(Plan *plan, Fragments *all, Span moof, uint64_t moof_at, uint64_t file, uint32_t *room, BOOL *full) {
     uint8_t type[4];
     uint64_t next = moof_at;
     for (;;) {
@@ -840,7 +840,8 @@ static BOOL add_fragment(Plan *plan, Fragments *all, Span moof, uint64_t moof_at
             uint32_t f = get32(t.p) & 0xffffff, n = get32(t.p + 4), first = 0;
             uint32_t each = 4 * (!!(f & 0x100) + !!(f & 0x200) + !!(f & 0x400) + !!(f & 0x800));
             size_t head = 8 + (f & 1 ? 4 : 0) + (f & 4 ? 4 : 0);
-            if (t.n < head || (each && n > (t.n - head) / each) || n > MOST_SAMPLES || (known && n > MOST_SAMPLES - p->count)) return FALSE;
+            if (t.n < head || (each && n > (t.n - head) / each) || n > MOST_SAMPLES) return FALSE;
+            if (known && n > MOST_SAMPLES - p->count) return !(*full = TRUE);
             const uint8_t *q = t.p + 8;
             if (f & 1) next = base + (uint64_t)(int64_t)(int32_t)get32(q), q += 4;
             if (f & 4) first = get32(q), q += 4;
@@ -848,13 +849,13 @@ static BOOL add_fragment(Plan *plan, Fragments *all, Span moof, uint64_t moof_at
             if (p->count + n > all[part].room) {
                 all[part].room = (p->count + n) * 3 / 2 + 4096;
                 Sample *bigger = realloc(p->all, all[part].room * sizeof *bigger);
-                if (!bigger) return FALSE;
+                if (!bigger) return !(*full = TRUE);
                 p->all = bigger;
             }
             if (plan->chunk_count == *room) {
                 *room = *room * 2 + 1024;
                 Chunk *bigger = realloc(plan->chunks, *room * sizeof *bigger);
-                if (!bigger) return FALSE;
+                if (!bigger) return !(*full = TRUE);
                 plan->chunks = bigger;
             }
             plan->chunks[plan->chunk_count++] = (Chunk){next, part, p->count, n};
@@ -884,6 +885,7 @@ BOOL mend(const wchar_t *path, uint32_t drop) {
     BOOL good = FALSE;
     uint8_t *b = NULL, *box = NULL;
     uint32_t box_room = 0, room = 0;
+    BOOL full = FALSE;
     Out o = {0};
     Fragments all[8] = {0};
     Span movie;
@@ -931,7 +933,9 @@ BOOL mend(const wchar_t *path, uint32_t drop) {
                 if (!box) goto done;
             }
             if (!read_at(f, moof_at, box, (uint32_t)moof_size)) break;
-            if (!add_fragment(plan, all, (Span){box + 8, (size_t)moof_size - 8}, moof_at, at + n, &room)) {
+            if (!add_fragment(plan, all, (Span){box + 8, (size_t)moof_size - 8}, moof_at, at + n, &room, &full)) {
+                if (full) goto done; // nothing wrong with the file
+                good_to = size; // what follows is kept, in case someone can use it
                 logf_("A piece of the recording is damaged at %.1f MB.", moof_at / 1e6);
                 break;
             }
