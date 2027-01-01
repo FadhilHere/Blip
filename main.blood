@@ -397,7 +397,7 @@ priv fn start_process(arguments: str) -> bool needs { Engine } {
 const ASK_NOTHING: u32 = 5
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
-    provide { Engine, Recorder, Shelf, Ui } {
+    provide { Engine, Recorder, Release, Shelf, Ui } {
         let o = parse(std.os.args(), load_settings()) catch {
             BadOption.Unknown { name } => { say("Unknown option: $name"); return 2 }
             BadOption.Value { name } => { say("Bad value for $name"); return 2 }

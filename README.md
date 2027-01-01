@@ -1,149 +1,73 @@
-<p align="center"><img src="icon/logo.png" width="112" alt="Logo Blip"></p>
+<p align="center"><img src="icon/logo.png" width="112" alt="Blip logo"></p>
 
 # Blip
 
-Perekam clip game untuk Windows yang ringan, bisa lewat suara. Blip terus mengingat 60 detik terakhir, dan baru menulis file saat kamu minta.
+A lightweight game clipper for Windows. Press a key or say **"clip that"**, and the last minute is saved.
 
-> Masih dalam pengembangan.
+**[Download Blip-Setup.exe](https://github.com/FadhilHere/Blip/releases/latest/download/Blip-Setup.exe)** (Windows 11, 64-bit, NVIDIA, AMD or Intel graphics)
 
-Butuh Windows 11 64-bit dan kartu grafis yang bisa merekam video (hampir semua NVIDIA, AMD, dan Intel beberapa tahun terakhir). Sejauh ini baru dites di laptop dengan NVIDIA RTX 5050.
+## Get started
 
-## Mulai pakai
+1. Run the installer. If Windows says **"Windows protected your PC"**, click **More info**, then **Run anyway**. Blip is not code-signed yet.
+2. Play. Press **F10** or say **"clip that"** to save a clip.
+3. Press **Alt+B** to see your clips.
 
-1. Download **[Blip-Setup.exe](https://github.com/FadhilHere/Blip/releases/latest/download/Blip-Setup.exe)**.
-2. Buka file-nya. Windows mungkin menampilkan **"Windows protected your PC"** karena Blip belum punya tanda tangan digital. Klik **More info**, lalu **Run anyway**.
-3. Klik **Pasang**, lalu **Buka Blip**. Perekamnya langsung jalan, dan ikonnya ada di dekat jam.
-4. Main seperti biasa. Begitu ada momen bagus, tekan **F10** atau bilang **"clip that"**.
-5. Tekan **Alt+B** untuk melihat clip-nya.
+Blip keeps running near the clock. Right-click its icon to quit. Clips are saved in `Videos\Blip`.
 
-Supaya tidak perlu dibuka manual, centang **Nyalakan Blip bareng Windows** saat memasang, atau nyalakan nanti di Setting. Untuk mematikan Blip, klik kanan ikonnya di dekat jam, lalu pilih **Keluar**. Untuk update, jalankan installer yang baru.
+## Features
 
-### Dari clip sampai terkirim
+- **Instant replay**, from 15 seconds to 20 minutes
+- **Voice trigger**, processed on your PC, with a phrase you choose
+- **Trim** without losing quality
+- **Copy for Discord**: fits the file limit, just paste
+- **Reframe** for TikTok, Reels, Stories, Shorts, feed posts and more
+- **Noise reduction** for your mic
+- H.264, HEVC and AV1, up to 144 FPS
+- **Updates** in one click, from Settings
 
-- **Ke Discord:** buka clip, klik **Copy untuk Discord**, tunggu sampai selesai, lalu Ctrl+V di chat.
-- **Ke TikTok atau Story:** buka clip, klik **Reframe**, pilih template, lalu **Simpan**.
-- **Ambil bagian serunya saja:** geser ujung kiri dan kanan garis waktu, lalu klik **Potong**.
+## In-game logo
 
-### Kalau ada masalah
-
-| Masalah | Coba ini |
-| --- | --- |
-| Suara mic tidak ikut, atau "clip that" tidak merespons | Buka Settings Windows, Privacy & security, Microphone, lalu izinkan desktop apps. Cek juga halaman **Suara** di Blip. |
-| F10 tidak berfungsi | Mungkin tombolnya dipakai aplikasi lain. Ganti di Setting. |
-| Clip lama tidak bisa diputar | Ganti codec ke **H.264** di Setting. Ini berlaku untuk clip berikutnya. |
-| Logo tidak muncul di game | Itu normal di mode Fullscreen, lihat [arti logo](#arti-logo-di-dalam-game). |
-| Masalah lain | Kirim file `%APPDATA%\Blip\blip.log`. Isinya bisa memuat nama jendela atau file, jadi cek dulu sebelum dikirim. |
-
-Untuk menghapus Blip, buka Settings Windows, **Apps**, **Installed apps**, lalu uninstall **Blip**. Clip di `Videos\Blip` dan setting di `%APPDATA%\Blip` tidak ikut dihapus.
-
-## Cara menyimpan clip
-
-- Tekan **F10** (boleh sambil menahan Ctrl atau Shift), atau
-- bilang **"clip that"** ke mic.
-
-Clip tersimpan di `Videos\Blip`.
-
-## Membuka Blip
-
-- Tekan **Alt+B** untuk membuka dan menutup jendelanya, atau
-- klik ikon Blip di dekat jam untuk panel kecil. Klik kanan untuk menu, termasuk **Keluar**.
-
-Di sana kamu bisa:
-
-- melihat, memutar, dan mencari semua clip,
-- memotong clip tanpa menurunkan kualitas (clip aslinya tetap ada),
-- **Reframe**: bikin versi TikTok, Reels, Story, Shorts, dan bentuk lainnya,
-- **Copy untuk Discord**: Blip membuat salinan yang muat batas Discord, tinggal Ctrl+V,
-- menghapus clip ke Recycle Bin.
-
-Menutup jendela tidak mematikan perekamnya. Kalau game kamu Fullscreen, membuka Blip akan me-minimize game.
-
-## Setting
-
-| Setting | Pilihan |
-| --- | --- |
-| Resolusi | Ikut layar, 1440p, 1080p, 720p, 480p |
-| FPS | 30, 60, 90, 120, 144 |
-| Bitrate | Otomatis, atau 2 sampai 100 Mbps |
-| Codec | H.264, HEVC, AV1 |
-| Panjang replay | 15 detik sampai 20 menit |
-| Tombol | Simpan clip, buka Blip |
-| Audio | Mic, peredam bising, volume mic dan game |
-
-Mengganti kualitas atau panjang replay membuat rekaman yang sedang diingat mulai lagi dari nol. Semua setting disimpan di `%APPDATA%\Blip\settings.txt`.
-
-## Arti logo di dalam game
-
-Logo Blip kecil muncul di pojok kanan atas layar.
-
-| Logo | Artinya |
+| Logo | Meaning |
 | :---: | --- |
-| <img src="docs/sign-ready.png" width="48" alt="Logo redup"> | **Siap.** Replay jalan, clip bisa disimpan kapan saja. |
-| <img src="docs/sign-saving.png" width="48" alt="Logo dengan segitiga putih"> | **Menyimpan.** Clip sedang ditulis. |
-| <img src="docs/sign-saved.png" width="48" alt="Logo dengan centang hijau"> | **Tersimpan.** Clip berhasil disimpan. |
-| <img src="docs/sign-failed.png" width="48" alt="Logo dengan silang oranye"> | **Gagal.** Clip tidak tersimpan. Alasannya ada di `%APPDATA%\Blip\blip.log`. |
+| <img src="icon/sign-ready.png" width="48" alt="Dim logo"> | Ready |
+| <img src="icon/sign-saving.png" width="48" alt="Logo with a white triangle"> | Saving |
+| <img src="icon/sign-saved.png" width="48" alt="Logo with a green check"> | Saved |
+| <img src="icon/sign-failed.png" width="48" alt="Logo with an orange cross"> | Failed |
 
-Main di mode Fullscreen biasa? Di sana game menguasai seluruh layar, jadi logo tidak bisa tampil. Sebagai gantinya Blip berbunyi pelan: satu nada saat siap, dua nada naik saat clip tersimpan, dua nada rendah saat gagal. Bunyinya dihapus dari clip.
+The logo never shows in clips. Exclusive fullscreen games hide it, so Blip plays a soft sound instead: one note for ready, two rising notes for saved, two low notes for failed. The sound is removed from clips.
 
-Logo ini hanya terlihat di layar kamu dan **tidak ikut terekam di clip**.
+## Playing stretched 4:3?
 
-Posisi, ukuran, dan kapan logo serta bunyinya muncul bisa diatur di Setting.
+Open a clip and set **Shape** to **Original 4:3**. It is instant, loses no quality, and can be undone. To do this for every new clip, use **New clip shape** in Settings.
 
-## Reframe untuk TikTok, Story, dan lainnya
+## Troubleshooting
 
-Buka clip, lalu klik **Reframe**. Hasilnya jadi file baru di folder clip, dan clip aslinya tidak berubah.
+| Problem | Try this |
+| --- | --- |
+| No mic, or "clip that" does nothing | In Windows Settings, open **Privacy & security > Microphone** and allow desktop apps. Then check **Voice** in Blip. |
+| F10 does nothing | Another app may use it. Pick another key in Settings. |
+| Clips won't play | Switch the codec to **H.264** in Settings. It applies to new clips. |
+| Anything else | In Settings, click **Copy log** and paste it in an [issue](https://github.com/FadhilHere/Blip/issues). Your user name is removed, but have a look before you share it. |
 
-| Template | Bentuk | Ukuran di 1080p |
-| --- | --- | --- |
-| TikTok, Reels, Story IG, Shorts | 9:16 | 1080 x 1920 |
-| Feed IG 4:5 | 4:5 | 1080 x 1350 |
-| Feed IG 3:4 | 3:4 | 1080 x 1440 |
-| Kotak | 1:1 | 1080 x 1080 |
-| YouTube | 16:9 | 1920 x 1080 |
-| Klasik | 4:3 | 1440 x 1080 |
-| Ultrawide | 21:9 | 2520 x 1080 |
+To uninstall, use **Installed apps** in Windows Settings. Your clips and settings are kept.
 
-Semuanya juga ada di 720p dan 1440p. Tata letaknya bisa dipilih:
+## Privacy
 
-- **Penuh**: gambar memenuhi layar, sisanya dipotong.
-- **Latar blur**: seluruh gambar kelihatan, sisa layarnya diisi versi blur.
-- **Dua bagian**: misalnya peta di atas dan gameplay di bawah.
+Clips and voice stay on your PC. Blip only contacts GitHub to check for updates, and you can turn that off in Settings.
 
-Geser gambarnya di preview untuk memilih bagian yang kelihatan, dan scroll untuk zoom. Area gelap di preview adalah perkiraan bagian yang tertutup tombol aplikasinya, dan tidak ikut ke hasil. Kalau clip dipotong di garis waktu, hanya bagian itu yang disimpan. Videonya di-encode ulang jadi H.264, maksimal 60 FPS.
+## Build
 
-## Main di 4:3 stretched
-
-Clip direkam seperti yang tampil di monitor, jadi hasilnya ikut stretch. Bentuknya bisa diubah kapan saja lewat **Bentuk gambar** di detail clip, tanpa encode ulang: kualitas videonya tetap dan bisa dibalikin. Untuk semua clip baru, ada **Bentuk clip baru** di Setting. Dari terminal juga bisa:
+You need [Blood](https://github.com/anomalyco/blood) 0.0.28, LLVM and Visual Studio Build Tools. In Git Bash:
 
 ```sh
-blip.exe --reshape last --shape 4:3      # clip terakhir jadi 4:3 asli
-blip.exe --reshape last --shape screen   # balik seperti di layar
+./build.sh      # build/blip.exe
+./release.sh    # build/Blip-Setup.exe
 ```
 
-`last` bisa diganti lokasi file clip. Pilihan bentuk: `4:3`, `5:4`, `16:10`, `16:9`, `screen`. Yang diubah hanya petunjuk bentuk di file MP4, jadi aplikasi yang mengabaikannya tetap menampilkan versi stretch.
+`voice/bloodvoice.lib` is included. To rebuild it, put [TinyASR](https://github.com/dkaraush/tinyasr) in `tinyasr` and run `cargo build --release` in `voice`.
 
-## Suara
+## Credits
 
-Suara dari mic diproses di PC kamu dan tidak dikirim ke mana pun. Enam kalimat terakhir yang terdengar bisa dilihat di halaman Suara supaya kamu tahu mic-nya jalan. Itu hanya ada di memori dan tidak ditulis ke file. Kalimat pemicunya bisa diganti di sana. Kalau frasanya terdengar dari suara PC, misalnya dari teman di Discord, Blip mengabaikannya. Fitur ini bisa dimatikan.
+Inspired by [Crust](https://github.com/kleo6647/Crust). Speech recognition by [TinyASR](https://github.com/dkaraush/tinyasr) and Silero VAD, see [voice/LICENSES.txt](voice/LICENSES.txt).
 
-Noise mic yang terus-menerus (dengung, desis, kipas) diredam saat clip disimpan. Ini juga bisa dimatikan di Setting.
-
-## Build sendiri
-
-Butuh Windows 11, [Blood](https://github.com/anomalyco/blood) 0.0.28, LLVM, dan Visual Studio Build Tools (C++ dan Windows SDK). Dari Git Bash:
-
-```sh
-./build.sh
-./build/blip.exe
-```
-
-`./release.sh` membuat installernya, `build/Blip-Setup.exe`. `voice/bloodvoice.lib` sudah disertakan. Untuk membuatnya ulang, taruh sumber [TinyASR](https://github.com/dkaraush/tinyasr) di folder `tinyasr`, lalu jalankan `cargo build --release` di folder `voice`.
-
-## Terima kasih
-
-- [Crust](https://github.com/kleo6647/Crust), inspirasi aplikasi ini
-- [TinyASR](https://github.com/dkaraush/tinyasr) dan Silero VAD untuk pengenalan suara. Lisensinya ada di [voice/LICENSES.txt](voice/LICENSES.txt).
-
-## Lisensi
-
-[MIT](LICENSE). Bagian dari pihak lain punya lisensinya sendiri, lihat [voice/LICENSES.txt](voice/LICENSES.txt).
+[MIT License](LICENSE)

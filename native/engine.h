@@ -107,6 +107,16 @@ int32_t bc_next_event(void);
 int32_t bc_save(const char *path, uint32_t seconds);
 void bc_stats(BcStats *out);
 void bc_stop(void);
+// New versions, in care.c. The work runs on a thread of its own.
+enum { BC_RELEASE_NONE = 0, BC_RELEASE_CHECKING = 1, BC_RELEASE_CURRENT = 2, BC_RELEASE_FOUND = 3, BC_RELEASE_LOADING = 4,
+       BC_RELEASE_STARTED = 5, BC_RELEASE_NO_ANSWER = 6, BC_RELEASE_NOT_LOADED = 7, BC_RELEASE_REFUSED = 8 };
+void bc_release_check(uint32_t asked);  // else a recent answer is enough, and a failure stays quiet
+void bc_release_get(void);              // downloads the newest one and starts its installer
+uint32_t bc_release_state(uint32_t *percent, uint32_t *major, uint32_t *minor, uint32_t *patch);
+void bc_release_page(void);
+int32_t bc_version(uint8_t *out, size_t size);
+int32_t bc_report(const char *path);    // writes what helps to find a problem
+
 void bc_log_open(const char *path);
 void bc_log(const char *text);
 void bc_sign(uint32_t sign);

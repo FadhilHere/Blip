@@ -155,17 +155,17 @@ static void tray_show(void) {
     icon.hIcon = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
                                    GetSystemMetrics(SM_CYSMICON), LR_SHARED);
     if (!icon.hIcon) icon.hIcon = LoadIconW(NULL, MAKEINTRESOURCEW(32512));
-    wcscpy_s(icon.szTip, 128, cfg.replay ? L"Blip: replay nyala" : L"Blip: replay mati");
+    wcscpy_s(icon.szTip, 128, cfg.replay ? L"Blip: replay on" : L"Blip: replay off");
     Shell_NotifyIconW(NIM_ADD, &icon);
     Shell_NotifyIconW(NIM_SETVERSION, &icon);
 }
 
 static void tray_menu(int x, int y) {
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, cfg.replay ? 0 : MF_GRAYED, 1, L"Simpan clip");
-    AppendMenuW(menu, 0, 2, L"Buka Blip");
+    AppendMenuW(menu, cfg.replay ? 0 : MF_GRAYED, 1, L"Save clip");
+    AppendMenuW(menu, 0, 2, L"Open Blip");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, 0, 3, L"Keluar");
+    AppendMenuW(menu, 0, 3, L"Quit");
     SetMenuDefaultItem(menu, 2, FALSE);
     SetForegroundWindow(window); // or the menu would not close on a click elsewhere
     int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, x, y, 0, window, NULL);

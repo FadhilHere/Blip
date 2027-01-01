@@ -28,6 +28,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include "internal.h"
+#include "version.h"
 
 typedef __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePoolStatics2 PoolStatics;
 typedef __x_ABI_CWindows_CGraphics_CCapture_CIDirect3D11CaptureFramePool Pool;
@@ -112,10 +113,31 @@ static void widen(const char *text, wchar_t *out, int size) {
     if (!MultiByteToWideChar(CP_UTF8, 0, text, -1, out, size)) out[0] = 0;
 }
 
+#define LOG_MOST (1 << 20) // about a week of playing all day; then a new file begins and the last one is kept
+
+// Without this a crash leaves no trace that a user could send.
+static LONG WINAPI crashed(EXCEPTION_POINTERS *e) {
+    wchar_t path[MAX_PATH] = L"?";
+    HMODULE module = NULL;
+    void *at = e->ExceptionRecord->ExceptionAddress;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, at, &module))
+        GetModuleFileNameW(module, path, MAX_PATH);
+    wchar_t *slash = wcsrchr(path, 92);
+    logf_("Crashed: 0x%08lx at %ls+0x%llx", e->ExceptionRecord->ExceptionCode, slash ? slash + 1 : path, (unsigned long long)((char *)at - (char *)module));
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 void bc_log_open(const char *path) {
     wchar_t wide[1024];
     widen(path, wide, 1024);
-    log_file = CreateFileW(wide, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
+    WIN32_FILE_ATTRIBUTE_DATA old;
+    if (GetFileAttributesExW(wide, GetFileExInfoStandard, &old) && (old.nFileSizeHigh || old.nFileSizeLow > LOG_MOST)) {
+        wchar_t before[1032];
+        _snwprintf_s(before, 1032, _TRUNCATE, L"%s.old", wide);
+        MoveFileExW(wide, before, MOVEFILE_REPLACE_EXISTING);
+    }
+    log_file = CreateFileW(wide, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, 0, NULL);
+    SetUnhandledExceptionFilter(crashed);
 }
 
 void bc_log(const char *text) {
@@ -1482,6 +1504,7 @@ int32_t bc_save(const char *path, uint32_t seconds) {
 // ---- Control ---------------------------------------------------------------------------------------------
 
 int32_t bc_start(const BcConfig *config) {
+    logf_("Blip %s", BLIP_VERSION);
     cfg = *config;
     if (cfg.fps < 10 || cfg.fps > 240 || cfg.seconds < 5 || cfg.seconds > 1200 || cfg.codec > BC_AV1 || cfg.mbps > 200) return 0;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

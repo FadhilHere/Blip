@@ -1,5 +1,6 @@
 // Installs Blip for one user, without admin rights, and removes it again. The same source makes both programs: the one with
-// Blip inside installs, the small one next to the installed Blip removes. `/S` asks nothing and opens nothing.
+// Blip inside installs, the small one next to the installed Blip removes. `/S` asks nothing and opens nothing. `/update`, from
+// Blip itself, asks nothing either, but tells what went wrong and starts Blip again.
 // Built by release.sh.
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
@@ -20,7 +21,7 @@ static const struct { int id; const wchar_t *name; } files[] = {
 };
 enum { FILES = sizeof files / sizeof *files };
 
-static BOOL quiet;
+static BOOL quiet, update;
 static wchar_t folder[PLACE];
 
 static void join(wchar_t *out, const wchar_t *a, const wchar_t *b) { _snwprintf_s(out, PLACE, _TRUNCATE, L"%s\\%s", a, b); }
@@ -68,7 +69,7 @@ static BOOL stop_blip(void) {
             }
             Sleep(100);
         }
-        if (quiet || ask(L"Blip masih jalan", L"Klik kanan ikon Blip di dekat jam, pilih Keluar, lalu coba lagi.", TD_WARNING_ICON, L"Coba lagi", L"Batal", NULL, NULL) != IDOK) return FALSE;
+        if (quiet || ask(L"Blip is still running", L"Right-click its icon near the clock, choose Quit, then try again.", TD_WARNING_ICON, L"Try again", L"Cancel", NULL, NULL) != IDOK) return FALSE;
     }
 }
 
@@ -101,11 +102,12 @@ static void add_shortcut(const KNOWNFOLDERID *where) {
     IShellLinkW *link = NULL;
     IPersistFile *file = NULL;
     if (!shortcut_path(where, at)) return;
+    if (update && GetFileAttributesW(at) == INVALID_FILE_ATTRIBUTES) return; // the user did not want it
     join(program, folder, L"blip.exe");
     if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&link))) return;
     IShellLinkW_SetPath(link, program);
     IShellLinkW_SetWorkingDirectory(link, folder);
-    IShellLinkW_SetDescription(link, L"Perekam clip game yang ringan");
+    IShellLinkW_SetDescription(link, L"Lightweight game clipper");
     if (SUCCEEDED(IShellLinkW_QueryInterface(link, &IID_IPersistFile, (void **)&file))) {
         IPersistFile_Save(file, at, TRUE);
         IPersistFile_Release(file);
@@ -164,8 +166,9 @@ static int install(void) {
     HKEY run;
     BOOL with_windows = FALSE, had_run = !RegGetValueW(HKEY_CURRENT_USER, RUN, L"Blip", RRF_RT_REG_SZ, NULL, NULL, NULL);
     with_windows = had_run;
-    _snwprintf_s(text, PLACE * 2, _TRUNCATE, L"Perekam clip game yang ringan. Blip %s dipasang di:\n%s\n\nTidak butuh hak admin. Clip dan setting yang sudah ada tidak berubah.", VERSION, folder);
-    if (ask(L"Pasang Blip?", text, NULL, L"Pasang", L"Batal", L"Nyalakan Blip bareng Windows", &with_windows) != IDOK) return 1;
+    _snwprintf_s(text, PLACE * 2, _TRUNCATE, L"Version %s. No admin rights needed.", VERSION);
+    BOOL recorded = FindWindowW(L"BlipControl", NULL) != NULL;
+    if (!update && ask(L"Install Blip?", text, NULL, L"Install", L"Cancel", L"Start with Windows", &with_windows) != IDOK) return 1;
     if (!stop_blip()) return 1;
 
     join(path, folder, L"voice");
@@ -177,14 +180,14 @@ static int install(void) {
         bytes += SizeofResource(NULL, FindResourceW(NULL, MAKEINTRESOURCEW(files[i].id), (LPCWSTR)RT_RCDATA));
     }
     if (!good) {
-        ask(L"Blip gagal dipasang", L"File-nya tidak bisa ditulis. Cek sisa ruang disk dan antivirus, lalu coba lagi.", TD_ERROR_ICON, L"Tutup", NULL, NULL, NULL);
+        ask(L"Couldn't install Blip", L"Check your free disk space and antivirus, then try again.", TD_ERROR_ICON, L"Close", NULL, NULL, NULL);
         return 1;
     }
     add_shortcut(&FOLDERID_Programs);
     add_shortcut(&FOLDERID_Desktop);
     enlist(bytes);
     join(path, folder, L"blip.exe");
-    if (!quiet || had_run) {
+    if ((!quiet && !update) || had_run) {
         if (!RegCreateKeyW(HKEY_CURRENT_USER, RUN, &run)) {
             _snwprintf_s(line, PLACE, _TRUNCATE, L"\"%s\" --background", path);
             if (with_windows) put_text(run, L"Blip", line);
@@ -193,7 +196,11 @@ static int install(void) {
         }
     }
     if (quiet) return 0;
-    if (ask(L"Blip sudah terpasang", L"F10 atau bilang \"clip that\": simpan 60 detik terakhir.\nAlt+B: buka clip kamu.", NULL, L"Buka Blip", L"Nanti saja", NULL, NULL) == IDOK) start(path, L"", folder);
+    if (update) {
+        start(path, recorded ? L"" : L" --app window", folder); // the first one starts the recorder too
+        return 0;
+    }
+    if (ask(L"Blip is installed", L"Press F10 or say \"clip that\" to save a clip.\nPress Alt+B to see your clips.", NULL, L"Open Blip", L"Later", NULL, NULL) == IDOK) start(path, L"", folder);
     return 0;
 }
 
@@ -208,7 +215,7 @@ static BOOL delete_soon(const wchar_t *path) {
 // Runs from the temporary folder, because a program can't delete itself. Only files that came with Blip are deleted.
 static int uninstall(void) {
     wchar_t path[PLACE], line[PLACE] = L"";
-    if (ask(L"Hapus Blip?", L"Clip kamu di folder Videos dan setting di %APPDATA%\\Blip tidak ikut dihapus.", NULL, L"Hapus", L"Batal", NULL, NULL) != IDOK) return 1;
+    if (ask(L"Uninstall Blip?", L"Your clips and settings are kept.", NULL, L"Uninstall", L"Cancel", NULL, NULL) != IDOK) return 1;
     if (!stop_blip()) return 1;
     BOOL good = TRUE;
     for (int i = 0; i < FILES; i++) {
@@ -223,7 +230,7 @@ static int uninstall(void) {
     DWORD size = sizeof line;
     if (!RegGetValueW(HKEY_CURRENT_USER, RUN, L"Blip", RRF_RT_REG_SZ, NULL, line, &size) && wcsstr(line, folder)) RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, L"Blip");
     RegDeleteKeyW(HKEY_CURRENT_USER, UNINSTALL);
-    ask(good ? L"Blip sudah dihapus" : L"Sebagian file tidak bisa dihapus", good ? L"Makasih sudah coba." : folder, good ? NULL : TD_WARNING_ICON, L"Tutup", NULL, NULL, NULL);
+    ask(good ? L"Blip is uninstalled" : L"Some files couldn't be deleted", good ? L"" : folder, good ? NULL : TD_WARNING_ICON, L"Close", NULL, NULL, NULL);
     return !good;
 }
 
@@ -233,6 +240,7 @@ int WINAPI wWinMain(HINSTANCE self, HINSTANCE unused, LPWSTR command, int show) 
     wchar_t **words = CommandLineToArgvW(GetCommandLineW(), &count), *from = NULL;
     for (int i = 1; words && i < count; i++) {
         if (!wcscmp(words[i], L"/S")) quiet = TRUE;
+        if (!wcscmp(words[i], L"/update")) update = TRUE;
         if (!wcscmp(words[i], L"/from") && i + 1 < count) from = words[++i];
     }
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
