@@ -353,6 +353,19 @@ int32_t bc_loud(uint8_t *out, size_t size) {
     return 1;
 }
 
+uint64_t bc_disk_free(const char *folder) {
+    wchar_t path[1024];
+    ULARGE_INTEGER left = {0};
+    if (!MultiByteToWideChar(CP_UTF8, 0, folder, -1, path, 1024)) return 0;
+    while (!GetDiskFreeSpaceExW(path, &left, NULL, NULL)) { // up to one that exists
+        wchar_t *end = path + wcslen(path);
+        while (end > path && *end != L'/' && *end != L'\\') end--;
+        if (end == path) return 0;
+        *end = 0;
+    }
+    return left.QuadPart;
+}
+
 // Lets the user choose a folder.
 int32_t bc_pick_folder(uint8_t *out, size_t size) {
     int n = 0;

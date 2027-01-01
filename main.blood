@@ -29,6 +29,11 @@ priv struct EngineConfig {
     patient: u32,
     tracks: u32,
     chime_volume: u32,
+    rec_key: u32,
+    rec_mods: u32,
+    panel_key: u32,
+    panel_mods: u32,
+    rec_stop: u32,
 }
 
 @repr(C) @derive(Copy)
@@ -320,6 +325,11 @@ priv fn config_of(o: Options) -> EngineConfig {
         patient: if o.patient { 1 } else { 0 },
         tracks: if s.tracks { 1 } else { 0 },
         chime_volume: s.chime,
+        rec_key: s.rec_key,
+        rec_mods: s.rec_mods,
+        panel_key: s.panel_key,
+        panel_mods: s.panel_mods,
+        rec_stop: if s.rec_stop { 1 } else { 0 },
     }
 }
 

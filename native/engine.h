@@ -12,6 +12,9 @@ enum {
     BC_EVENT_STATS = 4,      // once per stats interval
     BC_EVENT_HEARD = 5,      // someone spoke, see bc_heard
     BC_EVENT_RELOAD = 6,     // the app changed the settings
+    BC_EVENT_RECORD = 7,     // start a recording, or stop the one that runs
+    BC_EVENT_RECORDED = 8,   // a recording was written
+    BC_EVENT_RECORD_FAILED = 9,
 };
 
 enum { BC_H264 = 0, BC_HEVC = 1, BC_AV1 = 2 };
@@ -51,6 +54,11 @@ typedef struct BcConfig {
     uint32_t patient;        // waits for an older recorder to end
     uint32_t tracks;         // game, voice chat and microphone also on their own
     uint32_t chime_volume;   // percent, of Blip's own sounds
+    uint32_t rec_key;        // starts and stops a recording, the same way
+    uint32_t rec_mods;
+    uint32_t panel_key;      // opens the flyout
+    uint32_t panel_mods;
+    uint32_t rec_stop;       // ends a recording when its game closes
 } BcConfig;
 
 typedef struct BcStats {
@@ -80,11 +88,17 @@ typedef struct BcStatus {
     uint32_t voice;          // listens
     uint32_t key_taken;      // the save key belongs to another program
     uint32_t open_taken;     // and the one that opens the app
+    uint32_t rec_taken, panel_taken; // the same for the other two
+    uint32_t rec;            // BC_REC_...
+    uint32_t rec_ms;         // length of the recording so far
+    uint32_t recorded, rec_failed; // recordings since the start
     uint32_t unused;
+    uint64_t rec_bytes;      // and the size of the one that runs
     float pc_level, mic_level; // loudest of the last moment, 0 to 1
 } BcStatus;
+enum { BC_REC_NONE = 0, BC_REC_ON = 1, BC_REC_ENDING = 2 };
 #define BC_HEARD 6
-enum { BC_ASK_SAVE = 0, BC_ASK_RELOAD = 1, BC_ASK_QUIT = 2, BC_ASK_KEYS_OFF = 3, BC_ASK_KEYS_ON = 4, BC_ASK_WATCH = 5 };
+enum { BC_ASK_SAVE = 0, BC_ASK_RELOAD = 1, BC_ASK_QUIT = 2, BC_ASK_KEYS_OFF = 3, BC_ASK_KEYS_ON = 4, BC_ASK_WATCH = 5, BC_ASK_RECORD = 6 };
 
 int32_t bc_ask(uint32_t what);          // 0 if no recorder runs
 int32_t bc_ask_save(uint32_t seconds);  // only the last seconds, 0 for the whole replay
@@ -93,6 +107,7 @@ uint32_t bc_wanted(void);               // what bc_ask_save said, for the save e
 void bc_flyout_closed(void);
 int32_t bc_loud(uint8_t *out, size_t size);
 int32_t bc_pick_folder(uint8_t *out, size_t size);
+uint64_t bc_disk_free(const char *folder); // bytes, 0 if unknown; the folder need not exist yet
 int32_t bc_status(BcStatus *out);       // the same
 int32_t bc_status_text(uint32_t which, uint32_t *verdict, uint8_t *out, size_t size);
 int32_t bc_autostart(uint32_t set);

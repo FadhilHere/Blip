@@ -18,7 +18,15 @@ priv struct Status {
     voice: u32,
     key_taken: u32,
     open_taken: u32,
+    rec_taken: u32,
+    panel_taken: u32,
+    /// 0 no recording, 1 one runs, 2 one is being finished.
+    rec: u32,
+    rec_ms: u32,
+    recorded: u32,
+    rec_failed: u32,
     unused: u32,
+    rec_bytes: u64,
     pc_level: f32,
     mic_level: f32,
 }
@@ -31,6 +39,7 @@ extern service Recorder {
     fn flyout_closed() = "bc_flyout_closed"
     fn pick_folder(mut out: [u8]) -> i32 = "bc_pick_folder"
     fn autostart(set: u32) -> i32 = "bc_autostart"
+    fn disk_free(folder: std.ffi.CStr) -> u64 = "bc_disk_free"
     fn auto_mbps(width: u32, height: u32, fps: u32, codec: u32) -> u32 = "bc_auto_mbps"
 }
 
@@ -170,6 +179,7 @@ const ASK_RELOAD: u32 = 1
 const ASK_QUIT: u32 = 2
 const ASK_KEYS_OFF: u32 = 3
 const ASK_KEYS_ON: u32 = 4
+const ASK_RECORD: u32 = 6
 
 const FLY_W: f32 = 400.0
 const FLY_H: f32 = 660.0
@@ -178,7 +188,7 @@ const WIN_H: f32 = 740.0
 const PANEL: f32 = 400.0
 
 priv fn no_status() -> Status {
-    Status { ram: 0, ring_bytes: 0, on: 0, ring_ms: 0, width: 0, height: 0, fps: 0, codec: 0, kbps: 0, saved: 0, failed: 0, heard: 0, voice: 0, key_taken: 0, open_taken: 0, unused: 0, pc_level: 0.0, mic_level: 0.0 }
+    Status { ram: 0, ring_bytes: 0, on: 0, ring_ms: 0, width: 0, height: 0, fps: 0, codec: 0, kbps: 0, saved: 0, failed: 0, heard: 0, voice: 0, key_taken: 0, open_taken: 0, rec_taken: 0, panel_taken: 0, rec: 0, rec_ms: 0, recorded: 0, rec_failed: 0, unused: 0, rec_bytes: 0, pc_level: 0.0, mic_level: 0.0 }
 }
 
 priv fn App.say(mut a: App, text: str) {
